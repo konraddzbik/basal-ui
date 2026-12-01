@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const {t, esc, pct, ts, tp, api, $, toast, modelEntry, modelLabel} = window.BasalUI;
+  const {t, esc, pct, api, $, modelEntry, modelLabel} = window.BasalUI;
   const entryFacts = (entry, answer) => {
     if (entry?.kind === 'comparison') return `<p>${t('Comparison confidence is not calibrated')}</p>`;
     const facts = [];
@@ -19,10 +19,10 @@
   };
 
   function evidenceRail(answer, q, entry) {
-    const type = decisionBase(answer, q), cert = entry?.certified || {};
+    const type = window.BasalUI.decisionBase(answer, q), cert = entry?.certified || {};
     const t1 = ['choice', 'noul', 'score'].includes(type) ? cert['0.01']?.[type] : null;
     const t5 = ['choice', 'noul', 'score'].includes(type) ? cert['0.05']?.[type] : null;
-    const gap = certificateGap(answer, entry);
+    const gap = window.BasalUI.certificateGap(answer, entry);
     const reportedConfidence = answer.confidence ?? answer.set_confidence;
     const confidence = reportedConfidence == null ? null : Number(reportedConfidence);
     const applicable = Number.isFinite(confidence) && !answer.deferred && typeof answer.max_error !== 'string' && !gap && answer.confidence != null && (t1 != null || t5 != null);
@@ -54,9 +54,9 @@
   function answerPanel(name, answer, q, entry) {
     q ||= {};
     if (!answer || typeof answer !== 'object') return `<article class="answer dt-answer"><h3>${esc(name)}</h3><div class="dt-answer-layout"><div class="dt-answer-main"><pre>${esc(JSON.stringify(answer, null, 2))}</pre></div>${evidenceRail({}, q, entry)}</div></article>`;
-    const type = answer.type || q.type || 'unknown', view = RESULT_VIEWS[type];
+    const type = answer.type || q.type || 'unknown', view = window.BasalUI.RESULT_VIEWS[type];
     const body = view ? view(answer, q, entry) : answer.probabilities && typeof answer.probabilities === 'object'
-      ? decisionView(name, answer, q) : `<pre>${esc(JSON.stringify(answer, null, 2))}</pre>`;
+      ? window.BasalUI.decisionView(name, answer, q) : `<pre>${esc(JSON.stringify(answer, null, 2))}</pre>`;
     return `<article class="answer dt-answer"><h3><span>${esc(name)}</span><span class="chip">${esc(type)}</span>${answer.experimental ? `<span class="badge experimental">${t('experimental')}</span>` : ''}</h3><div class="dt-answer-layout"><div class="dt-answer-main">${safetyStrip(answer, q, entry)}${thinkBlock(answer)}${body}</div>${evidenceRail(answer, q, entry)}</div></article>`;
   }
 
@@ -110,7 +110,7 @@
     if (!selects.length) return;
     const old = selects.map(select => select.value), focused = selects.indexOf(document.activeElement);
     const primary = ready.filter(model => model.kind !== 'comparison');
-    const first = primary.some(model => model.id === old[0]) ? old[0] : primary.some(model => model.id === selectedModel) ? selectedModel : primary[0]?.id || '';
+    const first = primary.some(model => model.id === old[0]) ? old[0] : primary.some(model => model.id === window.BasalUI.selectedModel) ? window.BasalUI.selectedModel : primary[0]?.id || '';
     for (const [index, select] of selects.entries()) {
       const choices = index === 0 ? primary : ready;
       const signature = JSON.stringify(choices.map(model => [model.id, model.kind]));
@@ -132,7 +132,7 @@
     let base;
     try {
       const jsonMode = $('#editJsonToggle').checked;
-      base = jsonMode ? JSON.parse($('#requestJson').value) : buildRequest();
+      base = jsonMode ? JSON.parse($('#requestJson').value) : window.BasalUI.buildRequest();
       const objectError = window.BasalUI.requestObjectError(base, t('The request must be a JSON object.'));
       if (objectError) throw objectError;
       if (!jsonMode) {
@@ -146,7 +146,7 @@
     const mediaTypes = [...new Set(requestMedia(base).map(media => media?.type).filter(type => type === 'image' || type === 'audio'))];
     const unsupported = models.filter(model => model.kind !== 'comparison').map(model => ({id: model.id, types: mediaTypes.filter(type => !(model.media || []).includes(type))})).filter(item => item.types.length);
     if (unsupported.length) {
-      setError(t('The selected models cannot all accept this request media: {models}. Choose two models that support every listed media type, or remove the media.', {models: unsupported.map(item => `${item.id} (${mediaTitle(item.types)})`).join('; ')}));
+      setError(t('The selected models cannot all accept this request media: {models}. Choose two models that support every listed media type, or remove the media.', {models: unsupported.map(item => `${item.id} (${window.BasalUI.mediaTitle(item.types)})`).join('; ')}));
       return;
     }
     const evidenceQuestions = requestMedia(base).length ? Object.entries(base.questions || {}).filter(([, q]) => q?.evidence).map(([name]) => name) : [];
@@ -155,17 +155,17 @@
     try { snapshot = window.BasalUI.stripMcpMetadata(base); } catch (error) { setError(error.message); return; }
     delete snapshot.model;
     const mediaSnapshot = requestMedia(snapshot).map(media => {
-      const item = selectedMedia.find(current => current.data === media?.data);
+      const item = window.BasalUI.selectedMedia.find(current => current.data === media?.data);
       return item ? {kind: item.kind, data: item.data, file: item.file, elements: item.elements ? structuredClone(item.elements) : undefined} : null;
     });
     const entries = Object.fromEntries(models.map(model => [model.id, structuredClone(modelEntry(model.id))]));
-    const stamps = Object.fromEntries(models.map(model => [model.id, modelEvidenceStamp(model.id)]));
+    const stamps = Object.fromEntries(models.map(model => [model.id, window.BasalUI.modelEvidenceStamp(model.id)]));
     const prompt = $('#decisionCompare .dt-prompt');
     prompt.hidden = false;
     prompt.innerHTML = `<strong>${t('Frozen request snapshot')}</strong><pre>${esc(displayRequest(snapshot))}</pre>`;
     running = true;
     reconcileSelects();
-    grid.innerHTML = models.map(model => `<article class="dt-model-result" data-model="${esc(model.id)}" data-running="true"><h3>${esc(modelLabel(model))}</h3>${model.kind==='comparison'?comparisonBadge():''}<p class="dt-used">${t('This model will receive the frozen request above.')}</p><p class="muted">${t('Running…')}</p></article>`).join('');
+    grid.innerHTML = models.map(model => `<article class="dt-model-result" data-model="${esc(model.id)}" data-running="true"><h3>${esc(modelLabel(model))}</h3>${model.kind==='comparison'?window.BasalUI.comparisonBadge():''}<p class="dt-used">${t('This model will receive the frozen request above.')}</p><p class="muted">${t('Running…')}</p></article>`).join('');
     try {
       await Promise.all(models.map(async (model, index) => {
         const request = structuredClone(snapshot); request.model = model.id;
@@ -177,10 +177,10 @@
         const panel = grid.children[index], latency = performance.now() - started;
         panel.removeAttribute('data-running');
         panel.innerHTML = error
-          ? `<h3>${esc(modelLabel(model))}</h3>${model.kind==='comparison'?comparisonBadge():''}<p class="dt-used">${t('Request sent')}: <code>${esc(model.id)}</code></p><details class="dt-request-used"><summary>${t('Exact request sent to {model}', {model: esc(model.id)})}</summary><pre>${esc(displayRequest(request))}</pre></details><div class="error-box" role="alert">${esc(error.message || String(error))}</div>`
-          : `<h3>${esc(modelLabel(model))}</h3>${model.kind==='comparison'?comparisonBadge():''}<p>${t('Latency')}: ${esc(num(latency, 0))} ms</p>${renderResults(data, request, entries[model.id], mediaSnapshot)}`;
+          ? `<h3>${esc(modelLabel(model))}</h3>${model.kind==='comparison'?window.BasalUI.comparisonBadge():''}<p class="dt-used">${t('Request sent')}: <code>${esc(model.id)}</code></p><details class="dt-request-used"><summary>${t('Exact request sent to {model}', {model: esc(model.id)})}</summary><pre>${esc(displayRequest(request))}</pre></details><div class="error-box" role="alert">${esc(error.message || String(error))}</div>`
+          : `<h3>${esc(modelLabel(model))}</h3>${model.kind==='comparison'?window.BasalUI.comparisonBadge():''}<p>${t('Latency')}: ${esc(window.BasalUI.num(latency, 0))} ms</p>${renderResults(data, request, entries[model.id], mediaSnapshot)}`;
       }));
-      grid.querySelectorAll('.dt-model-result').forEach(card=>{card.dataset.evidenceModel=card.dataset.model;card.dataset.evidenceStamp=stamps[card.dataset.model];invalidateModelEvidence(card);});
+      grid.querySelectorAll('.dt-model-result').forEach(card=>{card.dataset.evidenceModel=card.dataset.model;card.dataset.evidenceStamp=stamps[card.dataset.model];window.BasalUI.invalidateModelEvidence(card);});
     } catch (error) {
       if (run === sequence) setError(error.message || String(error));
     } finally {
@@ -216,6 +216,6 @@
     }
   }
 
-  window.DecisionTools = {answerPanel, refreshModels, selectComparison, invalidateModelEvidence:()=>document.querySelectorAll('#decisionCompare .dt-model-result').forEach(invalidateModelEvidence)};
-  document.addEventListener('DOMContentLoaded', () => { mount(); refreshModels(readyModels()); });
+  window.DecisionTools = {answerPanel, refreshModels, selectComparison, invalidateModelEvidence:()=>document.querySelectorAll('#decisionCompare .dt-model-result').forEach(window.BasalUI.invalidateModelEvidence)};
+  document.addEventListener('DOMContentLoaded', () => { mount(); refreshModels(window.BasalUI.readyModels()); });
 })();

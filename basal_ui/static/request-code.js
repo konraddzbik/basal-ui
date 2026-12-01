@@ -1,13 +1,13 @@
 'use strict';
 
 window.RequestCode = (() => {
-  const {t, api, esc, $, toast} = window.BasalUI;
+  const {t, esc, $} = window.BasalUI;
   const formats = [['curl','System One · curl'],['python','System One · Python'],['openai','OpenAI Decisions · curl'],['mcp','MCP']];
   let root = null, format = 'curl', snippet = '', connectionSignature = '', copyFeedbackTimer = 0, generation = 0;
   const shell = value => `'${String(value).replaceAll("'", "'\\''")}'`;
   function request() {
     const json = $('#editJsonToggle').checked;
-    const body = json ? JSON.parse($('#requestJson').value) : buildRequest();
+    const body = json ? JSON.parse($('#requestJson').value) : window.BasalUI.buildRequest();
     const objectError = window.BasalUI.requestObjectError(body, t('The request must be a JSON object.'));
     if (objectError) throw objectError;
     delete body.source_url;
@@ -64,7 +64,7 @@ window.RequestCode = (() => {
     });
     if (!questions.length || questions.length > 200) throw new Error(t('OpenAI Decisions needs between 1 and 200 questions.'));
     const input = media.length ? [{role:'user',content:[{type:'input_text',text:body.state},...media.map(item => {
-      const selected = selectedMedia.find(current => current.kind === 'image' && current.data === item.data);
+      const selected = window.BasalUI.selectedMedia.find(current => current.kind === 'image' && current.data === item.data);
       return {type:'input_image',image_url:item.data.startsWith('data:') ? item.data : `data:${selected?.file?.type || 'image/png'};base64,${item.data}`};
     })]}] : body.state;
     return {model:body.model,input,questions};
@@ -119,7 +119,7 @@ window.RequestCode = (() => {
     try {
       const body = request();
       if (!window.BasalUI.serveData) throw new Error(t('API server settings are unavailable. Open API server and retry.'));
-      const endpoint = connectionEndpoint();
+      const endpoint = window.BasalUI.connectionEndpoint();
       const key = window.BasalUI.statusCache?.serving ? window.BasalUI.statusCache.serving.require_key : window.BasalUI.serveData.settings.require_key;
       const auth = key ? ' -H "Authorization: Bearer $BASAL_API_KEY"' : '';
       let note = window.BasalUI.statusCache?.serving?.running ? t('Uses the running API server configuration.') : t('Start the API server before running this example.');
@@ -172,7 +172,7 @@ window.RequestCode = (() => {
     $('#copyRequestCode').onclick = async () => {
       if (!snippet) return;
       const requestedSnippet = snippet, requestedGeneration = generation;
-      if (!await copyText(requestedSnippet,t('Code copied')) || generation !== requestedGeneration) return;
+      if (!await window.BasalUI.copyText(requestedSnippet,t('Code copied')) || generation !== requestedGeneration) return;
       const copy = $('#copyRequestCode');
       copy.textContent = t('Copied');
       clearTimeout(copyFeedbackTimer);

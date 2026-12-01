@@ -2,10 +2,10 @@
 (() => {
   const {t, tp, shortName} = window.BasalUI;
   const root = document.getElementById('dashboard');
-  const integer = new Intl.NumberFormat(LANG, {maximumFractionDigits:0});
-  const decimal = new Intl.NumberFormat(LANG, {maximumSignificantDigits:3});
-  const clock = new Intl.DateTimeFormat(LANG, {hour:'2-digit',minute:'2-digit'});
-  const preciseClock = new Intl.DateTimeFormat(LANG, {hour:'2-digit',minute:'2-digit',second:'2-digit'});
+  const integer = new Intl.NumberFormat(window.BasalUI.LANG, {maximumFractionDigits:0});
+  const decimal = new Intl.NumberFormat(window.BasalUI.LANG, {maximumSignificantDigits:3});
+  const clock = new Intl.DateTimeFormat(window.BasalUI.LANG, {hour:'2-digit',minute:'2-digit'});
+  const preciseClock = new Intl.DateTimeFormat(window.BasalUI.LANG, {hour:'2-digit',minute:'2-digit',second:'2-digit'});
   let state = {traffic:null,history:null,memoryHistory:null,stats:null,status:null,error:null,recentError:null,memory:null,memoryError:null,memoryHistoryError:null,range:'24h',refreshSeconds:2}, metric = 'input_tokens_per_s';
   const q = selector => root.querySelector(selector);
   const number = (value, fractional=false) => Number.isFinite(value) ? (fractional ? decimal : integer).format(value) : '—';

@@ -2,7 +2,7 @@
 
 // Studio preferences share the real controls and save handlers; only appearance is browser-local.
 window.StudioShell = (() => {
-  const {t, esc, api, $, toast} = window.BasalUI;
+  const {t, esc, api, $, toast, showView} = window.BasalUI;
   const categories = ['storage', 'defaults', 'appearance'];
   let category = 'storage';
   let railOpen = matchMedia('(min-width: 1100px)').matches;

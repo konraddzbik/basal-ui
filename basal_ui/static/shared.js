@@ -65,6 +65,9 @@ const forwarded = name => {
 for (const name of ['api', 'esc', 'setChecked', 'confirmDialog', 'toast', '$', 'gb', 'pct', 'num', 'shortName', 'modelEntry', 'modelLabel', 't', 'ts', 'tp']) {
   basalUI[name] = forwarded(name);
 }
+for (const name of ['act', 'copyText', 'refreshStatus', 'rerenderFilters', 'selectModelsTab', 'showView', 'buildRequest', 'connectionEndpoint', 'syncRequest', 'parseQuestionCard', 'updateGateReferences', 'refreshOpenGates', 'renderSelectedMedia', 'showMediaError', 'decisionBase', 'certificateGap', 'decisionView', 'modelEvidenceStamp', 'invalidateModelEvidence', 'readyModels', 'mediaTitle', 'comparisonBadge', 'readCostRows', 'renderCostMatrix', 'addQuestion', 'setSelectedMedia']) {
+  basalUI[name] = forwarded(name);
+}
 Object.defineProperties(basalUI, {
   statusCache: {configurable: true, get: () => null},
   serveData: {configurable: true, get: () => null},

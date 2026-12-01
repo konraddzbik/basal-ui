@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  const {api, esc, t, ts, tp, $, toast} = window.BasalUI;
+  const {api, esc, t, ts, tp, $, gb, setChecked, copyText, act, confirmDialog, refreshStatus, rerenderFilters, selectModelsTab, showView} = window.BasalUI;
 let backendInventory=null, testingBackend=null;
 let addonInventory=null, addonLogGeneration=null, addonLogAfter=0, addonLogLines=[];
 let addonInventoryMarkup=null, addonLogRequest=null, addonLogTerminalIdentity=null, addonLogTerminalPending=null;

@@ -14,7 +14,7 @@ function validTool(tool) {
 }
 
 (() => {
-  const {t, esc, api, $, toast} = window.BasalUI;
+  const {t, api, $, toast, syncRequest} = window.BasalUI;
   const dialog = document.createElement('dialog');
   dialog.className = 'confirm-dialog mcp-dialog';
   dialog.setAttribute('aria-labelledby', 'mcp-title');
@@ -50,6 +50,7 @@ function validTool(tool) {
   function render(updateList=true) {
     if (!state) return;
     const displayed = state.ranked || state.items;
+    const active=document.activeElement, focused=active?.matches('#mcp-list input[type="checkbox"]')?toolName(displayed[Number(active.dataset.index)]):null;
     if (updateList) {
       const list = get('list');
       window.BasalUI.reconcile(list, toolName, displayed, (item) => {
@@ -64,10 +65,12 @@ function validTool(tool) {
         input.dataset.index = String(index);
         input.checked = state.selected.has(toolName(item));
         input.toggleAttribute('checked', input.checked);
+        input.setAttribute('aria-checked', String(input.checked));
         node.querySelector('strong').textContent = toolName(item);
         node.querySelector('span').lastChild.textContent = toolDefinition(item).description || '';
       });
-    } else get('list').querySelectorAll('[data-index]').forEach(input=>{const item=displayed[Number(input.dataset.index)];input.checked=state.selected.has(toolName(item));});
+    } else get('list').querySelectorAll('[data-index]').forEach(input=>{const item=displayed[Number(input.dataset.index)];input.checked=state.selected.has(toolName(item));input.setAttribute('aria-checked',String(input.checked));});
+    if(focused){const replacement=[...get('list').querySelectorAll('input[type="checkbox"]')].find(input=>toolName(displayed[Number(input.dataset.index)])===focused);replacement?.focus();}
     const total = merged().length, extras = JSON.parse(state.extras).filter(Boolean).length, limit = window.BasalUI.toolLimit(state.model);
     const clashes = merged().some(item => [...state.card.querySelectorAll('[data-extra]:checked')].some(extra => extra.dataset.extra === toolName(item)));
     get('status').textContent = t('{selected} selected, {total} merged tools.', {selected:state.selected.size,total}) + ' ' +

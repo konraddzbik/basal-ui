@@ -2,7 +2,7 @@
 
 // Fine-tune shares the app's catalog and status events; it does not own a polling timer.
 (() => {
-  const {t, ts, esc, api, $, toast} = window.BasalUI;
+  const {t, ts, esc, pct, api, $, toast, act, confirmDialog, refreshStatus} = window.BasalUI;
   const block=$('#finetuneBlock');
   block.innerHTML=`<div class="section-head"><h3>${t('Fine-tune')}</h3></div>
     <p>${t('Adapt a downloaded bf16 basal or Attached model using labelled Decisions. The base weights are not changed.')}</p>

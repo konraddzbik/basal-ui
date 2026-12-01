@@ -10,6 +10,7 @@ let memoryData=null,memoryError=null,memorySequence=0,memoryInFlight=false;
 let sourceUrl=null, fetchInfo=null, replayLocked=false, fetchOperation=null, fetchGeneration=0, applyingFetch=false;
 let serveData=null, serveHost='127.0.0.1', statusCache=null, connectTab='curl';
 let selectedModel=localStorage.getItem('basal-ui.model')||'', previousDownloads=new Set(), rowsSignature='', playgroundSignature='';
+function setSelectedMedia(value){selectedMedia=value;}
 const mcpGroup=document.createElement('fieldset');
 mcpGroup.className='mcp-settings';
  mcpGroup.innerHTML=`<legend>${t('MCP')}</legend><div class="mcp-setting"></div><p id="mcpAvailability" class="muted" role="status"></p><div class="mcp-hint"></div><div class="field"><span>${t('Endpoint')}</span><code id="mcpEndpoint"></code></div><div class="field" id="mcpClient"><span>${t('Client connection')}</span><pre><code id="connectMcp"></code></pre><div class="mcp-connect-hint"></div><button id="copyMcpConnect" class="btn ghost icon-button" type="button" data-variant="outline">${t('Copy snippet')}</button></div>`;
@@ -2108,6 +2109,21 @@ function renderInference(s) {
   const idle=last?t('Idle · last decision {ago} ago',{ago:ago(Date.now()/1000-last)}):t('Idle');
   $('#inferenceNow').innerHTML=rows.length?rows.join(''):`<div class="inference-row idle"><span class="status-dot"></span><span class="muted">${esc(idle)}</span></div>`;
 }
+function sameLoadedRowShape(current,next){
+  if(current.nodeType!==next.nodeType)return false;
+  if(current.nodeType===Node.ELEMENT_NODE&&current.tagName!==next.tagName)return false;
+  const left=current.childNodes,right=next.childNodes;
+  if(left.length!==right.length)return false;
+  for(let index=0;index<left.length;index++)if(!sameLoadedRowShape(left[index],right[index]))return false;
+  return true;
+}
+function patchLoadedRow(current,next){
+  if(current.nodeType===Node.TEXT_NODE){if(current.nodeValue!==next.nodeValue)current.nodeValue=next.nodeValue;return;}
+  if(current.nodeType!==Node.ELEMENT_NODE)return;
+  for(let index=current.attributes.length-1;index>=0;index--){const attribute=current.attributes[index];if(attribute.name!=='data-reconcile-key'&&!(current.tagName==='DETAILS'&&attribute.name==='open')&&!next.hasAttribute(attribute.name))current.removeAttribute(attribute.name);}
+  for(const attribute of next.attributes)if(!(current.tagName==='DETAILS'&&attribute.name==='open')&&current.getAttribute(attribute.name)!==attribute.value)current.setAttribute(attribute.name,attribute.value);
+  for(let index=0;index<current.childNodes.length;index++)patchLoadedRow(current.childNodes[index],next.childNodes[index]);
+}
 function renderLoadedRows(models) {
   const active=document.activeElement, focused=active?.closest('#loadedModels [data-unload],#loadedModels [data-restart]');
   const focusAction=focused?.hasAttribute('data-unload')?'unload':focused?'restart':null, focusId=focused?.dataset[focusAction]??null;
@@ -2122,10 +2138,20 @@ function renderLoadedRows(models) {
     const optionChips=Object.entries(m.options||{}).filter(([k])=>k!=='mode').map(([k,v])=>`<span class="chip" title="${t('load option')}">${esc(v===true?k:v===false?t('no {option}',{option:k}):`${k} ${Array.isArray(v)?v.join('–'):v}`)}</span>`).join('');
     return `<div class="model-row${m.kind==='comparison'?' comparison-model':''}"><div class="model-row-main"><span class="status-dot${m.state==='ready'?' ready':m.state==='error'?' error':''}${answering(m)?' active':''}"></span><span class="state-pill">${esc(t(m.state))}${answering(m)?` · ${esc(t("running"))}`:""}</span><strong>${esc(modelLabel(m))}</strong>${chips}${optionChips}${['comparison','cascade'].includes(m.kind)?'':`<button type="button" class="model-card-open" data-id="${esc(m.id)}" aria-label="${t('Model information')}">ⓘ</button>`}<span class="chip model-load">${esc(load)}</span></div><div class="muted model-row-meta">${m.kind==='comparison'?t('Reported server memory: {memory} (outside the basal budget)',{memory:m.reported_memory_bytes==null?t('Not reported'):gb(m.reported_memory_bytes)}):stats?t('{estimated} estimated → {resident} resident · {requests} · avg prob {prob}',{estimated:m.est_memory_bytes==null?t('unknown'):gb(m.est_memory_bytes),resident:m.rss_bytes==null?'—':gb(m.rss_bytes),requests:tp(stats.requests,'{n} request','{n} requests'),prob:pct(stats.avg_best_prob)}):t('{estimated} estimated → {resident} resident',{estimated:m.est_memory_bytes==null?t('unknown'):gb(m.est_memory_bytes),resident:m.rss_bytes==null?'—':gb(m.rss_bytes)})}</div>${progress}${warning}${m.error?`<div class="reason">${esc(m.error)}</div>`:''}<div class="model-row-actions">${actions}</div></div>`;
   }).join(''):`<div class="empty">${t('No model loaded · {link}',{link:`<a href="#manager/library">${t('Load a model')}</a>`})}</div>`;
-  const list=$('#loadedModels');
-  if(models.length)window.BasalUI.reconcile(list,model=>model.id,models,model=>rendered.children[models.indexOf(model)],(node,model)=>{
-    const next=rendered.children[models.indexOf(model)];
-    if(node.outerHTML!==next.outerHTML){node.className=next.className;node.innerHTML=next.innerHTML;}
+  const list=$('#loadedModels'), renderedRows=new Map([...rendered.children].map((node,index)=>[models[index].id,node]));
+  if(models.length)window.BasalUI.reconcile(list,model=>model.id,models,model=>renderedRows.get(model.id),(node,model)=>{
+    const next=renderedRows.get(model.id);
+    if(node.className===next.className&&node.innerHTML===next.innerHTML)return;
+    if(sameLoadedRowShape(node,next)){patchLoadedRow(node,next);return;}
+    const actions=new Map([...node.querySelectorAll('[data-restart],[data-unload]')].map(button=>[`${button.hasAttribute('data-restart')?'restart':'unload'}:${button.dataset.restart||button.dataset.unload}`,button]));
+    node.className=next.className;node.innerHTML=next.innerHTML;
+    for(const fresh of node.querySelectorAll('[data-restart],[data-unload]')){
+      const retained=actions.get(`${fresh.hasAttribute('data-restart')?'restart':'unload'}:${fresh.dataset.restart||fresh.dataset.unload}`);
+      if(!retained)continue;
+      [...retained.attributes].forEach(attribute=>retained.removeAttribute(attribute.name));
+      [...fresh.attributes].forEach(attribute=>retained.setAttribute(attribute.name,attribute.value));
+      retained.textContent=fresh.textContent;fresh.replaceWith(retained);
+    }
   });
   else list.replaceChildren(...rendered.childNodes);
   $('#loadedModels').querySelectorAll('[data-restart]').forEach(b=>b.onclick=()=>act(()=>restartOne(b.dataset.restart)));
@@ -3180,11 +3206,13 @@ loadMemorySettings();
 loadPresets();refreshUpdates();
 initialLoading=true;updatePendingStatus();
  (async()=>{try{renderHardware(await api('/api/hardware'));}catch(e){$('#deviceName').textContent=t('Hardware unavailable: {message}',{message:e.message});}try{await Promise.all([loadSettings(),loadModels(),loadExamples(),refreshStatus(),loadServe()]);restorePlaygroundLanguageDraft();}finally{initialLoading=false;updatePendingStatus();}})();
-Object.assign(window.BasalUI, {api: (...args) => window.api(...args), esc, setChecked, confirmDialog, toast, $, gb, pct, num, shortName, modelEntry, modelLabel, t, ts, tp});
+Object.assign(window.BasalUI, {api: (...args) => window.api(...args), esc, setChecked, confirmDialog, toast, $, gb, pct, num, shortName, modelEntry, modelLabel, t, ts, tp, act, copyText, refreshStatus, rerenderFilters, selectModelsTab, showView, buildRequest, connectionEndpoint, syncRequest, parseQuestionCard, updateGateReferences, refreshOpenGates, renderSelectedMedia, showMediaError, decisionBase, certificateGap, decisionView, RESULT_VIEWS, modelEvidenceStamp, invalidateModelEvidence, readyModels, mediaTitle, comparisonBadge, readCostRows, renderCostMatrix, addQuestion, setSelectedMedia});
 Object.defineProperties(window.BasalUI, {
   modelData: {get: () => modelData},
   statusCache: {get: () => statusCache},
   serveData: {get: () => serveData, set: value => { serveData = value; }},
   hw: {get: () => hw},
   examples: {get: () => examples},
+  selectedModel: {get: () => selectedModel},
+  selectedMedia: {get: () => selectedMedia},
 });
