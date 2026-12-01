@@ -15,6 +15,7 @@ import sys
 import time
 import uuid
 from contextlib import suppress
+from functools import cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -756,12 +757,32 @@ def keys() -> list[dict]:
 
 
 class KeyFileOwner:
-    """Per-Gateway state for this process's internal API-key digest."""
+    """Per-settings-path state for this process's internal API-key digest."""
 
     __slots__ = ("internal_sha256",)
 
     def __init__(self):
-        self.internal_sha256 = None
+        self.internal_sha256: str | None = None
+
+
+class SettingsPathState:
+    """Process-local state that follows one configured settings path."""
+
+    __slots__ = ("path", "key_file_owner")
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.key_file_owner = KeyFileOwner()
+
+
+@cache
+def _settings_path_state(path: Path) -> SettingsPathState:
+    return SettingsPathState(path)
+
+
+def key_file_owner() -> KeyFileOwner:
+    """Return this process's API-key owner for the active settings path."""
+    return _settings_path_state(_settings_path()).key_file_owner
 
 
 @locked
@@ -849,6 +870,7 @@ def _alive(pid: int) -> bool:
 
 def _sync_key_files(data: dict, owner: KeyFileOwner | None = None) -> None:
     """Rewrite every live instance's key file with the current user keys; drop the files of dead processes."""
+    owner = owner if owner is not None else key_file_owner()
     settings_path = _settings_path()
     prefix = f"{settings_path.stem}.keys-"
     for path in settings_path.parent.iterdir():
@@ -863,16 +885,10 @@ def _sync_key_files(data: dict, owner: KeyFileOwner | None = None) -> None:
         if not _alive(pid):
             path.unlink(missing_ok=True)
             continue
-        if pid == os.getpid() and owner is not None:
+        if pid == os.getpid():
             internal = (
                 [{"name": "basal-ui", "sha256": owner.internal_sha256, "admin": True}] if owner.internal_sha256 else []
             )
-        elif pid == os.getpid():
-            try:
-                records = json.loads(path.read_text(encoding="utf-8"))["keys"]
-                internal = [record for record in records if isinstance(record, dict) and record.get("admin")]
-            except (OSError, ValueError, KeyError, TypeError):
-                internal = []
         else:
             try:
                 internal = [r for r in json.loads(path.read_text(encoding="utf-8"))["keys"] if r.get("admin")]
@@ -886,6 +902,7 @@ def keys_file(internal_sha256: str, owner: KeyFileOwner | None = None) -> Path:
     """This process's API server key file (format: basal_ui/auth.py): the user's keys and this app's own admin key."""
 
     path = _keys_path()
+    owner = owner if owner is not None else key_file_owner()
     if owner is not None:
         owner.internal_sha256 = internal_sha256
     records = _user_records(load()) + [{"name": "basal-ui", "sha256": internal_sha256, "admin": True}]

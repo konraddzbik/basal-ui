@@ -555,3 +555,19 @@ def test_key_owner_preserves_local_admin_digest_when_sidecar_is_corrupt(tmp_path
     records = json.loads(path.read_text())["keys"]
     assert {"name": "basal-ui", "sha256": "a" * 64, "admin": True} in records
     assert any(record["name"] == "laptop" and not record["admin"] for record in records)
+
+
+@pytest.mark.parametrize("sidecar", ["{}", "not-json", '{"keys":[null]}'])
+def test_ownerless_key_mutations_preserve_admin_digest_after_sidecar_corruption(tmp_path, monkeypatch, sidecar):
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    path = settings.keys_file("a" * 64)
+
+    path.write_text(sidecar)
+    settings.create_key("laptop")
+    records = json.loads(path.read_text())["keys"]
+    assert {"name": "basal-ui", "sha256": "a" * 64, "admin": True} in records
+
+    path.write_text(sidecar)
+    settings.delete_key("laptop")
+    records = json.loads(path.read_text())["keys"]
+    assert {"name": "basal-ui", "sha256": "a" * 64, "admin": True} in records
