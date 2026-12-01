@@ -4,6 +4,7 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 
 ## Interface
 
+- Restore high-contrast keyboard focus, complete tab and toggle accessibility states, and preserve focus across editor updates.
 - Share popover surfaces across Tools, Appearance and Playground Request settings. Escape closes either header menu and restores focus, theme selection returns focus to Appearance, Space remains the native checkbox toggle, and Enter on a form checkbox does not submit the form. [Tools in light English](images/issue-144-controls.png) and [Appearance in dark Polish](images/issue-144-appearance-dark-pl.png).
 - Serialize Scheduled Batch across instances sharing settings, compact malformed History rows at rotation, and improve
   Cascade name validation, dialog accessibility, and Polish start errors.
