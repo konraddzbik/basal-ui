@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 import pytest
 from fastapi.testclient import TestClient
 
-from basal_ui import engine, settings
+from basal_ui import engine, processes, settings
 from basal_ui.app import create_app
 from basal_ui.fleet import ComparisonRunner, Fleet, Runner
 from basal_ui.gateway import build_app
@@ -749,7 +749,7 @@ def test_comparison_batch_snapshot_is_removed_on_rejected_start_and_failure(app_
 def test_comparison_batch_snapshot_removed_on_cancel(app_client, child, tmp_path, monkeypatch):
     import threading
 
-    from basal_ui import batch, jobs
+    from basal_ui import batch
 
     client, fleet = app_client
     _, model = attach(client, child)
@@ -765,13 +765,13 @@ def test_comparison_batch_snapshot_removed_on_cancel(app_client, child, tmp_path
         return original(*args, **kwargs)
 
     stopped = threading.Event()
-    terminate = jobs.terminate
+    terminate = processes.terminate
 
     def stop_process(proc):
         terminate(proc)
         stopped.set()
 
-    monkeypatch.setattr(jobs, "terminate", stop_process)
+    monkeypatch.setattr(processes, "terminate", stop_process)
     monkeypatch.setattr(fleet, "start_model_job", capture)
     try:
         assert client.post("/api/batch", json=body).status_code == 202
@@ -1072,3 +1072,26 @@ def test_score_criteria_precedence_and_rounding_are_preserved(app_client, child)
     )
     assert response.status_code == 200 and response.json()["answers"]["q"] == {**answer, "calibrated": False}
     assert child.seen[-1][1]["questions"]["q"] == question
+
+
+def test_comparison_runner_does_not_block_directory_maintenance(tmp_path, monkeypatch):
+    """A Comparison model owns no local process, so models-directory maintenance never waited for it."""
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    fleet = Fleet(
+        lambda: tmp_path,
+        lambda: "cpu",
+        settings,
+        lambda: HW,
+        stats=Stats(tmp_path / "stats.json"),
+        history=History(tmp_path / "history.jsonl"),
+    )
+    try:
+        fleet.runners["comparison:x/m"] = ComparisonRunner(
+            {"id": "x", "name": "X", "base_url": "http://unused", "decisions_url": None}, {"id": "m"}, None
+        )
+        assert fleet.while_idle(lambda: "changed") == "changed"
+        fleet.runners["basal"] = Runner()
+        with pytest.raises(RuntimeError, match="unload every model"):
+            fleet.while_idle(lambda: "changed")
+    finally:
+        fleet.shutdown()

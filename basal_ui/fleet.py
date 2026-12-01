@@ -20,7 +20,8 @@ from . import catalog, hardware, settings
 from . import options as load_options
 from .compat import DECISIONS, child_request, openai_error_body
 from .history import make_record
-from .jobs import Jobs, LogBuffer, child_environment, terminate
+from .jobs import Jobs, LogBuffer
+from .processes import child_environment, start_cancellable_process, terminate
 
 START_TIMEOUT_S = 1800  # --mode fast compiles for 4-17 minutes on the first start (README, Serving modes)
 MODEL_LOGS_KEPT = 10  # log buffers of unloaded models kept for the Logs view
@@ -163,12 +164,6 @@ class Downloads:
                 else:
                     del self.records[repo]
         return out
-
-
-def _child_process_group():
-    if os.name == "posix":
-        return {"start_new_session": True}
-    return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
 
 
 def _child_settings(serve, calibration=None):
@@ -483,19 +478,12 @@ class Runner:
                 self.base_url = f"http://127.0.0.1:{port}"
                 base_url = self.base_url
                 self.serve_snapshot = _child_settings(serve, calibration)
-                self.process = proc = subprocess.Popen(
+                process = start_cancellable_process(
                     command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
                     env=child_environment({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"} if local_only else {}),
-                    **_child_process_group(),
                 )
-                self.log_thread = log_thread = threading.Thread(target=self._read_logs, args=(proc,), daemon=True)
+                self.process = proc = process.proc
+                self.log_thread = log_thread = threading.Thread(target=self._read_logs, args=(process,), daemon=True)
                 log_thread.start()
             self.event("info", f"{v.id}: basal-serve starting on 127.0.0.1:{port}: {shlex.join(map(str, command))}")
             deadline = time.monotonic() + START_TIMEOUT_S
@@ -561,11 +549,15 @@ class Runner:
                 self.event("error", f"{v.id}: {exc}")
             self._terminate(proc)
 
-    def _read_logs(self, proc):
-        for line in proc.stdout:
-            self.log.append(line.rstrip())
-            if "basal: warning:" in line and "its temperatures and certified thresholds may not hold" in line:
-                proc.calibration_origin_warning = line.rstrip()
+    def _read_logs(self, process):
+        proc = process.proc
+        try:
+            for line in proc.stdout:
+                self.log.append(line.rstrip())
+                if "basal: warning:" in line and "its temperatures and certified thresholds may not hold" in line:
+                    proc.calibration_origin_warning = line.rstrip()
+        finally:
+            process.close_pipe()
 
     def _exit_error(self, proc, log_thread):
         # A descendant may keep stdout open after the child exits; never block status indefinitely.
@@ -712,20 +704,10 @@ class CascadeRunner:
                 if gen != self.gen:
                     raise RuntimeError("cascade start cancelled")
                 self.command, self.base_url = argv, base_url
-                self.process = proc = subprocess.Popen(
-                    argv,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    env=env,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    **_child_process_group(),
-                )
+                process = start_cancellable_process(argv, env=env)
+                self.process = proc = process.proc
                 sock.close()
-            threading.Thread(target=self._read_logs, args=(proc,), daemon=True).start()
+            threading.Thread(target=self._read_logs, args=(process,), daemon=True).start()
             deadline = time.monotonic() + START_TIMEOUT_S
             while time.monotonic() < deadline:
                 with self.lock:
@@ -767,9 +749,12 @@ class CascadeRunner:
             Runner._terminate(proc)
             raise
 
-    def _read_logs(self, proc):
-        for line in proc.stdout:
-            self.log.append(line.rstrip())
+    def _read_logs(self, process):
+        try:
+            for line in process.proc.stdout:
+                self.log.append(line.rstrip())
+        finally:
+            process.close_pipe()
 
     @property
     def pid(self):
@@ -1811,18 +1796,41 @@ class Fleet:
                 for r in [*self.runners.values(), *self.temporary.values()]
             )
 
+    def maintenance_blockers(self, *, include_transient=False):
+        """Return the first active blocker while the caller holds ``Fleet.lock``.
+
+        The checks short-circuit in maintenance order, avoiding later download or job locks once activity already
+        prevents maintenance. Add-on installation includes shutdown, active requests, retiring runners and leases.
+        """
+        if include_transient and self.stopping:
+            return "stopping"
+        if include_transient and self.engine_addon_installing:
+            return "engine_addon_installing"
+        if any(not isinstance(runner, ComparisonRunner) for runner in self.runners.values()):
+            return "runners"
+        if self.temporary:
+            return "temporary"
+        if self.downloads.any_alive():
+            return "downloads"
+        if include_transient and self.inflight:
+            return "inflight"
+        if self.reserved:
+            return "reserved"
+        if self.finetune_deleting:
+            return "finetune_deleting"
+        if include_transient and self.retiring:
+            return "retiring"
+        if include_transient and self.leases:
+            return "leases"
+        if self.jobs.running():
+            return "jobs"
+        return None
+
     def while_idle(self, fn):
         """fn() with no model, job child and download running, atomically with load()."""
         with self.lock:
             self._check_addon_maintenance()
-            if (
-                any(not isinstance(r, ComparisonRunner) for r in self.runners.values())
-                or self.temporary
-                or self.downloads.any_alive()
-                or self.reserved
-                or self.finetune_deleting
-                or self.jobs.running()
-            ):
+            if self.maintenance_blockers() is not None:
                 raise RuntimeError("unload every model before changing the models directory")
             return fn()
 

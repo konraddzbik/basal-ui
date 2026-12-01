@@ -22,7 +22,7 @@ from pathlib import Path
 import httpx
 from playwright.sync_api import sync_playwright
 
-from basal_ui.jobs import _group_alive, terminate
+from basal_ui.processes import group_alive, terminate
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "docs" / "images"
@@ -117,16 +117,16 @@ def stop(proc):
             os.killpg(group, signal.SIGTERM)
     terminate(proc)
     deadline = time.monotonic() + 5
-    while any(_group_alive(group) for group in groups):
+    while any(group_alive(group) for group in groups):
         if time.monotonic() >= deadline:
             break
         time.sleep(0.1)
-    remaining = [group for group in groups if _group_alive(group)]
+    remaining = [group for group in groups if group_alive(group)]
     for group in remaining:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(group, signal.SIGKILL)
     deadline = time.monotonic() + 5
-    while any(_group_alive(group) for group in remaining) and time.monotonic() < deadline:
+    while any(group_alive(group) for group in remaining) and time.monotonic() < deadline:
         time.sleep(0.1)
 
 
