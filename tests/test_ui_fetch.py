@@ -460,6 +460,8 @@ def test_worker_capacity_refuses_before_starting_another_worker(monkeypatch):
             await manager.close()
         assert all(task.done() for task in tasks)
 
+    asyncio.run(exercise())
+
 
 def test_malformed_worker_json_is_a_structured_fetch_error(monkeypatch):
     async def exercise():
@@ -579,6 +581,7 @@ def test_cancelled_worker_with_backpressured_stdout_is_reaped(monkeypatch, tmp_p
     async def exercise():
         original_spawn = asyncio.create_subprocess_exec
         ready = tmp_path / "stdout-backpressured"
+        paused = asyncio.Event()
         script = (
             "import os, signal, sys\n"
             "os.set_blocking(1, False)\n"
@@ -614,6 +617,7 @@ def test_cancelled_worker_with_backpressured_stdout_is_reaped(monkeypatch, tmp_p
                 return await self.process.wait()
 
         async def spawn(*_args, **kwargs):
+            kwargs["limit"] = 1024
             process = await original_spawn(sys.executable, "-c", script, str(ready), **kwargs)
             wrapped = Process(process)
             children.append(wrapped)
@@ -621,7 +625,10 @@ def test_cancelled_worker_with_backpressured_stdout_is_reaped(monkeypatch, tmp_p
 
         class Request:
             async def is_disconnected(self):
-                return ready.exists()
+                if children and ready.exists() and children[0].stdout._paused:
+                    paused.set()
+                    return True
+                return False
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
         manager = fetch.FetchManager(timeout=8)
@@ -634,10 +641,11 @@ def test_cancelled_worker_with_backpressured_stdout_is_reaped(monkeypatch, tmp_p
             await process.stdout.read()
             await process.wait()
             await asyncio.gather(task, return_exceptions=True)
-        assert cleaned_in_time
+        assert cleaned_in_time and paused.is_set() and ready.exists()
         with pytest.raises(fetch.FetchError) as error:
             await task
         assert error.value.code == "fetch_cancelled"
+        assert await asyncio.wait_for(children[0].stdout.read(), timeout=2) == b""
 
     asyncio.run(exercise())
 

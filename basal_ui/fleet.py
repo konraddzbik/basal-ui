@@ -894,7 +894,9 @@ class ComparisonRunner:
             try:
                 data = response.json()
                 if self.server.get("decisions_url"):
-                    data = decisions_to_systemone(data, {**body, "model": self.model_name})
+                    request = {key: value for key, value in body.items() if key not in {"media", "images", "audio"}}
+                    request["model"] = self.model_name
+                    data = decisions_to_systemone(data, request)
                 data = comparison_response(data, body, self.model_name)
                 response = httpx.Response(200, json=data)
             except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError):

@@ -452,7 +452,14 @@ def test_hosted_image_and_visible_keys_preserved(app_client, child):
     assert len(child.seen) == count
 
 
-def test_hosted_comparison_reply_does_not_decode_media(monkeypatch):
+@pytest.mark.parametrize(
+    "media",
+    [
+        {"media": [{"type": "image", "data": "aGk="}]},
+        {"images": ["data:image/png;base64,aGk="]},
+    ],
+)
+def test_hosted_comparison_reply_does_not_decode_media(monkeypatch, media):
     import httpx
 
     from basal_ui import compat
@@ -462,10 +469,7 @@ def test_hosted_comparison_reply_does_not_decode_media(monkeypatch):
         {"id": "provider/model", "modalities": ["image"]},
         None,
     )
-    body = {
-        **BODY,
-        "media": [{"type": "image", "data": "aGk="}],
-    }
+    body = {**BODY, **media}
     response = httpx.Response(
         200,
         json={
