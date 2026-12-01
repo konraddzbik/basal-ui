@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Body, HTTPException
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 
 from ..errors import CodedError
 from ..fleet import CascadeMemberNotLoaded, upstream_error
@@ -58,8 +58,15 @@ def create_router(context: AppContext):
                     local = host.lower() == "localhost"
                 consent = body.get("consent", False)
                 if not local and consent is not True:
-                    raise CodedError(
-                        400, "CONSENT_REQUIRED", f"Consent is required to send requests to {host}"
+                    return JSONResponse(
+                        {
+                            "detail": {
+                                "code": "CONSENT_REQUIRED",
+                                "detail": f"Consent is required to send requests to {host}",
+                                "params": {},
+                            }
+                        },
+                        status_code=400,
                     )
                 record = settings_mod.add_decision_server(body.get("name"), url, consent, body.get("key"))
                 try:
