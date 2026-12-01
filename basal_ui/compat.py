@@ -97,7 +97,7 @@ MAX_MEDIA_BYTES = 20 * 1024 * 1024  # basal/media.py MAX_BYTES
 
 def _decoded_size(encoded, status, what):
     """Bytes a base64 string decodes to; the length bound is checked first so an oversized item never gets decoded."""
-    if len(encoded) * 3 // 4 > MAX_MEDIA_BYTES:
+    if len(encoded) > ((MAX_MEDIA_BYTES + 2) // 3) * 4:
         raise ValueError((status, "media item exceeds 20 MiB", "INVALID_REQUEST"))
     try:
         size = len(base64.b64decode(encoded, validate=True))
@@ -108,8 +108,8 @@ def _decoded_size(encoded, status, what):
     return size
 
 
-def _data_url(value, status=400):
-    """(mime, base64 payload, decoded size) of a data URL; remote URLs are refused."""
+def _data_url(value, expected_type, status=400):
+    """(mime, base64 payload, decoded size) of a data URL with the expected MIME type; remote URLs are refused."""
     if not isinstance(value, str):
         raise ValueError((status, "media URL must be a data URL", "INVALID_REQUEST"))
     if value.startswith(("http://", "https://")):
@@ -117,13 +117,19 @@ def _data_url(value, status=400):
     match = re.fullmatch(r"data:([^;,]+);base64,(.+)", value, re.DOTALL)
     if not match:
         raise ValueError((status, "media must be a base64 data URL", "INVALID_REQUEST"))
-    return match.group(1), match.group(2), _decoded_size(match.group(2), status, "media data URL")
+    mime, data = match.group(1), match.group(2)
+    if not mime.lower().startswith(f"{expected_type}/"):
+        raise ValueError((422, f"media data URL must have {expected_type} MIME type", "INVALID_REQUEST"))
+    return mime, data, _decoded_size(data, status, "media data URL")
 
 
 def systemone_media(body):
     """The vLLM-style `images` / `audio` data-URL arrays folded into basal's `media` items, every item validated."""
     out = dict(body)
-    media = list(out.get("media") or [])
+    media_value = out.get("media")
+    if media_value is not None and not isinstance(media_value, list):
+        raise ValueError((422, "media must be an array", "INVALID_REQUEST"))
+    media = list(media_value or [])
     image_values, audio_values = out.get("images", []), out.get("audio", [])
     if not isinstance(image_values, list):
         raise ValueError((422, "images must be an array", "INVALID_REQUEST"))
@@ -140,15 +146,13 @@ def systemone_media(body):
             raise ValueError((422, "invalid media item", "INVALID_REQUEST"))
         value = item["data"]
         if value.startswith("data:"):
-            _data_url(value, 422)
+            _data_url(value, item["type"], 422)
         else:
             _decoded_size(value, 422, "media data")
     for field, kind, values in (("images", "image", image_values), ("audio", "audio", audio_values)):
         out.pop(field, None)
         for value in values:
-            mime, data, _ = _data_url(value, 422)
-            if not mime.startswith(f"{kind}/"):
-                raise ValueError((422, f"{field} entries must have {kind} MIME types", "INVALID_REQUEST"))
+            _, data, _ = _data_url(value, kind, 422)
             media.append({"type": kind, "data": data})
     if media:
         out["media"] = media
@@ -210,7 +214,7 @@ def decision_body(body):
                 if part.get("type") == "input_text" and isinstance(part.get("text"), str):
                     texts.append(part["text"])
                 elif part.get("type") == "input_image":
-                    _, data, size = _data_url(part.get("image_url"), 400)
+                    _, data, size = _data_url(part.get("image_url"), "image")
                     if size > 20 * 1024 * 1024:
                         raise ValueError((400, "media item exceeds 20 MiB", "INVALID_REQUEST"))
                     media.append({"type": "image", "data": data})
@@ -241,6 +245,8 @@ def decision_body(body):
             raise ValueError((400, "question needs a supported type and non-empty instructions", "INVALID_REQUEST"))
         if name is not None and (not isinstance(name, str) or name in names):
             raise ValueError((400, "question names must be unique strings", "INVALID_REQUEST"))
+        if name == "":
+            raise ValueError((400, "question names must not be empty", "INVALID_REQUEST"))
         if name is not None:
             names.add(name)
         key = name or f"q{i}"
@@ -630,7 +636,7 @@ def systemone_to_decisions(body):
 
 def decisions_to_systemone(response, original):
     """Convert Decisions answers using the same names and score keys used by decision_body."""
-    _, spec, values = decision_body(systemone_to_decisions(original))
+    _, spec, values = decision_body(systemone_to_decisions({**original, "media": []}))
     answers = {}
     by_name = {answer.get("name"): answer for answer in response["answers"]}
     for name, kind, key in spec:

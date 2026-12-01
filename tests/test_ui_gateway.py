@@ -125,6 +125,100 @@ def test_gateway_rejects_untrusted_host_on_forwarding_routes(fleet):
     assert response.status_code in (400, 403)
 
 
+def test_deeply_nested_json_has_a_typed_invalid_json_response(fleet):
+    nested = "[" * 10_000 + "0" + "]" * 10_000
+    with TestClient(build_app(fleet, fleet.stats), base_url="http://127.0.0.1") as client:
+        response = client.post(
+            "/v1/systemone",
+            content=nested,
+            headers={"content-type": "application/json"},
+        )
+    assert response.status_code == 400
+    assert response.json() == {"error": "malformed JSON", "code": "INVALID_JSON"}
+
+
+def test_ipv6_gateway_probe_uses_ipv6_socket_family(fleet, monkeypatch):
+    from basal_ui import gateway as gateway_module
+
+    config = {**settings.serve_settings(), "enabled": True, "host": "::", "port": 8123}
+    monkeypatch.setattr(settings, "serve_settings", lambda: config)
+    families = []
+
+    class ProbeSocket:
+        def __init__(self, family, *_args):
+            families.append(family)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def setsockopt(self, *_args):
+            pass
+
+        def bind(self, _address):
+            raise OSError("address is occupied")
+
+    monkeypatch.setattr(
+        gateway_module.socket,
+        "getaddrinfo",
+        lambda host, port, **_kwargs: [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", (host, port, 0, 0))],
+    )
+    monkeypatch.setattr(gateway_module.socket, "socket", ProbeSocket)
+    status = Gateway(fleet, settings, fleet.stats).start()
+    assert families == [socket.AF_INET6]
+    assert status["error"] == "port 8123 on :: is in use"
+
+
+def test_status_does_not_report_a_dead_gateway_thread_as_running(fleet):
+    class DeadThread:
+        def is_alive(self):
+            return False
+
+    settings.update_serve({"enabled": True, "port": 8123})
+    gateway = Gateway(fleet, settings, fleet.stats)
+    gateway.thread = DeadThread()
+    gateway.snapshot = {
+        "host": "127.0.0.1",
+        "port": 8123,
+        "require_key": False,
+        "cors_origins": [],
+        "mcp": False,
+    }
+    status = gateway.status()
+    assert status["running"] is False
+    assert status["url"] is None
+
+
+def test_restart_holds_gateway_lock_through_start(fleet, monkeypatch):
+    gateway = Gateway(fleet, settings, fleet.stats)
+    monkeypatch.setattr(gateway, "stop", lambda: True)
+    attempted = threading.Event()
+    acquired = []
+
+    def start():
+        def acquire_lock():
+            locked = gateway.lock.acquire(blocking=False)
+            acquired.append(locked)
+            if locked:
+                gateway.lock.release()
+            attempted.set()
+
+        contender = threading.Thread(target=acquire_lock)
+        contender.start()
+        assert attempted.wait(5)
+        contender.join(5)
+        assert not contender.is_alive()
+
+    monkeypatch.setattr(gateway, "start", start)
+    restart = threading.Thread(target=gateway.restart)
+    restart.start()
+    restart.join(5)
+    assert not restart.is_alive()
+    assert acquired == [False]
+
+
 def test_gateway_checks_host_before_auth_and_key_usage(fleet):
     app = build_app(fleet, fleet.stats)
     with TestClient(app, base_url="http://127.0.0.1") as client:
