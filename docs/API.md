@@ -18,6 +18,8 @@ The model options endpoint reports availability of each server limit in `limits_
 
 ## Local app management API
 
+These local management routes live on the **UI port** (default `7860`), not the external API-server gateway port.
+
 `GET /api/memory` and `PUT /api/memory` expose `idle_unload_minutes` under memory settings: `null` disables idle unloading (default), otherwise a whole integer from 1 through 9,007,199,254,740,991 minutes is required. Changing the timeout starts a fresh countdown for already-loaded models. `GET /api/status` reports idle unloads in `idle_unloads`, keyed by model ID with `code` (`idle_unload`), `minutes` and Unix time `at`; a new load clears its entry. Idle unloading keeps remembered models and does not reload on a request.
 `GET /api/memory/live` returns `time`, `host`, `runtimes` and `other`. Runtime records preserve unknown measurements as
 `null`; zero means measured zero. `other` subtracts all runtime process totals when host-used RAM is known, every
@@ -52,60 +54,38 @@ A valid empty model list is `ok` with no models and does not force RSS to zero. 
 With neither API confirmation nor a matching process, the provider is omitted. Host configuration follows
 [`OLLAMA_HOST`](https://github.com/ollama/ollama/blob/main/envconfig/config.go).
 
-Fleet process totals include every measured non-idle Fleet child, while model breakdowns list ready models only.
-`cache_bytes` is the Engine state cache only while active, and `cache_pool` identifies its memory pool (`vram`,
-`ram`, or `unified`); context bytes and disk-backed cold-cache bytes remain `null` when unavailable. Engine context
-token limits are not byte measurements. On non-unified hosts process RSS and host RAM are compared only where their
-basis is known to agree. Linux `ram_used` and `other` are `null` because `MemAvailable` and RSS account for
-reclaimable pages differently. On unified-memory hosts Fleet uses `rss_excludes_gpu`, so `other` is `null`; RSS
-does not include GPU allocations.
-discrete GPUs and accounting basis), `runtimes` (per-model process bytes and measured cache bytes) and `other`.
-Host-used RAM and Fleet RSS are both `resident` on non-unified hosts, where GPU VRAM is reported separately. On
-unified-memory hosts Fleet uses `rss_excludes_gpu`, so `other` is `null`; RSS does not include Metal/MLX GPU allocations.
-`other` is present only when host and runtime totals share an accounting basis. SGLang is confirmed by the non-empty
-`model_path` from loopback `GET /get_model_info` and its process RSS is matched against `sglang.launch_server` (including
-runtime overhead). The URL defaults to `http://127.0.0.1:30000` and can be changed with `BASAL_UI_SGLANG_URL`; only
-loopback URLs are accepted. Model, context and cache bytes remain `null` when unavailable. The provider does not infer
-bytes from SGLang server-info token limits / memory fractions or optional Prometheus metrics. See SGLang's
-[native APIs](https://docs.sglang.ai/docs/basic_usage/native_api.md),
-[server implementation](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/entrypoints/http_server.py)
-and [metrics reference](https://docs.sglang.ai/docs/references/production_metrics.md). Engine context token limits are
-not byte measurements. The existing `GET` and `PUT /api/memory` routes continue to manage memory settings.
-On non-unified hosts process RSS and host RAM are compared only where their basis is known to agree. Linux
-discrete GPUs and accounting basis), `runtimes` (per-runtime process bytes and model/cache measurements) and `other`.
-Host-used RAM and Fleet RSS are both `resident` on non-unified hosts, where GPU VRAM is reported separately. Linux
-`ram_used` and `other` are `null` because `MemAvailable` and RSS account for reclaimable pages differently. On
-unified-memory hosts Fleet uses `rss_excludes_gpu`; RSS does not include GPU allocations.
-`other` subtracts every runtime with measured process bytes, including one whose API is down, and is present only when
-no runtime total is unknown and every nonzero runtime total shares the host's accounting basis. A measured zero total
-needs no shared accounting basis; for example, an empty Fleet on a unified-memory host leaves measured host usage in
-`other`. `cache_bytes` is the Engine state cache only while active; context bytes and disk-backed cold-cache bytes
-remain `null` when unavailable. Engine context token limits are not byte measurements.
-`GET /api/memory/history?range=1h|24h|7d|30d|all` returns persisted totals in the same time ranges as traffic.
-Each series bucket has `start`, `bucket_seconds`, nullable `host` and `other` totals, and a `runtimes` map keyed by
-runtime; measured totals contain `avg_bytes`, `max_bytes` and `samples`. Model names are never stored in this history.
-Buckets without measurements are omitted, so a missing bucket is an offline gap, not a zero. `collection_started`
-marks history coverage and `window_start`/`window_end` bound the selected range. The server samples every 60 seconds,
-including when no browser is connected. Dashboard display refresh changes only the browser poll cadence. Fleet totals
-include every measured process, while model breakdowns list ready models only. `cache_pool` identifies a model's
-memory pool (`vram`, `ram`, or `unified`).
-unified-memory hosts process RSS excludes GPU allocations, so `other` is `null`.
-`other` subtracts every runtime with measured process bytes, regardless of API status, and is present only when host
-and runtime accounting bases match and every runtime total is known. Fleet totals include every measured process,
-while model breakdowns list ready models only. `cache_bytes` is the Engine state cache only while active, and
-`cache_pool` identifies its memory pool (`vram`, `ram`, or `unified`); context bytes and disk-backed cold-cache bytes
-remain `null` when unavailable. Engine context limits are tokens, not byte measurements.
+Fleet totals include every measured non-idle child; model breakdowns list ready models only. Process RSS includes
+runtime overhead and is compared with host RAM only when their accounting bases agree. Linux host-used RAM and RSS
+account differently for reclaimable pages, so Linux `ram_used` and `other` are `null`. On Apple unified-memory hosts,
+RSS excludes GPU allocations, so `other` is `null` whenever a runtime reports a nonzero process total. `other`
+subtracts every runtime with measured bytes, including one whose API is down; a measured zero needs no shared basis.
+`cache_bytes` measures the Engine state cache only while active, and `cache_pool` identifies its pool (`vram`, `ram`,
+or `unified`). Context bytes and disk-backed cold-cache bytes remain `null` when unavailable; Engine context limits
+are tokens, not bytes.
 
+`GET /api/memory/history?range=1h|24h|7d|30d|all` returns persisted totals in the same time ranges as traffic.
+Each bucket has `start`, `bucket_seconds`, nullable `host` and `other` totals, and a `runtimes` map keyed by runtime;
+measured totals contain `avg_bytes`, `max_bytes` and `samples`. Model names are never stored. Missing buckets are
+offline gaps, not zero measurements. `collection_started` marks history coverage and `window_start`/`window_end` bound
+the selected range. Sampling runs every 60 seconds even without a browser connection; Dashboard display refresh only
+changes browser polling.
+
+SGLang is confirmed by the non-empty `model_path` from loopback `GET /get_model_info`; process RSS is matched against
+`sglang.launch_server`, including runtime overhead. The URL defaults to `http://127.0.0.1:30000` and can be changed
+with `BASAL_UI_SGLANG_URL`; only loopback URLs are accepted. Model, context and cache bytes remain `null` when
+unavailable. The provider does not infer bytes from server-info token limits, memory fractions or optional Prometheus
+metrics. See SGLang's [native APIs](https://docs.sglang.ai/docs/basic_usage/native_api.md),
+[server implementation](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/entrypoints/http_server.py)
+and [metrics reference](https://docs.sglang.ai/docs/references/production_metrics.md).
 For vLLM, `BASAL_UI_VLLM_URL` selects the loopback server origin (default `http://127.0.0.1:8000`). vLLM is
 identified independently through its `/version` response or vLLM metric families; `GET /v1/models` supplies model
-IDs, with [`max_model_len`](https://github.com/vllm-project/vllm/pull/4643) required for base models but not adapter
-cards (`parent` is non-null). Authenticated `/v1/models` does not prevent independent metrics collection. The
-optional `cache` list contains each reported vLLM KV-cache gauge as `{engine, usage_percent}`; readings are not
-combined across data-parallel engines because their fractions do not define a runtime-wide aggregate.
-([vLLM metrics docs](https://docs.vllm.ai/en/stable/design/metrics/)). Percentages are not converted to bytes;
-`process_bytes` is a verified vLLM process-tree RSS measurement that excludes basal-ui Fleet processes and includes
-vLLM runtime overhead. The accounting is `rss_excludes_gpu` on Apple Silicon and `resident` elsewhere. The existing
-`GET` and `PUT /api/memory` routes continue to manage memory settings.
+IDs, with `max_model_len` required for base models but not adapter cards (`parent` is non-null). Authenticated
+`/v1/models` does not prevent independent metrics collection. The optional `cache` list contains each reported vLLM
+KV-cache gauge as `{engine, usage_percent}`; readings are not combined across data-parallel engines because their
+fractions do not define a runtime-wide aggregate. ([vLLM metrics docs](https://docs.vllm.ai/en/stable/design/metrics/)).
+Percentages are not converted to bytes; `process_bytes` is a verified vLLM process-tree RSS measurement that excludes
+basal-ui Fleet processes and includes vLLM runtime overhead. The accounting is `rss_excludes_gpu` on Apple Silicon and
+`resident` elsewhere.
 
 The oMLX provider reads `server.port` (default `8000`) and the configured `server.host` or `server.bind` when set;
 it validates the address as loopback before contacting it, including IPv6 loopback. It uses a provider-wide bounded
@@ -126,7 +106,6 @@ See oMLX [`GET /health`](https://github.com/jundot/omlx/blob/main/omlx/server.py
 
 
 
-These routes live on the **UI port** (default `7860`), not the external API-server gateway port.
 
 `GET /api/status` includes `features.answer_sets` and `features.conditional_questions`, probed from the installed
 Engine. Native Playground Decisions forward question fields unchanged to the child for validation. History preserves
@@ -275,7 +254,8 @@ benchmark kinds are `benchmark`, `loadtest`, `determinism`, `modes`, `identity` 
 
 `GET /api/schedules` lists definitions; `POST /api/schedules` creates one. Supply `model`, absolute `input_dir` and `output_dir`, `pattern`, `concurrency` (1–256), and an `interval` containing either `every_minutes` (1–525600) or `daily_at` (`HH:MM`, local time). Optional booleans are `overwrite`, `catch_up`, and `paused`; `id` may be supplied or generated. `PUT /api/schedules/{id}` updates a definition, `DELETE` removes it, `POST /api/schedules/{id}/pause` and `/resume` change pause state, and `POST /api/schedules/{id}/run` returns `started`, `queued`, `skipped`, `failed`, or `no_new_files`. Run now bypasses pause and due time, but not processed-file or overwrite protection. It returns 409 with code `schedule_owned` while another instance sharing settings is running scheduled work. `GET /api/schedules/{id}/preview` inspects the next unprocessed matching input without inference or writes. `GET /api/schedules/{id}/runs?cursor=0` returns up to 100 latest run records and `next_cursor`.
 
-`GET /api/jobs` returns the same process-local job states as `GET /api/status` under `jobs`. A run records the model, file, actual start and duration, row and error counts, output path and completion, skip, failure or cancellation reason. Definitions, scan clocks and processed signatures are stored in settings; run history uses an owner-only, size-rotated `<settings stem>.schedules.jsonl` sidecar. Unreadable or corrupt history is an error. Changes, resume and edit reset the failure streak; three consecutive errors pause a schedule. Skips and cancellations do not count as errors; cancelled file signatures are not automatically retried. Published output checkpoints are recovered after an interrupted process; recovered records have null duration. Accepted scans retain their remaining file order after restart; later arrivals wait for the next interval unless Run now adds them. A failed resumed scan settles its clock so a missing folder does not retry every timer tick. Run now also scans for newly arrived files during an active job. A changed source is identified by canonical path, size and nanosecond modification time. Comparison models require PR 60; their inputs are preflighted before basal-run so unsupported or discarded fields are rejected without contacting the upstream server. An unloaded model is skipped, never loaded automatically.
+`GET /api/jobs` returns the same process-local job states as `GET /api/status` under `jobs`. A run records the model, file, actual start and duration, row and error counts, output path and completion, skip, failure or cancellation reason. Definitions, scan clocks and processed signatures are stored in settings; run history uses an owner-only, size-rotated `<settings stem>.schedules.jsonl` sidecar. Unreadable or corrupt history is an error. Changes, resume and edit reset the failure streak; three consecutive errors pause a schedule. Skips and cancellations do not count as errors; cancelled file signatures are not automatically retried. Published output checkpoints are recovered after an interrupted process; recovered records have null duration. Accepted scans retain their remaining file order after restart; later arrivals wait for the next interval unless Run now adds them. A failed resumed scan settles its clock so a missing folder does not retry every timer tick. Run now also scans for newly arrived files during an active job. A changed source is identified by canonical path, size and nanosecond modification time. Comparison models require the separate Comparison feature to be available; their inputs are preflighted before basal-run so unsupported or discarded fields are rejected without contacting the upstream server. An unloaded model is skipped, never loaded automatically.
+
 
 ## Several models behind basal-ui
 
@@ -300,12 +280,11 @@ Errors use the basal envelope (`{"error", "code"}`) on the System One paths and 
 paths, like basal-serve's own errors.
 
 The forwarding read-inactivity timeout is 600 seconds, not a total request deadline. Connection, write and pool
-timeouts remain 120 seconds. When an active Engine `request_timeout` is available in the Runner's load options,
-the read timeout is at least that deadline plus 30 seconds; exposing that Engine option is tracked by
-[#65](https://github.com/pawelkiszczak/basal-ui/issues/65). Supported Engines 2.4.1–2.5.1 do not expose that
-deadline, so 600 seconds is a fixed fallback and does not guarantee completion for every workload. Engine-supplied
-errors retain their status and code; `UPSTREAM_TIMEOUT` identifies a timeout generated by basal-ui. The same read
-timeout applies to Playground and MCP forwarding. Benchmarks retain their own 300-second HTTPX timeout.
+timeouts remain 120 seconds. When the active Engine exposes `request_timeout`, the read timeout is at least that
+deadline plus 30 seconds. Engines 2.4.1–2.5.1 do not expose that deadline, so 600 seconds is a fallback and does not
+guarantee completion for every workload. Engine-supplied errors retain their status and code; `UPSTREAM_TIMEOUT`
+identifies a timeout generated by basal-ui. The same read timeout applies to Playground and MCP forwarding.
+Benchmarks retain their own 300-second HTTPX timeout.
 Configure client timeouts accordingly.
 
 After a gateway client disconnects, basal-ui cancels its forwarding await, closes its upstream HTTP connection,
@@ -793,7 +772,7 @@ returns a `types` object mapping eligible question types to their compared file,
 path for `compare`. The start request rechecks eligibility. `GET /api/calibrations/report?id=...&file=...` returns
 its original `report` text and, when present, `details` with fitted identity, conformal results and per-type threshold
 metadata. Old reports without those fields retain the original response shape.
-### Playground question sets
+## Playground question sets
 `GET /api/question-sets` lists Engine set names, available languages and question counts.
 `POST /api/question-sets/{name}` accepts JSON with `lang` (`auto`, `pl` or `en`, default `auto`), string `state`
 (default empty), and optional numeric `max_error` strictly between 0 and 1. It returns the Engine's questions unchanged;
@@ -805,12 +784,13 @@ Auto delegates language guessing to the Engine. An unknown name returns 404, inv
 Only public HTTP(S) addresses and `application/json` responses up to 1 MiB are accepted; redirects are checked too.
 Entries use the same validation, replacement and deletion rules as `PUT /api/presets`, in load then request order.
 A failed entry can leave earlier entries saved. Request preset root `model` is removed.
-### MCP tool import and shortlist
+## MCP tool import and shortlist
 `POST /api/mcp/tools` accepts `{ "url": "http://localhost:PORT/mcp", "token": "..." }` (token optional) and returns `{ "tools": [...] }`. It initializes a streamable HTTP MCP session and follows up to 20 pages within a 30-second operation and 4 MiB response budget. Only loopback clients can import from explicit loopback servers. Other targets must resolve exclusively to public unicast addresses, and bearer tokens for remote hosts require HTTPS. The token is operation-only; failures include an English `detail` and a `code`.
 `POST /api/tools/shortlist` accepts `{ "tools": [...], "query": "...", "k": 40 }` and returns ranked original definitions in `tools`. Ranking uses local BM25 and does not call a model or an MCP tool.
+## Load option availability
+
 Load options use the installed Engine parser's `long_lane` choices and default. `soam` accepts `auto`, `on`, or `off`; `auto` sends no flag. Legacy `long_lane: true` stays on and `false` inherits the installed Engine's default. If a load preset uses `long_lane: auto` on an Engine without that choice, it uses the installed Engine's default. Legacy boolean `soam` values migrate to `auto` or `off`. A model status may include `calibration_origin_warning` and `calibration_origin_warning_code` when the Engine reports a calibration fitted on other model files.
 
-### Load option availability
 
 `GET /api/models/options?id=...` includes Native `kind` and `compiled` on mode rows, and returns `unavailable`, a map of option keys to reasons when the installed Engine lacks support. Saved values remain visible; submitting an unavailable non-default value is refused. `PUT /api/models/options` saves validated non-default values. Existing load presets and their import/export carry these option values.
 

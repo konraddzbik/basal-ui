@@ -52,15 +52,15 @@ class UI:
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         self.http = httpx.Client(base_url=self.url, timeout=600)
-        log = open(self.root / "basal-ui.log", "a")  # noqa: SIM115 — kept open for the process
         env = {**os.environ, "BASAL_UI_CONFIG": str(self.settings)}
-        self.proc = subprocess.Popen(
-            [sys.executable, "-m", "basal_ui.app", "--port", str(self.port)],
-            cwd=ROOT,
-            env=env,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
+        with open(self.root / "basal-ui.log", "a") as log:
+            self.proc = subprocess.Popen(
+                [sys.executable, "-m", "basal_ui.app", "--port", str(self.port)],
+                cwd=ROOT,
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
         try:
             deadline = time.monotonic() + 180
             while time.monotonic() < deadline:

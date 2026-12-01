@@ -7,9 +7,12 @@ Playground) and converts it to a GIF with ffmpeg. `make screenshots`; needs the 
 and ffmpeg on PATH. Exits non-zero on any failure.
 """
 
+import contextlib
+import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -19,10 +22,114 @@ from pathlib import Path
 import httpx
 from playwright.sync_api import sync_playwright
 
+from basal_ui.jobs import _group_alive, terminate
+
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "docs" / "images"
-PORT = 7877
-URL = f"http://127.0.0.1:{PORT}"
+PORT = None
+GATEWAY_PORT = None
+URL = None
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def api(method, path, **kwargs):
+    response = httpx.request(method, URL + path, timeout=30, **kwargs)
+    response.raise_for_status()
+    return response.json()
+
+
+def start(tmp):
+    global PORT, GATEWAY_PORT, URL
+    PORT = free_port()
+    GATEWAY_PORT = free_port()
+    while GATEWAY_PORT == PORT:
+        GATEWAY_PORT = free_port()
+    URL = f"http://127.0.0.1:{PORT}"
+    settings_path = Path(tmp) / "settings.json"
+    readiness_models_dir = Path(tmp) / "readiness-models"
+    settings_path.write_text(json.dumps({"models_dir": str(readiness_models_dir)}), encoding="utf-8")
+    env = {**os.environ, "BASAL_UI_CONFIG": str(settings_path), "HF_HUB_OFFLINE": "1"}
+    proc = subprocess.Popen([sys.executable, "-m", "basal_ui", "--port", str(PORT)], env=env, start_new_session=True)
+    try:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise SystemExit(f"basal-ui exited ({proc.returncode})")
+            try:
+                api("GET", "/api/status")
+                settings = api("GET", "/api/settings")
+            except httpx.HTTPError:
+                time.sleep(0.5)
+                continue
+            if not isinstance(settings, dict) or settings.get("models_dir") != str(readiness_models_dir.resolve()):
+                time.sleep(0.5)
+                continue
+            default_models_dir = settings.get("default_models_dir")
+            if not isinstance(default_models_dir, str) or not default_models_dir:
+                raise SystemExit("basal-ui did not return its default models directory")
+            configured = api("PUT", "/api/settings", json={"models_dir": default_models_dir})
+            if not isinstance(configured, dict) or configured.get("models_dir") != str(
+                Path(default_models_dir).resolve()
+            ):
+                raise SystemExit("basal-ui did not restore its default models directory")
+            api("PUT", "/api/serve", json={"enabled": True, "port": GATEWAY_PORT, "require_key": True})
+            gateway = api("POST", "/api/serve/restart")
+            if not isinstance(gateway, dict) or not gateway.get("running") or gateway.get("port") != GATEWAY_PORT:
+                raise SystemExit(f"API server did not start on {GATEWAY_PORT}")
+            return proc
+        raise SystemExit("basal-ui did not answer /api/status within 60 s")
+    except BaseException:
+        stop(proc)
+        raise
+
+
+def _descendant_groups(pid):
+    output = subprocess.run(["ps", "-eo", "pid=,ppid=,pgid="], capture_output=True, text=True, check=True).stdout
+    parents, groups = {}, {}
+    for line in output.splitlines():
+        process, parent, group = map(int, line.split())
+        parents[process] = parent
+        groups[process] = group
+    descendants = {pid}
+    while True:
+        children = {process for process, parent in parents.items() if parent in descendants} - descendants
+        if not children:
+            break
+        descendants.update(children)
+    return {groups[process] for process in descendants if process in groups}
+
+
+def stop(proc):
+    if os.name != "posix":
+        terminate(proc)
+        return
+    try:
+        groups = _descendant_groups(proc.pid) - {proc.pid}
+    except (OSError, subprocess.SubprocessError):
+        groups = set()
+    for group in groups:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(group, signal.SIGTERM)
+    terminate(proc)
+    deadline = time.monotonic() + 5
+    while any(_group_alive(group) for group in groups):
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    remaining = [group for group in groups if _group_alive(group)]
+    for group in remaining:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(group, signal.SIGKILL)
+    deadline = time.monotonic() + 5
+    while any(_group_alive(group) for group in remaining) and time.monotonic() < deadline:
+        time.sleep(0.1)
+
+
 MODEL = "Remek/basal-2.0-mini"
 LOAD_TIMEOUT_S = 600
 GIF_LIMIT = 3 * 2**20
@@ -52,12 +159,6 @@ SHOTS = (
 READY = "id => (statusCache?.models || []).some(m => m.id === id && m.state === 'ready')"
 
 
-def api(method, path, **kwargs):
-    response = httpx.request(method, URL + path, timeout=30, **kwargs)
-    response.raise_for_status()
-    return response.json()
-
-
 def wait_ready(model_id):
     deadline = time.monotonic() + LOAD_TIMEOUT_S
     while time.monotonic() < deadline:
@@ -68,30 +169,6 @@ def wait_ready(model_id):
             raise SystemExit(f"{model_id} failed to load: {m.get('error')}")
         time.sleep(1)
     raise SystemExit(f"{model_id} not ready after {LOAD_TIMEOUT_S} s")
-
-
-def start(tmp):
-    env = {**os.environ, "BASAL_UI_CONFIG": str(Path(tmp) / "settings.json"), "HF_HUB_OFFLINE": "1"}
-    proc = subprocess.Popen([sys.executable, "-m", "basal_ui", "--port", str(PORT)], env=env, start_new_session=True)
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise SystemExit(f"basal-ui exited ({proc.returncode})")
-        try:
-            api("GET", "/api/status")
-            return proc
-        except httpx.HTTPError:
-            time.sleep(0.5)
-    raise SystemExit("basal-ui did not answer /api/status within 60 s")
-
-
-def stop(proc):
-    os.killpg(proc.pid, signal.SIGTERM)  # basal-ui and the basal-serve children it started
-    try:
-        proc.wait(30)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait()
 
 
 def open_page(context):
@@ -230,8 +307,7 @@ def main():
             second_model = min(alternatives, key=lambda model: model.get("weights_bytes") or float("inf"))["id"]
             api("POST", "/api/load", json={"id": second_model})
             wait_ready(second_model)
-            api("PUT", "/api/serve", json={"enabled": True, "port": 8878, "require_key": True})
-            api("POST", "/api/serve/restart")
+
             with sync_playwright() as p:
                 browser = p.chromium.launch()
                 try:
