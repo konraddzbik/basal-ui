@@ -550,15 +550,14 @@ class Runner:
             self._terminate(proc)
 
     def _read_logs(self, process):
-        proc = getattr(process, "proc", process)
+        proc = process.proc
         try:
             for line in proc.stdout:
                 self.log.append(line.rstrip())
                 if "basal: warning:" in line and "its temperatures and certified thresholds may not hold" in line:
                     proc.calibration_origin_warning = line.rstrip()
         finally:
-            if hasattr(process, "close_pipe"):
-                process.close_pipe()
+            process.close_pipe()
 
     def _exit_error(self, proc, log_thread):
         # A descendant may keep stdout open after the child exits; never block status indefinitely.
@@ -751,13 +750,11 @@ class CascadeRunner:
             raise
 
     def _read_logs(self, process):
-        proc = getattr(process, "proc", process)
         try:
-            for line in proc.stdout:
+            for line in process.proc.stdout:
                 self.log.append(line.rstrip())
         finally:
-            if hasattr(process, "close_pipe"):
-                process.close_pipe()
+            process.close_pipe()
 
     @property
     def pid(self):
@@ -1800,32 +1797,40 @@ class Fleet:
             )
 
     def maintenance_blockers(self, *, include_transient=False):
-        """The maintenance blockers while the caller holds ``Fleet.lock``: local runners, job children, downloads,
-        reservations and running jobs. Comparison runners (external Decision servers without a local process) never
-        block, as before. ``include_transient=True`` adds stopping, retiring, active requests and leases, which add-on
-        installs reject but model-directory maintenance allows."""
-        blockers = {
-            "runners": any(not isinstance(runner, ComparisonRunner) for runner in self.runners.values()),
-            "temporary": bool(self.temporary),
-            "downloads": self.downloads.any_alive(),
-            "reserved": bool(self.reserved),
-            "finetune_deleting": self.finetune_deleting,
-            "jobs": self.jobs.running(),
-        }
-        if include_transient:
-            blockers.update(
-                stopping=self.stopping,
-                retiring=bool(self.retiring),
-                inflight=bool(self.inflight),
-                leases=bool(self.leases),
-            )
-        return blockers
+        """Return the first active blocker while the caller holds ``Fleet.lock``.
+
+        The checks short-circuit in maintenance order, avoiding later download or job locks once activity already
+        prevents maintenance. Add-on installation includes shutdown, active requests, retiring runners and leases.
+        """
+        if include_transient and self.stopping:
+            return "stopping"
+        if include_transient and self.engine_addon_installing:
+            return "engine_addon_installing"
+        if any(not isinstance(runner, ComparisonRunner) for runner in self.runners.values()):
+            return "runners"
+        if self.temporary:
+            return "temporary"
+        if self.downloads.any_alive():
+            return "downloads"
+        if include_transient and self.inflight:
+            return "inflight"
+        if self.reserved:
+            return "reserved"
+        if self.finetune_deleting:
+            return "finetune_deleting"
+        if include_transient and self.retiring:
+            return "retiring"
+        if include_transient and self.leases:
+            return "leases"
+        if self.jobs.running():
+            return "jobs"
+        return None
 
     def while_idle(self, fn):
         """fn() with no model, job child and download running, atomically with load()."""
         with self.lock:
             self._check_addon_maintenance()
-            if any(self.maintenance_blockers().values()):
+            if self.maintenance_blockers() is not None:
                 raise RuntimeError("unload every model before changing the models directory")
             return fn()
 

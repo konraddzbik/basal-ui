@@ -539,6 +539,32 @@ def test_directory_change_rejected_while_a_model_is_loaded(tmp_path, instant_sta
     assert response.json()["detail"] == "unload every model before changing the models directory"
 
 
+def test_while_idle_refuses_loaded_runner_without_waiting_for_download_lock(tmp_path):
+    fleet = make_fleet(tmp_path)
+    fleet.runners["model"] = object()
+    completed = threading.Event()
+    errors = []
+
+    def change_directory():
+        try:
+            fleet.while_idle(lambda: None)
+        except RuntimeError as exc:
+            errors.append(str(exc))
+        finally:
+            completed.set()
+
+    fleet.downloads.lock.acquire()
+    thread = threading.Thread(target=change_directory)
+    thread.start()
+    try:
+        assert completed.wait(1)
+    finally:
+        fleet.downloads.lock.release()
+    thread.join(timeout=1)
+    assert not thread.is_alive()
+    assert errors == ["unload every model before changing the models directory"]
+
+
 def test_delete_rejects_loaded_and_unknown_models(tmp_path, instant_start):
     app, _ = app_for(tmp_path, [MINI])
     with TestClient(app, base_url="http://127.0.0.1") as client:
@@ -3354,16 +3380,17 @@ def test_runner_calibration_origin_warning_is_process_scoped():
     warning = "basal: warning: CALIBRATION.json: copied; its temperatures and certified thresholds may not hold for this model"
     runner = Runner()
     old = SimpleNamespace(stdout=[warning + "\n"])
+    process = processes.CancellableProcess(old)
     runner.process = old
     with runner.lock:
-        reader = threading.Thread(target=runner._read_logs, args=(old,))
+        reader = threading.Thread(target=runner._read_logs, args=(process,))
         reader.start()
         reader.join(timeout=1)
         assert not reader.is_alive()  # PR #103 may join the reader while holding the Runner lock
     assert runner.status()["calibration_origin_warning"] == warning
     assert runner.status()["calibration_origin_warning_code"] == "calibration_origin"
     runner.process = SimpleNamespace(stdout=[])
-    runner._read_logs(old)
+    runner._read_logs(process)
     assert runner.status()["calibration_origin_warning"] is None
 
 

@@ -333,17 +333,17 @@ class AddonManager:
 
     def _assert_idle(self):
         fleet = self.fleet
-        if fleet.stopping:
+        blocker = fleet.maintenance_blockers(include_transient=True)
+        if blocker == "stopping":
             raise RuntimeError("The app is shutting down")
-        if getattr(fleet, "engine_addon_installing", False):
+        if blocker == "engine_addon_installing":
             raise RuntimeError("An Engine add-on installation is already running")
-        blockers = fleet.maintenance_blockers(include_transient=True)
-        if any(value for name, value in blockers.items() if name != "jobs"):
+        if blocker == "jobs":
+            raise RuntimeError("Wait for running jobs before installing an Engine add-on")
+        if blocker is not None:
             raise RuntimeError(
                 "Unload all models and wait for active requests, jobs, and downloads before installing an Engine add-on"
             )
-        if blockers["jobs"]:
-            raise RuntimeError("Wait for running jobs before installing an Engine add-on")
         fleet.engine_addon_installing = True
 
     def install(self, body):
