@@ -77,8 +77,7 @@ def audio_paths(value, context=None, path=()):
         elif media_context == "payload" and media_path[-1] in ("data", "url"):
             # Audio payload contexts are entered only through input_audio/audio_url below.
             parent = media_path[:-1]
-            # The walker also visits image_url payloads, which History audio does not retain.
-            if "audio" in parent:
+            if parent[-1] in ("input_audio", "audio_url"):
                 yield media_path, item
         elif (
             media_context == "decision" and kind == "input_audio" and media_path[-1] in ("data", "audio_url", "content")
