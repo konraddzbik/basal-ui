@@ -102,6 +102,8 @@ def test_management_routes_use_injected_importer(tmp_path, monkeypatch):
         closed = False
 
         async def run(self, body, request):
+            if body["url"] == "http://bad/mcp":
+                raise FetchError("Refused", "fetch_address_refused", 400)
             assert body == {"url": "http://localhost/mcp", "allow_loopback": False}
             return {"tools": [{"name": "weather", "inputSchema": {}}]}
 
@@ -125,6 +127,8 @@ def test_management_routes_use_injected_importer(tmp_path, monkeypatch):
             ]["name"]
             == "weather"
         )
+        response = client.post("/api/mcp/tools", json={"url": "http://bad/mcp"})
+        assert response.status_code == 400 and response.json()["code"] == "mcp_fetch_address_refused"
         result = client.post("/api/tools/shortlist", json={"tools": [{"name": "weather"}], "query": "weather"})
         assert result.json() == {"tools": [{"name": "weather"}]}
     assert importer.closed
@@ -185,7 +189,7 @@ def test_actual_gateway_catalogue_import(tmp_path, monkeypatch):
             refused = remote.post(
                 "/api/mcp/tools", json={"url": f"http://127.0.0.1:{port}/mcp", "allow_loopback": True}
             )
-            assert refused.status_code == 400 and refused.json()["code"] == "fetch_address_refused"
+            assert refused.status_code == 400 and refused.json()["code"] == "mcp_fetch_address_refused"
         finally:
             remote.close()
         response = client.post("/api/mcp/tools", json={"url": f"http://127.0.0.1:{port}/mcp"})

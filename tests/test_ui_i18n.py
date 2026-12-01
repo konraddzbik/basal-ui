@@ -10,10 +10,19 @@ JS_STRING = r"""(['"])((?:\\.|(?!\1).)*)\1"""  # a single- or double-quoted JS s
 
 
 def dictionary(name):
-    """The `const <name> = {...};` object of i18n.js: JSON string keys, one entry per line, `//` comment lines."""
+    """The `const <name> = {...};` object of i18n.js; duplicate keys are an error."""
     block = re.search(rf"^const {name} = \{{\n(.*?)^\}};", (STATIC / "i18n.js").read_text(), re.DOTALL | re.MULTILINE)
     entries = [line for line in block.group(1).splitlines() if not line.lstrip().startswith("//")]
-    return dict(json.loads("{" + "\n".join(entries).rstrip().rstrip(",") + "}"))
+
+    def reject_duplicates(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate key in {name}: {key}")
+            result[key] = value
+        return result
+
+    return json.loads("{" + "\n".join(entries).rstrip().rstrip(",") + "}", object_pairs_hook=reject_duplicates)
 
 
 def literals(pattern):
@@ -29,6 +38,11 @@ def literals(pattern):
 
 def placeholders(text):
     return sorted(re.findall(r"\{(\w+)\}", text))
+
+
+def test_translation_dictionaries_reject_duplicate_keys():
+    dictionary("PL")
+    dictionary("PL_PLURAL")
 
 
 def test_every_t_key_in_the_frontend_has_a_polish_translation():
@@ -50,12 +64,37 @@ def test_every_tp_key_has_three_polish_plural_forms():
         assert all(placeholders(form) == placeholders(key) for form in forms), key
 
 
+def test_singular_plural_copy_formats_english_and_polish_counts():
+    source = (STATIC / "i18n.js").read_text()
+    assert "Number(n) === 1 ? one : other" in source
+    assert "forms[plForm(Number(n))]" in source
+
+    plural = dictionary("PL_PLURAL")
+    expected = {
+        "{n} request": ("{n} żądanie", "{n} żądania", "{n} żądań"),
+        "{n} error": ("{n} błąd", "{n} błędy", "{n} błędów"),
+        "{n} item": ("{n} element", "{n} elementy", "{n} elementów"),
+        "{n} decision": ("{n} decyzja", "{n} decyzje", "{n} decyzji"),
+    }
+    rendered = {
+        "{n} request": ("0 żądań", "1 żądanie", "2 żądania", "5 żądań"),
+        "{n} error": ("0 błędów", "1 błąd", "2 błędy", "5 błędów"),
+        "{n} item": ("0 elementów", "1 element", "2 elementy", "5 elementów"),
+        "{n} decision": ("0 decyzji", "1 decyzja", "2 decyzje", "5 decyzji"),
+    }
+    for key, forms in expected.items():
+        assert plural[key] == list(forms)
+        assert (
+            tuple(forms[index].replace("{n}", str(n)) for n, index in ((0, 2), (1, 0), (2, 1), (5, 2))) == rendered[key]
+        )
+
+
 def test_polish_translations_keep_placeholders_and_are_safe_in_html():
     for key, value in dictionary("PL").items():
-        if key.startswith("code:") or "<" in key:  # server templates: tests/test_ui_catalog.py; literal <model> paths
-            continue
-        assert placeholders(value) == placeholders(key), key
-        assert not set('<>&"') & set(value), key  # t() does not escape and its output goes into innerHTML
+        if not key.startswith("code:") and "<" not in key:
+            assert placeholders(value) == placeholders(key), key
+        if "<" not in key:
+            assert not set('<>&"') & set(value), key
         assert value.strip(), key
 
 
