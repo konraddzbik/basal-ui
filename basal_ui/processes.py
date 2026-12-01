@@ -91,14 +91,19 @@ class CancellableProcess:
         if close_stdout is not None:
             close_stdout()
 
-    def finish(self):
-        """Join cancellation monitoring, close stdout, and reap any remaining process group."""
+    def finish(self, *, close_before_reap=True):
+        """Join the watcher and clean up in caller order: AddonManager closes first; run_tool reaps first."""
         self._finished.set()
         if self.watcher is not None:
             self.watcher.join()
-        self.close_pipe()
-        if self.proc.poll() is None or (os.name == "posix" and group_alive(self.proc.pid)):
-            terminate(self.proc)
+        if close_before_reap:
+            self.close_pipe()
+        try:
+            if self.proc.poll() is None or (os.name == "posix" and group_alive(self.proc.pid)):
+                terminate(self.proc)
+        finally:
+            if not close_before_reap:
+                self.close_pipe()
 
 
 def start_cancellable_process(

@@ -8,6 +8,7 @@ import time
 
 import pytest
 
+from basal_ui import processes
 from basal_ui.jobs import Job, Jobs, LogBuffer, run_tool
 from basal_ui.processes import child_environment, terminate
 
@@ -234,3 +235,54 @@ def test_run_tool_stops_helper_after_leader_exits(tmp_path):
         if ready.exists() and not stopped.exists():
             with contextlib.suppress(ProcessLookupError):
                 os.kill(int(ready.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX-only")
+def test_run_tool_reaps_before_pipe_close_and_preserves_callback_error(tmp_path, monkeypatch):
+    package = tmp_path / "basal"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    pid_file = tmp_path / "pid"
+    (package / "callback_failure.py").write_text(
+        "import json, os, pathlib, time\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "print(json.dumps({'ready': True}), flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    env = dict(os.environ, PYTHONPATH=str(tmp_path))
+    terminated, pipe_closed = threading.Event(), threading.Event()
+    original_terminate = processes.terminate
+    original_close = processes.CancellableProcess.close_pipe
+
+    def terminate_and_mark(proc):
+        assert proc.poll() is None
+        original_terminate(proc)
+        terminated.set()
+
+    def close_and_fail(process):
+        assert terminated.is_set()
+        original_close(process)
+        pipe_closed.set()
+        raise OSError("pipe close failed")
+
+    monkeypatch.setattr(processes, "terminate", terminate_and_mark)
+
+    def fail_callback(_value):
+        raise ValueError("callback failed")
+
+    monkeypatch.setattr(processes.CancellableProcess, "close_pipe", close_and_fail)
+
+    with pytest.raises(ValueError, match="callback failed") as raised:
+        run_tool(
+            Job("callback-failure", "model", "test", LogBuffer()),
+            "callback_failure",
+            [],
+            on_json=fail_callback,
+            env=env,
+        )
+
+    assert isinstance(raised.value.__cause__, OSError)
+    assert terminated.is_set() and pipe_closed.is_set()
+    pid = int(pid_file.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)

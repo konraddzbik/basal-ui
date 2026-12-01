@@ -107,8 +107,14 @@ def run_tool(job, module, argv, out_path=None, on_json=None, env=None):
                 if on_json is not None:
                     on_json(last_json)
         proc.wait()
-    finally:
-        process.finish()
+    except BaseException as error:
+        try:
+            process.finish(close_before_reap=False)
+        except BaseException as cleanup_error:
+            raise error from cleanup_error
+        raise
+    else:
+        process.finish(close_before_reap=False)
     if job.cancel.is_set():
         raise Cancelled()
     if proc.returncode:
