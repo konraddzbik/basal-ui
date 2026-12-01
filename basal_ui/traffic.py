@@ -75,7 +75,8 @@ class Traffic:
             int(observed_since // BUCKET_SECONDS) * BUCKET_SECONDS,
         )
         last = int(now // BUCKET_SECONDS) * BUCKET_SECONDS
-        elapsed = max(0.0, now - max(first, observed_since))
+        effective_window_start = max(first, observed_since)
+        elapsed = max(0.0, now - effective_window_start)
         totals = self._entry()
         endpoint_totals = {}
         series = []
@@ -125,6 +126,7 @@ class Traffic:
             "window_seconds": minutes * 60,
             "bucket_seconds": BUCKET_SECONDS,
             "window_start": window_start,
+            "effective_window_start": effective_window_start,
             "window_end": now,
             "observed_since": observed_since,
             "requests": totals["requests"],

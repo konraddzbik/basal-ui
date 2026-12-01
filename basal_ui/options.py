@@ -244,9 +244,9 @@ def _number(key, value):
     return int(value) if integer else float(value)
 
 
-def validate(options: dict | None, default_mode: str | None = None) -> dict:
+def validate(options: dict | None, default_mode: str | None = None, media=False) -> dict:
     """The options merged over DEFAULTS; ValueError names the offending option. A quantisation is checked against the
-    chosen mode, else the model's default mode."""
+    chosen mode, else the model's default mode (or eager for media)."""
     if options is None:
         options = {}
     if not isinstance(options, dict):
@@ -324,12 +324,15 @@ def validate(options: dict | None, default_mode: str | None = None) -> dict:
         elif key == "eager_attn" and not (isinstance(value, str) and EAGER_ATTN.fullmatch(value)):
             raise ValueError(f"load option eager_attn must be math, auto or sliding=K,full=K with K in {KERNELS}")
         out[key] = value
+    if media and out["mode"] not in (None, "eager", "vllm"):
+        raise ValueError("--media on needs --mode eager or vllm (the media paths of basal-omni)")
     for key, reason in unavailable.items():  # a value saved on a newer engine never reaches basal-serve as a flag
         if out[key] != DEFAULTS[key]:
             raise ValueError(f"load option {key}: {reason}")
-    if out["quant"] and (out["mode"] or default_mode):
+    effective_mode = out["mode"] or ("eager" if media else default_mode)
+    if out["quant"] and effective_mode:
         try:
-            validate_quant(out["mode"] or default_mode, out["quant"])
+            validate_quant(effective_mode, out["quant"])
         except SystemExit as exc:  # basal-serve's own message
             raise ValueError(str(exc)) from None
     return out
@@ -503,7 +506,8 @@ def _availability_message(text):
 def available_media_modes(assessment, hw) -> list[dict]:
     """The modes of a load with media (--media on): eager wherever basal[media] is installed, vLLM on CUDA with
     basal[vllm] (basal-serve refuses the checkpoints vLLM reads differently, basal-omni-1.1-max)."""
-    reason = assessment.media_reason if assessment.media_mode is None else None
+    media_mode = getattr(assessment, "media_mode", None)
+    reason = getattr(assessment, "media_reason", None) if media_mode is None else None
     nvidia = hw.platform == "cuda" and "rocm" not in hw.engines
     vllm = reason or (None if nvidia and "vllm" in hw.engines else OPTION_TEMPLATES["mode_vllm_media"])
     eager = _availability_message(reason)
@@ -700,6 +704,8 @@ def check_combination(v, hw, options, default_mode, media=False):
             reason = "--mlx-packed needs --mode mlx or mlx-q8 without media"
         if reason:
             raise ValueError(reason)
+    if media and mode not in ("eager", "vllm"):
+        raise ValueError("--media on needs --mode eager or vllm (the media paths of basal-omni)")
     if options["batches"] not in ("auto", "default") and MODES[mode][0] not in ("graph", "exit"):
         raise ValueError("--batches compact/fine needs the CUDA graph engine")
     if options["layout"] not in (None, "canonical"):  # basal-serve 2.4.1: the caches hold the canonical prompt only

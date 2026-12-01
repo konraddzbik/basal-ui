@@ -21,12 +21,12 @@ def _strip_media(value, context=None, root=False):
     """Replace media payload strings with their character count, without changing ordinary request data."""
     if isinstance(value, dict):
         kind = value.get("type")
-        native = context in ("native", "alias")
         decision = context == "decision" and kind in ("input_image", "input_audio")
         out = {}
         for key, item in value.items():
             media_value = isinstance(item, str) and (
-                (native and key == "data")
+                (context == "native" and kind in ("image", "audio") and key == "data")
+                or (context == "alias" and key == "data")
                 or (context == "payload" and key in ("data", "url"))
                 or (decision and key in ("data", "image_url", "audio_url", "content"))
             )
@@ -53,11 +53,11 @@ def _strip_media(value, context=None, root=False):
 def _contains_redacted_media(value, context=None, root=False):
     if isinstance(value, dict):
         kind = value.get("type")
-        native = context in ("native", "alias")
         decision = context == "decision" and kind in ("input_image", "input_audio")
         for key, item in value.items():
             relevant = (
-                (native and key == "data")
+                (context == "native" and kind in ("image", "audio") and key == "data")
+                or (context == "alias" and key == "data")
                 or (context == "payload" and key in ("data", "url"))
                 or (decision and key in ("data", "image_url", "audio_url", "content"))
             )
@@ -191,6 +191,8 @@ class History:
             with self.path.open("rb") as stream:
                 for line in stream:
                     lines += 1
+                    if not line.strip():
+                        continue
                     try:
                         record = json.loads(line)
                     except ValueError as exc:

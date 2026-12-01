@@ -817,7 +817,37 @@ def _attached_weights_complete(path: Path) -> bool:
         return False
 
 
-def is_downloaded(v: Variant, cache_dir: Path, revision: str | None = None) -> Path | None:
+def _attached_weight_sources(v: Variant, cache_dir: Path, trusted_source: Path | None) -> set[Path]:
+    if trusted_source is None:
+        from huggingface_hub import scan_cache_dir
+        from huggingface_hub.errors import CacheNotFound
+
+        try:
+            cache = scan_cache_dir(cache_dir)
+        except (CacheNotFound, OSError, ValueError):
+            return set()
+        repo = next((repo for repo in cache.repos if repo.repo_type == "model" and repo.repo_id == v.repo), None)
+        trusted_source = (
+            next(
+                (revision.snapshot_path for revision in repo.revisions if revision.commit_hash == v.cache_revision),
+                None,
+            )
+            if repo
+            else None
+        )
+    if trusted_source is None:
+        return set()
+    paths = _cached_weight_paths(trusted_source, v.port)
+    return {path.resolve() for path in paths} if paths else set()
+
+
+def is_downloaded(
+    v: Variant,
+    cache_dir: Path,
+    revision: str | None = None,
+    *,
+    trusted_weight_source: Path | None = None,
+) -> Path | None:
     """The local snapshot directory if the weights and any required base metadata are cached."""
     if v.local_dir is not None:
         path = Path(v.local_dir)
@@ -829,6 +859,10 @@ def is_downloaded(v: Variant, cache_dir: Path, revision: str | None = None) -> P
             meta = json.loads((path / "basal.json").read_text(encoding="utf-8"))
             cal = json.loads((path / "CALIBRATION.json").read_text(encoding="utf-8"))
             config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+            trusted_paths = (
+                _attached_weight_sources(v, cache_dir, trusted_weight_source) if v.family == "attached" else None
+            )
+            weights = _cached_weight_paths(path, v.port, trusted_paths=trusted_paths)
             valid = (
                 _attached_weights_complete(path)
                 and meta.get("attached", {}).get("base") == v.repo
@@ -841,13 +875,9 @@ def is_downloaded(v: Variant, cache_dir: Path, revision: str | None = None) -> P
                 and isinstance(config, dict)
                 and (path / "config.json").is_file()
                 and (path / "tokenizer.json").is_file()
-                and _cached_weight_paths(path, v.port)
+                and weights
             )
-            return (
-                path
-                if valid and all(weight.stat().st_size > 0 for weight in _cached_weight_paths(path, v.port))
-                else None
-            )
+            return path if valid and all(weight.stat().st_size > 0 for weight in weights) else None
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
     from huggingface_hub import snapshot_download
@@ -869,7 +899,9 @@ def is_downloaded(v: Variant, cache_dir: Path, revision: str | None = None) -> P
     )
 
 
-def _cached_weight_paths(path: Path, port: str, gguf_file: str | None = None) -> list[Path] | None:
+def _cached_weight_paths(
+    path: Path, port: str, gguf_file: str | None = None, *, trusted_paths: set[Path] | None = None
+) -> list[Path] | None:
     """The complete weight files in one HF snapshot, or None when its index or files are incomplete."""
     if gguf_file:
         paths = [path / gguf_file]
@@ -879,8 +911,12 @@ def _cached_weight_paths(path: Path, port: str, gguf_file: str | None = None) ->
         try:
             index = json.loads((path / "model.safetensors.index.json").read_text(encoding="utf-8"))
             names = set(index["weight_map"].values())
-            # HF snapshots link weights into blobs, so contain the index path, not its resolved symlink target.
-            root = path.absolute()
+            root = path.resolve()
+            blob_directory = path.parent.parent / "blobs"
+            blob_root = blob_directory.resolve()
+            allow_blob_links = not blob_directory.is_symlink() and blob_root.is_relative_to(
+                path.parent.parent.resolve()
+            )
             if not names or any(
                 not isinstance(name, str)
                 or Path(name).is_absolute()
@@ -890,6 +926,13 @@ def _cached_weight_paths(path: Path, port: str, gguf_file: str | None = None) ->
             ):
                 return None
             paths = [path / name for name in names]
+            if any(
+                not (resolved := weight.resolve()).is_relative_to(root)
+                and not (allow_blob_links and resolved.is_relative_to(blob_root))
+                and (trusted_paths is None or resolved not in trusted_paths)
+                for weight in paths
+            ):
+                return None
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
     else:
@@ -941,9 +984,16 @@ def delete(v: Variant, cache_dir: Path) -> int:
         return 0
     freed = 0
     if v.gguf_file:
-        files = [f for revision in repo.revisions for f in revision.files]
-        for file in files:
-            if file.file_name != v.gguf_file:
+        target_name = Path(v.gguf_file).as_posix()
+        if Path(v.gguf_file).is_absolute() or ".." in Path(v.gguf_file).parts:
+            return 0
+        files = [
+            (file, file.file_path.relative_to(revision.snapshot_path).as_posix())
+            for revision in repo.revisions
+            for file in revision.files
+        ]
+        for file, relative_name in files:
+            if relative_name != target_name:
                 continue
             file_path, blob_path = file.file_path, file.blob_path
             same_path = file_path.resolve() == blob_path.resolve()
@@ -952,10 +1002,10 @@ def delete(v: Variant, cache_dir: Path) -> int:
             except FileNotFoundError:
                 size = 0
             referenced = any(
-                other.file_name != file.file_name
+                other_name != relative_name
                 and other.blob_path.resolve() == blob_path.resolve()
                 and other.file_path.exists()
-                for other in files
+                for other, other_name in files
             )
             file_path.unlink(missing_ok=True)
             if not referenced:
@@ -963,10 +1013,18 @@ def delete(v: Variant, cache_dir: Path) -> int:
                     size = blob_path.stat().st_size
                     blob_path.unlink()
                 freed += size
-        cache = scan_cache_dir(cache_dir)
-        repo = next((r for r in cache.repos if r.repo_id == v.repo and r.repo_type == "model"), None)
-        if repo is None or any(f.file_name.lower().endswith(".gguf") for rev in repo.revisions for f in rev.files):
+        remaining_cache = scan_cache_dir(cache_dir)
+        remaining_repo = next(
+            (r for r in remaining_cache.repos if r.repo_id == v.repo and r.repo_type == "model"), None
+        )
+        if remaining_repo is not None and any(
+            f.file_name.lower().endswith(".gguf") for rev in remaining_repo.revisions for f in rev.files
+        ):
             return freed
+        if remaining_repo is None:
+            cache.delete_revisions(*[r.commit_hash for r in repo.revisions]).execute()
+            return freed
+        cache, repo = remaining_cache, remaining_repo
     freed += repo.size_on_disk
     cache.delete_revisions(*[r.commit_hash for r in repo.revisions]).execute()
     return freed

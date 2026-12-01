@@ -374,6 +374,59 @@ def test_media_loads_are_eager_or_vllm_where_cuda_has_vllm():
     assert catalog.serve_args(omni, "/m", "eager", "apple")[-4:] == ["--media", "on", "--device", "mps"]
 
 
+def test_media_options_save_uses_media_startup_mode_before_quant_validation(tmp_path, monkeypatch):
+    omni = Variant(
+        "omni",
+        "Remek/basal-omni-1.0-mini",
+        "basal-omni-1.0",
+        "mini",
+        "bf16",
+        "bf16",
+        None,
+        100,
+        True,
+        media=("image", "audio"),
+    )
+    media_hw = Hardware("cuda", "NVIDIA H100", 80 * 1024**3, None, (9, 0), frozenset({"cuda", "vllm", "media"}))
+    monkeypatch.setattr(
+        options,
+        "available_media_modes",
+        lambda *_: [{"mode": "eager", "available": True}, {"mode": "vllm", "available": True}],
+    )
+    stats, history = Stats(tmp_path / "s.json"), History(tmp_path / "h.jsonl")
+    fleet = Fleet(
+        models_dir_fn=lambda: tmp_path,
+        platform_fn=lambda: "cuda",
+        settings_mod=settings,
+        hardware_fn=lambda: media_hw,
+        stats=stats,
+        history=history,
+    )
+    app = create_app(
+        catalog_fn=lambda **_: ([omni], "test"),
+        hardware_fn=lambda: media_hw,
+        fleet=fleet,
+        stats=stats,
+        history=history,
+    )
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            saved = client.put(
+                "/api/models/options",
+                json={"id": omni.id, "media": True, "options": {"eager_attn": "auto"}},
+            )
+            assert saved.status_code == 200
+            assert settings.load_options(omni.id) == {"eager_attn": "auto"}
+            refused = client.put(
+                "/api/models/options",
+                json={"id": omni.id, "media": True, "options": {"mode": "fast-exit", "quant": "fp8"}},
+            )
+            assert refused.status_code == 400
+            assert "media paths" in refused.json()["detail"]
+    finally:
+        stats.close()
+
+
 def test_available_modes_follow_the_hardware_and_the_variant():
     assert available(BF16, CPU) == {"eager", "mps", "ollama", "llamacpp"}
     gguf_cpu = Hardware("cpu", "cpu", 1024**4, None, None, frozenset({"gguf"}))

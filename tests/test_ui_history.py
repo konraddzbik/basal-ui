@@ -834,19 +834,27 @@ def test_nested_audio_payload_is_saved_and_restored_on_replay(tmp_path, monkeypa
     for part in nested_path[:-1]:
         target = target[part]
     assert target[nested_path[-1]] == f"<{len(nested_data)} bytes>"
+    from basal_ui.history import _strip_media
+
     body = {
         "state": "s",
         "questions": {"q": {"type": "choice"}},
-        "audio": ["data:audio/wav;base64,QUJD"],
+        "media": [{"type": "audio", "data": "QUJD", "metadata": {"data": "not audio"}}],
+        "audio": [],
     }
     expected = replay_fields(body)["replay_request"]
     row = make_record("m", "api", body, 200, {}, 1)
+    paths = list(history_audio.audio_paths(body))
+    assert [path for path, _ in paths] == [("media", 0, "data")]
+    stripped = _strip_media(body, root=True)["media"][0]
+    assert stripped["data"] == "<4 bytes>" and stripped["metadata"]["data"] == "not audio"
 
     history.append(row, body=body, keep_audio=True)
 
     replay = history.detail(row["id"], True)
     assert replay["replay_request"] == expected
-    assert replay["replay_request"]["media"] == [{"type": "audio", "data": "QUJD"}]
+    assert replay["replay_request"]["media"][0]["data"] == "QUJD"
+    assert replay["replay_request"]["media"][0]["metadata"]["data"] == "not audio"
 
 
 def test_read_only_history_detail_does_not_create_audio_directory(tmp_path):
@@ -894,3 +902,82 @@ def test_history_line_overflow_rewrites_even_when_rows_are_corrupt_or_blank(tmp_
     history.append(newest)
 
     assert path.read_text().splitlines() == [json.dumps(newest, ensure_ascii=False)]
+
+
+def test_audio_history_overflow_recovers_rows_and_replays_new_clip(tmp_path):
+    import os
+
+    from basal_ui import history_audio, settings
+
+    settings.set_keep_history_audio(True)
+    path = tmp_path / "history.jsonl"
+    raw = "\n" * 502
+    path.write_text(raw)
+    fd = history_audio._directory(path)
+    os.close(fd)
+    history = History(path, keep=1)
+    body = {
+        "state": "audio request",
+        "questions": {"q": {"type": "choice"}},
+        "audio": ["data:audio/wav;base64,QUJD"],
+    }
+    row = make_record("m", "api", body, 200, {}, 1)
+
+    history.append(row, body=body, keep_audio=True)
+
+    replay = history.detail(row["id"], True)
+    assert replay["replay_request"]["media"] == [{"type": "audio", "data": "QUJD"}]
+    lines = path.read_text().splitlines()
+    assert len(lines) == 1 and json.loads(lines[0])["id"] == row["id"]
+
+
+def test_audio_history_overflow_keeps_recovered_valid_rows(tmp_path):
+    from basal_ui import settings
+
+    settings.set_keep_history_audio(True)
+    path = tmp_path / "history.jsonl"
+    history = History(path, keep=2)
+    body = {
+        "state": "audio request",
+        "questions": {"q": {"type": "choice"}},
+        "audio": ["data:audio/wav;base64,QUJD"],
+    }
+    original = make_record("m", "api", body, 200, {}, 1)
+    expected = replay_fields(body)["replay_request"]
+    history.append(original, body=body, keep_audio=True)
+    with path.open("ab") as stream:
+        stream.write(b"\n" * 502)
+    newest = record()
+
+    history.append(newest)
+
+    assert history.detail(original["id"], True)["replay_request"] == expected
+
+
+def test_audio_history_overflow_does_not_ignore_invalid_cleanup_journal(tmp_path):
+    import os
+
+    from basal_ui import history_audio, settings
+
+    settings.set_keep_history_audio(True)
+    path = tmp_path / "history.jsonl"
+    raw = "\n" * 502
+    path.write_text(raw)
+    journal = history_audio._journal(path)
+    journal.write_text("invalid")
+    fd = history_audio._directory(path)
+    os.close(fd)
+    history = History(path, keep=1)
+    body = {
+        "state": "audio request",
+        "questions": {"q": {"type": "choice"}},
+        "audio": ["data:audio/wav;base64,QUJD"],
+    }
+    row = make_record("m", "api", body, 200, {}, 1)
+
+    with pytest.raises(OSError, match="Invalid History audio cleanup journal"):
+        history.append(row, body=body, keep_audio=True)
+
+    assert path.read_text() == raw
+    assert journal.read_text() == "invalid"
+    assert list(path.with_name(path.name + ".audio").iterdir()) == []

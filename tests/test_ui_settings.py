@@ -436,11 +436,13 @@ def test_blend_fallback_rejected_before_saving(tmp_path, monkeypatch):
 
 
 def test_private_writer_rejects_symlink_temp_and_uses_private_atomic_file(tmp_path, monkeypatch):
+    import stat
+
     target = tmp_path / "target"
     target.write_text("untouched")
     destination = tmp_path / "settings.json"
     syncs = []
-    monkeypatch.setattr(settings.os, "fsync", lambda fd: syncs.append(fd))
+    monkeypatch.setattr(settings.os, "fsync", lambda fd: syncs.append(stat.S_ISDIR(settings.os.fstat(fd).st_mode)))
     tokens = iter(["a" * 32, "b" * 32])
     monkeypatch.setattr(settings.secrets, "token_hex", lambda _length: next(tokens))
     (tmp_path / f".{destination.name}.{'a' * 32}.tmp").symlink_to(target)
@@ -450,7 +452,7 @@ def test_private_writer_rejects_symlink_temp_and_uses_private_atomic_file(tmp_pa
     assert target.read_text() == "untouched"
     assert destination.read_text() == "replacement"
     assert destination.stat().st_mode & 0o777 == 0o600
-    assert len(syncs) == 1
+    assert syncs == [False, True]
 
 
 def test_invalid_nonpositive_key_file_pids_are_left_alone(tmp_path, monkeypatch):
@@ -482,7 +484,7 @@ def test_decision_server_rejects_empty_url_credentials(tmp_path, monkeypatch):
         settings.add_decision_server("server", "https://@example.test", True)
 
 
-def test_schedule_recovery_ignores_per_entry_lstat_failures(tmp_path, monkeypatch):
+def test_schedule_recovery_keeps_publication_on_transient_lstat_error(tmp_path, monkeypatch):
     from pathlib import Path
 
     monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
@@ -495,12 +497,13 @@ def test_schedule_recovery_ignores_per_entry_lstat_failures(tmp_path, monkeypatc
     lstat = Path.lstat
 
     def fail_entries(path):
-        if path in (output, temporary):
-            raise PermissionError("unavailable entry")
+        if path == output:
+            raise PermissionError("temporarily unavailable")
         return lstat(path)
 
     monkeypatch.setattr(Path, "lstat", fail_entries)
 
     settings.recover_schedule_publications()
 
-    assert settings.load().get("schedule_publications", {}) == {}
+    assert "run" in settings.load().get("schedule_publications", {})
+    assert temporary.exists()

@@ -177,3 +177,16 @@ def test_exact_line_cap_is_not_reported_as_truncated(tmp_path, monkeypatch):
     result = paths.check(str(source), "jsonl")
 
     assert result["lines"] == 2 and result.get("lines_capped", False) is False
+
+
+def test_exact_line_cap_ignores_blank_padding_across_scan_chunks(tmp_path, monkeypatch):
+    source = tmp_path / "padded.jsonl"
+    row = '{"state":"s","question":"q","options":["a","b"]}\n'
+    source.write_text(row * 2 + "\n" * 20)
+    monkeypatch.setattr(paths, "LINE_CAP", 2)
+    monkeypatch.setattr(paths, "CHUNK", 4)
+    monkeypatch.setattr(paths, "COUNT_CAP", 1000)
+
+    result = paths.check(str(source), "jsonl")
+
+    assert result["lines"] == 2 and result.get("lines_capped", False) is False

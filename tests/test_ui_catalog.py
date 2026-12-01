@@ -51,17 +51,19 @@ def test_hardware_detects_media_engine(monkeypatch):
 
     find_spec = hardware.importlib.util.find_spec
     packages = {"PIL", "soundfile", "scipy", "torchvision"}
-    monkeypatch.setattr(
-        hardware.importlib.util, "find_spec", lambda name: object() if name in packages else find_spec(name)
-    )
     hardware._static.cache_clear()
-    assert "media" in hardware.detect().engines
-    monkeypatch.setattr(
-        hardware.importlib.util, "find_spec", lambda name: None if name == "torchvision" else find_spec(name)
-    )
-    hardware._static.cache_clear()
-    assert "media" not in hardware.detect().engines
-    hardware._static.cache_clear()
+    try:
+        monkeypatch.setattr(
+            hardware.importlib.util, "find_spec", lambda name: object() if name in packages else find_spec(name)
+        )
+        assert "media" in hardware.detect().engines
+        monkeypatch.setattr(
+            hardware.importlib.util, "find_spec", lambda name: None if name == "torchvision" else find_spec(name)
+        )
+        hardware._static.cache_clear()
+        assert "media" not in hardware.detect().engines
+    finally:
+        hardware._static.cache_clear()
 
 
 def test_media_kinds_and_mode_eligibility():
@@ -442,6 +444,34 @@ def test_delete_gguf_keeps_a_blob_another_file_name_still_uses(tmp_path):
     assert (snapshot / other).read_bytes() == b"12345"
 
 
+def test_delete_gguf_selects_nested_relative_path_with_duplicate_basename(tmp_path):
+    _blobs, snapshot = _gguf_cache(tmp_path)
+    nested, root = snapshot / "nested" / "model.gguf", snapshot / "model.gguf"
+    nested.parent.mkdir()
+    nested.write_bytes(b"nested")
+    root.write_bytes(b"root")
+    variants = _variants(
+        "Remek/basal-2.0-mini-GGUF", {"nested/model.gguf": nested.stat().st_size, "model.gguf": root.stat().st_size}
+    )
+
+    assert delete(variants[0], tmp_path) == len(b"nested")
+    assert not nested.exists() and root.exists()
+
+
+def test_delete_gguf_keeps_nested_blob_shared_with_duplicate_basename(tmp_path):
+    blobs, snapshot = _gguf_cache(tmp_path)
+    blob = blobs / ("c" * 64)
+    blob.write_bytes(b"shared")
+    nested, root = snapshot / "nested" / "model.gguf", snapshot / "model.gguf"
+    nested.parent.mkdir()
+    nested.symlink_to(blob)
+    root.symlink_to(blob)
+    variants = _variants("Remek/basal-2.0-mini-GGUF", {"nested/model.gguf": 6, "model.gguf": 6})
+
+    assert delete(variants[0], tmp_path) == 0
+    assert not nested.exists() and root.read_bytes() == b"shared"
+
+
 def test_new_community_ports_and_weights_only_gguf(monkeypatch):
     class Api:
         def list_models(self, *, author, search):
@@ -774,28 +804,75 @@ def test_recurrent_accelerated_architectures_and_old_fallback(monkeypatch):
             assert catalog._mode(pico, hw(cap=cap, engines=frozenset({"cuda"})))[0] == "eager"
 
 
-def test_offline_cache_keys_preserve_nested_relative_paths(tmp_path):
-    snapshot = _bf16_cache(
-        tmp_path,
-        {"a" * 40: {"model.safetensors": b"root", "think/model.safetensors": b"think"}},
-        "a" * 40,
+def test_offline_cache_keys_preserve_duplicate_basenames_deterministically(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    snapshot = tmp_path / "snapshot"
+    (snapshot / "think").mkdir(parents=True)
+    root = snapshot / "model.safetensors"
+    nested = snapshot / "think" / "model.safetensors"
+    root.write_bytes(b"root")
+    nested.write_bytes(b"think")
+    revision = SimpleNamespace(
+        files=[
+            SimpleNamespace(file_path=root, file_name=root.name, size_on_disk=root.stat().st_size),
+            SimpleNamespace(file_path=nested, file_name=nested.name, size_on_disk=nested.stat().st_size),
+        ],
+        refs={"main"},
+        last_modified=0,
+        snapshot_path=snapshot,
+        commit_hash="a" * 40,
     )
+    repo = SimpleNamespace(repo_type="model", repo_id="Remek/basal-2.0-mini", revisions=[revision])
+    monkeypatch.setattr("huggingface_hub.scan_cache_dir", lambda _: SimpleNamespace(repos=[repo]))
 
     (item,) = catalog._cache_variants(tmp_path)
 
     assert item.weights_bytes == len(b"root")
-    assert (snapshot / "think/model.safetensors").exists()
+    assert nested.exists()
 
 
-@pytest.mark.parametrize("name", ["../outside.safetensors", "/tmp/outside.safetensors"])
-def test_weight_map_paths_cannot_escape_snapshot(tmp_path, name):
-    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": name}}))
-    assert catalog._cached_weight_paths(tmp_path, "bf16") is None
+@pytest.mark.parametrize("escape", ["parent", "absolute"])
+def test_weight_map_paths_cannot_escape_snapshot_even_when_target_exists(tmp_path, escape):
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    outside = tmp_path / "outside.safetensors"
+    outside.write_bytes(b"external")
+    name = "../outside.safetensors" if escape == "parent" else str(outside)
+    (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": name}}))
+    assert catalog._cached_weight_paths(snapshot, "bf16") is None
+
+
+def test_weight_map_allows_huggingface_blob_symlinks(tmp_path):
+    repo = tmp_path / "models--Remek--basal-2.0-mini"
+    snapshot = repo / "snapshots" / ("a" * 40)
+    blobs = repo / "blobs"
+    snapshot.mkdir(parents=True)
+    blobs.mkdir()
+    blob = blobs / ("b" * 64)
+    blob.write_bytes(b"weights")
+    (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "model.safetensors"}}))
+    (snapshot / "model.safetensors").symlink_to(blob)
+
+    assert catalog._cached_weight_paths(snapshot, "bf16") == [snapshot / "model.safetensors"]
+
+
+def test_weight_map_rejects_external_symlink_targets(tmp_path):
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    outside = tmp_path / "outside.safetensors"
+    outside.write_bytes(b"external")
+    (snapshot / "weights.safetensors").symlink_to(outside)
+    (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "weights.safetensors"}}))
+
+    assert catalog._cached_weight_paths(snapshot, "bf16") is None
 
 
 def test_rocm_recommends_bf16_and_attached_delete_does_not_touch_hub_cache(tmp_path):
     rocm = hw("cuda", "AMD Instinct MI300X", (9, 4), frozenset({"cuda", "rocm"}))
     assert catalog.preferred_format(rocm) == "bf16"
+    snapshot = _bf16_cache(tmp_path, {"a" * 40: {"model.safetensors": b"shared base weights"}}, "a" * 40)
+    weight = snapshot / "model.safetensors"
     attached = Variant(
         "attached",
         "Remek/basal-2.0-mini",
@@ -809,6 +886,7 @@ def test_rocm_recommends_bf16_and_attached_delete_does_not_touch_hub_cache(tmp_p
         local_dir=str(tmp_path / "attached"),
     )
     assert delete(attached, tmp_path) == 0
+    assert weight.read_bytes() == b"shared base weights"
 
 
 def test_attached_variant_with_missing_weights_has_unknown_size(tmp_path):

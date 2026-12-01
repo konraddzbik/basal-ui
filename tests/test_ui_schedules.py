@@ -503,6 +503,45 @@ def test_publication_recovers_checkpoint_after_restart(tmp_path, monkeypatch):
     assert len(settings.schedule_history()) == 1
 
 
+def test_publication_recovery_keeps_intent_after_transient_output_lstat_error(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    scheduler = schedules.Schedules(settings, object(), None)
+    spec = scheduler.create(definition(tmp_path, tmp_path))
+    output = tmp_path / "input.answers.jsonl"
+    temporary = tmp_path / ".basal-ui-schedule-recovery.jsonl"
+    temporary.write_text("pending")
+    row = {
+        "run_id": "unreadable",
+        "schedule": spec["id"],
+        "model": "mini",
+        "file": str(tmp_path / "input.jsonl"),
+        "at": 123,
+        "duration": 0,
+        "output": str(output),
+        "rows": 1,
+        "errors": 0,
+    }
+    settings.begin_schedule_publication(spec, row, temporary)
+    data = settings.load()
+    data["schedule_publications"]["unreadable"]["owner_pid"] = 2**30
+    settings.save(data)
+    original_lstat = Path.lstat
+
+    def fail_output_lstat(path):
+        if path == output:
+            raise PermissionError("temporarily unreadable")
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", fail_output_lstat)
+    settings.recover_schedule_publications()
+
+    assert "unreadable" in settings.load()["schedule_publications"]
+    assert temporary.exists()
+    assert settings.schedule_history() == []
+
+
 @pytest.mark.parametrize(
     ("handle", "wait", "error", "recovered"),
     [(42, 0x102, 0, False), (42, 0, 0, True), (0, None, 5, False), (0, None, 87, True), (42, 0xFFFFFFFF, 0, False)],

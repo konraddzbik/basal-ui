@@ -213,7 +213,7 @@ def create_app(
             raise ValueError("attached models need engine 2.5")
         current = hw()
         assessment = catalog.assess(variant, current)
-        merged = load_options.validate(options, assessment.mode)
+        merged = load_options.validate(options, assessment.mode, media)
         local = catalog.is_downloaded(variant, settings_mod.models_dir(), revision=merged.get("revision"))
         finetune_manager.check_adapter(variant.id, local, merged.get("adapter"))
         check_attached_calibration(variant, settings_mod.calibration_selection().get(variant.id), merged)
@@ -759,7 +759,7 @@ def create_app(
                     cache_revision=record_revision,
                     attached_format=fmt,
                 )
-                if catalog.is_downloaded(probe, settings_mod.models_dir()) is None:
+                if catalog.is_downloaded(probe, settings_mod.models_dir(), trusted_weight_source=snapshot) is None:
                     raise RuntimeError("attached model output is incomplete")
                 record = {
                     "id": model_id,
@@ -1581,13 +1581,32 @@ def create_app(
     @app.put("/api/models/options")
     def put_model_options(body: dict = Body(...)):
         variant = find_variant(body.get("id"))
+        media = body.get("media", False)
+        if not isinstance(media, bool):
+            raise HTTPException(400, "media must be a boolean")
         try:
             current = hw()
-            default_mode = catalog.assess(variant, current).mode
-            merged = load_options.validate(body.get("options"), default_mode)
-            load_options.check_combination(variant, current, merged, default_mode)
+            assessment = catalog.assess(variant, current)
+            default_mode = assessment.mode
+            merged = load_options.validate(body.get("options"), default_mode, media)
             local = catalog.is_downloaded(variant, settings_mod.models_dir(), revision=merged.get("revision"))
             finetune_manager.check_adapter(variant.id, local, merged.get("adapter"))
+            if media:
+                modes = {m["mode"]: m for m in load_options.available_media_modes(assessment, current)}
+                chosen = modes.get(merged["mode"] or "eager")
+                if chosen is None:
+                    raise ValueError("--media on needs --mode eager or vllm (the media paths of basal-omni)")
+                if not chosen["available"]:
+                    raise ValueError(chosen["reason"])
+                default_mode = merged["mode"] or "eager"
+            elif merged["mode"]:
+                chosen = next(
+                    m for m in load_options.available_modes(variant, current, assessment) if m["mode"] == merged["mode"]
+                )
+                if not chosen["available"]:
+                    raise ValueError(f"--mode {merged['mode']}: {chosen['reason']}")
+                default_mode = merged["mode"]
+            load_options.check_combination(variant, current, merged, default_mode, media)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         saved = load_options.non_default(merged)

@@ -219,6 +219,16 @@ def _write_private(path: Path, text: str) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        if hasattr(os, "O_DIRECTORY"):
+            directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                try:
+                    os.fsync(directory_fd)
+                except OSError as exc:
+                    if exc.errno not in (errno.EBADF, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+                        raise
+            finally:
+                os.close(directory_fd)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -1222,8 +1232,10 @@ def recover_schedule_publications() -> None:
         try:
             output_stat = output.lstat()
             published = (output_stat.st_dev, output_stat.st_ino) == (intent["device"], intent["inode"])
-        except OSError:
+        except FileNotFoundError:
             published = False
+        except OSError:
+            continue
         if published:
             recovered = {**row, "duration": None, "reason": "recovered after interruption"}
             append_schedule_run(recovered, spec, checkpoint=True)
