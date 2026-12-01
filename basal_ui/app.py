@@ -532,14 +532,6 @@ def create_app(
             raise HTTPException(400, f"unknown model {model_id!r}")
         return variant
 
-
-
-
-
-
-
-
-
     from .backends import Manager as BackendManager
 
     backend_manager = (
@@ -549,7 +541,6 @@ def create_app(
     )
     app.state.backends = backend_manager
 
-
     @app.exception_handler(getattr(settings_mod, "HistoryAudioPolicyError", settings.HistoryAudioPolicyError))
     async def history_audio_policy_error(_request: Request, _exc: settings.HistoryAudioPolicyError):
         return JSONResponse(
@@ -557,47 +548,6 @@ def create_app(
             status_code=503,
             headers={"Cache-Control": "no-store"},
         )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     route_context.catalog_fn = catalog_fn
     route_context.gateway = gateway

@@ -45,10 +45,12 @@ def create_router(context: AppContext):
     adapter_calibration_summary = partial(shared_adapter_calibration_summary, context)
     AttachedCalibrationMetadataError = context.attached_calibration_error
     hw = context.hardware_fn
+
     @app.get("/api/attach")
     def get_attach_options():
         available = engine.feature("attach")
         return {"available": available, "bases": list(catalog.ATTACHABLE) if available else []}
+
     @app.post("/api/attach", status_code=202)
     def post_attach(body: dict = Body(...)):
         if not engine.feature("attach"):
@@ -141,9 +143,11 @@ def create_router(context: AppContext):
                 return fleet.jobs.start("attach", model_id, f"Attach {base}", attach_job)
         except RuntimeError as exc:
             return feature_refusal(409, str(exc), "attach_error")
+
     @app.delete("/api/attach")
     def cancel_attach():
         return fleet.jobs.cancel("attach")
+
     @app.delete("/api/attach/{model_id:path}")
     def delete_attached(model_id: str):
         if not engine.feature("attach"):
@@ -223,6 +227,7 @@ def create_router(context: AppContext):
                     "cleanup_error": True,
                 }
         return {"deleted": model_id, "freed_bytes": freed, "retained_directory": retained}
+
     @app.post("/api/restart", status_code=202)
     def restart_model(body: dict = Body(...)):
         model_id = body.get("id")
@@ -249,6 +254,7 @@ def create_router(context: AppContext):
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
         return full_status()
+
     @app.get("/api/models")
     def get_models(refresh: bool = False, backend: str = "automatic"):
         cache_dir = settings_mod.models_dir()
@@ -449,6 +455,7 @@ def create_router(context: AppContext):
                 for a in baseline
             ],
         }
+
     @app.get("/api/models/card")
     def get_model_card(id: str):
         variant = find_variant(id)
@@ -549,6 +556,7 @@ def create_router(context: AppContext):
             "modes": load_options.available_modes(variant, hw(), assessment),
             "loaded": loaded,
         }
+
     @app.get("/api/models/options")
     def get_model_options(id: str):
         variant = find_variant(id)
@@ -655,6 +663,7 @@ def create_router(context: AppContext):
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
         return {"freed_bytes": freed}
+
     @app.post("/api/download", status_code=202)
     def download(body: dict = Body(...)):
         variant = find_variant(body.get("id"))
@@ -663,6 +672,7 @@ def create_router(context: AppContext):
         if not fleet.download(variant):
             raise HTTPException(409, "already on disk")
         return full_status()
+
     @app.post("/api/load", status_code=202)
     def load(body: dict = Body(...)):
         variant = find_variant(body.get("id"))
@@ -686,6 +696,7 @@ def create_router(context: AppContext):
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
         return full_status()
+
     @app.post("/api/unload")
     def unload(body: dict | None = Body(None)):
         model_id = (body or {}).get("id")
@@ -696,9 +707,11 @@ def create_router(context: AppContext):
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
         return full_status()
+
     @app.get("/api/status")
     def status():
         return full_status()
+
     @app.get("/api/jobs")
     def get_jobs():
         return {"jobs": fleet.jobs.states()}

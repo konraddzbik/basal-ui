@@ -26,6 +26,7 @@ def create_router(context: AppContext):
     all_variants = partial(shared_all_variants, context)
     require_router = partial(shared_require_router, context)
     decision_server_lock = context.decision_server_lock
+
     @app.get("/api/decision-servers")
     def get_decision_servers():
         status = full_status()
@@ -85,6 +86,7 @@ def create_router(context: AppContext):
                 raise HTTPException(404, "Decision server not found")
             fleet.remove_decision_server(server_id)
             return get_decision_servers()
+
     def serve_response():
         config = settings_mod.serve_settings()
         available = None
@@ -149,6 +151,7 @@ def create_router(context: AppContext):
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
         return {"deleted": name}
+
     @app.get("/api/cascades")
     def get_cascades():
         require_router()
@@ -237,6 +240,7 @@ def create_router(context: AppContext):
             return fleet.stop_cascade(name)
         except KeyError as exc:
             raise HTTPException(404, f"cascade {name!r} is not running") from exc
+
     @app.post("/api/decide")
     def decide(body: dict = Body(...)):  # sync: runs in the threadpool, a slow decision does not block the UI
         body = dict(body)
@@ -260,7 +264,11 @@ def create_router(context: AppContext):
                 status,
                 code,
                 message,
-                **({"params": {"seconds": getattr(exc, "basal_read_timeout", READ_TIMEOUT_S)}} if code == "UPSTREAM_TIMEOUT" else {}),
+                **(
+                    {"params": {"seconds": getattr(exc, "basal_read_timeout", READ_TIMEOUT_S)}}
+                    if code == "UPSTREAM_TIMEOUT"
+                    else {}
+                ),
             ) from exc
         return Response(
             r.content,

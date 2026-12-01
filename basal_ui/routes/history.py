@@ -12,6 +12,7 @@ def create_router(context: AppContext):
     stats = context.stats
     history = context.history
     fleet = context.fleet
+
     @app.get("/api/stats")
     def get_stats():
         return stats.snapshot()
@@ -38,6 +39,7 @@ def create_router(context: AppContext):
     def reset_model_stats(model_id: str):
         stats.reset(model_id)
         return {"reset": model_id}
+
     @app.get("/api/history")
     def get_history(
         model: str | None = None,
@@ -92,6 +94,5 @@ def create_router(context: AppContext):
         buffer = buffers[source]
         changed = generation is not None and generation != buffer.generation
         return {"sources": sources, "generation": buffer.generation, "lines": buffer.since(0 if changed else after)}
-
 
     return router

@@ -25,6 +25,7 @@ def create_router(context: AppContext):
     fetch_manager = context.fetch_manager
     active_inspect_reservation = None
     inspect_generation = 0
+
     @app.post("/api/inspect", status_code=202)
     def post_inspect(body: dict = Body(...)):
         from .. import calibration

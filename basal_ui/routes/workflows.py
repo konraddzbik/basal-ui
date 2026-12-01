@@ -36,9 +36,9 @@ def create_router(context: AppContext):
     check_attached_calibration = context.check_attached_calibration
     AttachedCalibrationMetadataError = context.attached_calibration_error
     finetune_manager = context.finetune_manager
+
     def preset_snapshot(data):
         return {"load": data.get("load", {}), "request": data.get("request", {})}
-
 
     def update_preset(body):
         kind, name, value = body.get("kind"), body.get("name"), body.get("value")
@@ -56,6 +56,7 @@ def create_router(context: AppContext):
             settings_mod.set_preset(kind, name, value)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+
     def start_engine_check(model_id, kind, body, bench, engine):
         variant = find_variant(model_id)
         current = hw()
@@ -106,7 +107,6 @@ def create_router(context: AppContext):
                     raise
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
-
 
     def modes_context(variant, *, tolerate_invalid_settings=True):
         """(local dir, assessment, merged load options, the modes a comparison may run) of a downloaded variant."""
@@ -187,6 +187,7 @@ def create_router(context: AppContext):
                     raise
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
+
     def batch_output():
         job = fleet.jobs.get("batch")
         state = job.state() if job is not None else None
@@ -197,10 +198,12 @@ def create_router(context: AppContext):
     @app.get("/api/presets")
     def get_presets():
         return preset_snapshot(settings_mod.presets())
+
     @app.put("/api/presets")
     def put_preset(body: dict = Body(...)):
         update_preset(body)
         return get_presets()
+
     @app.post("/api/presets/import-url")
     def import_presets_url(request: Request, body: dict = Body(...)):
         try:
@@ -237,6 +240,7 @@ def create_router(context: AppContext):
                 "presets_partial_import",
                 "Import stopped; earlier presets may have been saved. Check storage and retry.",
             ) from exc
+
     @app.get("/api/question-sets")
     def question_sets():
         if not engine.feature("presets"):
@@ -251,6 +255,7 @@ def create_router(context: AppContext):
             }
             for name in presets.names()
         ]
+
     @app.post("/api/question-sets/{name}")
     def question_set(name: str, body: dict = Body(...)):
         if not engine.feature("presets"):
@@ -267,9 +272,11 @@ def create_router(context: AppContext):
         ):
             raise HTTPException(400, "max_error must be a number between 0 and 1 (exclusive).")
         return presets.questions(name, lang=None if lang == "auto" else lang, state=state, max_error=max_error)
+
     @app.get("/api/examples")
     def get_examples():
         return examples()
+
     @app.post("/api/benchmark", status_code=202)
     def post_benchmark(body: dict = Body(...)):
         """Run one model benchmark; Engine-tool checks also accept downloaded, unloaded models."""
@@ -311,6 +318,7 @@ def create_router(context: AppContext):
             raise HTTPException(404, f"model {model_id!r} is not loaded") from exc
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
+
     @app.get("/api/benchmark/availability")
     def benchmark_availability(id: str):
         variant = find_variant(id)
@@ -350,6 +358,7 @@ def create_router(context: AppContext):
             },
             "order_check": {"available": order_reason is None, "reason": order_reason},
         }
+
     @app.get("/api/modes")
     def get_comparison_modes(id: str):
         variant = find_variant(id)
@@ -358,6 +367,7 @@ def create_router(context: AppContext):
     @app.delete("/api/benchmark")
     def cancel_benchmark():
         return fleet.jobs.cancel("benchmark")
+
     @app.get("/api/finetune")
     def get_finetune(id: str | None = None):
         available, code, reason = finetune_manager.availability()
@@ -396,6 +406,7 @@ def create_router(context: AppContext):
             return feature_refusal(400, str(exc), getattr(exc, "code", "finetune_error"), **getattr(exc, "params", {}))
         except RuntimeError as exc:
             return feature_refusal(409, str(exc), getattr(exc, "code", "finetune_busy"))
+
     @app.post("/api/calibrate", status_code=202)
     def post_calibrate(body: dict = Body(...)):
         from .. import calibration
@@ -604,11 +615,13 @@ def create_router(context: AppContext):
                     raise
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
+
     @app.delete("/api/calibrate")
     def cancel_calibrate():
         state = fleet.jobs.cancel("calibrate")
         fleet.stop_temporary("calibrate")  # basal-calibrate's requests then fail and the job ends
         return state
+
     @app.get("/api/calibrations/keep-options")
     def calibration_keep_options(id: str, compare: str = "shipped"):
         from .. import calibration
@@ -627,6 +640,7 @@ def create_router(context: AppContext):
             return {"types": calibration.keep_options(local_dir, assessment.mode or "eager", options, compare)}
         except (OSError, ValueError):
             return {"types": {}}
+
     @app.post("/api/calibrations/import")
     def import_calibration(body: dict = Body(...)):
         """A calibration file fitted elsewhere (basal-calibrate on another machine, a colleague's file): copied into the
@@ -651,6 +665,7 @@ def create_router(context: AppContext):
             raise HTTPException(400, str(exc)) from exc
         fleet.event("info", f"calibration imported for {variant.id}: {source} -> {target}")
         return {"file": str(target), **calibrations_response(variant)}
+
     @app.get("/api/calibrations")
     def get_calibrations(id: str):
         return calibrations_response(find_variant(id))
@@ -672,6 +687,7 @@ def create_router(context: AppContext):
         settings_mod.select_calibration(variant.id, path)
         fleet.event("info", f"calibration for {variant.id}: {path or 'shipped'} (applies at the next start)")
         return calibrations_response(variant)
+
     @app.get("/api/calibrations/report")
     def get_calibration_report(id: str, file: str):
         from .. import calibration
@@ -716,6 +732,7 @@ def create_router(context: AppContext):
             return {"report": report, **({"details": details} if has_details else {})}
         except OSError as exc:
             raise HTTPException(404, f"no report for {file}") from exc
+
     @app.get("/api/batch/presets")
     def get_batch_presets():
         available = engine.feature("presets")
@@ -737,6 +754,7 @@ def create_router(context: AppContext):
         from .. import batch
 
         return batch.capabilities()
+
     @app.post("/api/batch", status_code=202)
     def post_batch(body: dict = Body(...)):
         from .. import batch
@@ -906,6 +924,7 @@ def create_router(context: AppContext):
     @app.delete("/api/batch")
     def cancel_batch():
         return fleet.jobs.cancel("batch")
+
     @app.get("/api/batch/rows")
     def get_batch_rows(offset: int = 0, limit: int = 100):
         from .. import batch
@@ -919,6 +938,7 @@ def create_router(context: AppContext):
     def download_batch():
         path = batch_output()
         return FileResponse(path, filename=path.name, media_type="application/x-ndjson")
+
     @app.get("/api/benchmarks")
     def get_benchmarks():
         return stats.snapshot()["benchmarks"]

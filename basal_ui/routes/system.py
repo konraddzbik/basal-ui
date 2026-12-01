@@ -118,6 +118,7 @@ def create_router(context: AppContext):
             raise HTTPException(404, str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
+
     @app.get("/api/hardware")
     def get_hardware():
         return hw().to_dict()
@@ -150,7 +151,9 @@ def create_router(context: AppContext):
         if "keep_history_audio" in body and not isinstance(body["keep_history_audio"], bool):
             raise HTTPException(400, "keep_history_audio must be a boolean")
         if body.get("keep_history_audio") and not history_audio.supported():
-            raise CodedError(400, "history_audio_unsupported", "History audio retention is unavailable on this platform.")
+            raise CodedError(
+                400, "history_audio_unsupported", "History audio retention is unavailable on this platform."
+            )
         if models_dir is not None and not isinstance(models_dir, str):
             raise HTTPException(400, "models_dir must be a string or null")
         try:
@@ -165,6 +168,7 @@ def create_router(context: AppContext):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return settings_response()
+
     @app.get("/api/updates")
     def get_updates():
         from packaging.version import InvalidVersion, Version

@@ -108,7 +108,9 @@ def test_coded_error_handler_preserves_params(tmp_path):
     app, _ = app_for(tmp_path, [])
 
     def fail():
-        raise CodedError(409, "test_error", "operation refused", params={"message": "operation refused", "item": "model"})
+        raise CodedError(
+            409, "test_error", "operation refused", params={"message": "operation refused", "item": "model"}
+        )
 
     app.add_api_route("/_test/coded-error", fail, methods=["GET"])
     with TestClient(app, base_url="http://127.0.0.1") as client:

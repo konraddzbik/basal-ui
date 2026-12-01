@@ -20,7 +20,10 @@ def require_router(_context):
 
 def all_variants(context, cache_dir=None, refresh=False):
     variants, source = context.catalog_fn(cache_dir=cache_dir or context.settings.models_dir(), refresh=refresh)
-    variants = [*variants, *catalog.attached_variants(context.settings.attached_models(), context.settings.models_dir())]
+    variants = [
+        *variants,
+        *catalog.attached_variants(context.settings.attached_models(), context.settings.models_dir()),
+    ]
     return variants, source
 
 
@@ -96,7 +99,9 @@ def prepare(context, variant, media, options):
             raise ValueError(chosen["reason"])
         assessment = dataclasses.replace(assessment, mode=merged["mode"] or "eager")
     elif merged["mode"]:
-        mode = next(m for m in load_options.available_modes(variant, current, assessment) if m["mode"] == merged["mode"])
+        mode = next(
+            m for m in load_options.available_modes(variant, current, assessment) if m["mode"] == merged["mode"]
+        )
         if not mode["available"]:
             raise ValueError(f"--mode {merged['mode']}: {mode['reason']}")
         assessment = dataclasses.replace(assessment, mode=merged["mode"])
@@ -189,9 +194,7 @@ def attached_uncalibrated(context, variant, cache_dir, current_hw):
 def full_status(context):
     status = context.fleet.status()
     attached = {
-        row["id"]
-        for row in status["models"]
-        if isinstance(row.get("id"), str) and row["id"].startswith("attached/")
+        row["id"] for row in status["models"] if isinstance(row.get("id"), str) and row["id"].startswith("attached/")
     }
     if attached:
         cache_dir = context.settings.models_dir()
