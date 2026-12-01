@@ -1033,3 +1033,79 @@ def test_schedules_ignore_second_submit_and_keep_editing_after_failed_delete(opt
     page.locator("#scheduleError").wait_for(state="visible")
     assert deletes
     assert page.locator("#scheduleFormTitle").inner_text() == "Edit schedule"
+
+
+def test_loaded_rows_reconcile_from_empty_to_many_with_bound_actions(options_page):
+    """One status tick that introduces several rows renders them all with working actions (keyed reconciliation)."""
+    page = options_page
+    result = page.evaluate(
+        """() => {
+          showView('manager/library',true);
+          window.actionRequests=[];
+          const originalApi=window.api;
+          window.api=(path,options={})=>{
+            if(['/api/restart','/api/unload'].includes(path)){
+              window.actionRequests.push({path,body:JSON.parse(options.body)});
+              return new Promise(()=>{});
+            }
+            return originalApi(path,options);
+          };
+          const row=(id,state)=>({id,state,kind:'model',health:{reachable:true,running:0,queued:0},entry:{},options:{},media:[]});
+          renderLoadedRows([]);
+          renderLoadedRows([row('org:a','ready'),row('org:b','ready')]);
+          const rowsAfterInsert=[...document.querySelectorAll('#loadedModels .model-row')].map(node=>node.querySelector('strong').textContent);
+          for(const id of ['org:a','org:b'])document.querySelector(`#loadedModels [data-unload="${id}"]`).click();
+          renderLoadedRows([row('org:b','ready')]);
+          document.querySelector('#loadedModels [data-unload="org:b"]').click();
+          let dispatched=false;
+          window.addEventListener('app:status',()=>{dispatched=true;},{once:true});
+          window.dispatchEvent(new CustomEvent('app:status',{detail:{}}));
+          return {rowsAfterInsert,remaining:document.querySelectorAll('#loadedModels .model-row').length,dispatched};
+        }"""
+    )
+    assert result["rowsAfterInsert"] == ["org:a", "org:b"], result
+    assert result["remaining"] == 1 and result["dispatched"], result
+    assert page.evaluate("() => window.actionRequests") == [
+        {"path": "/api/unload", "body": {"id": "org:a"}},
+        {"path": "/api/unload", "body": {"id": "org:b"}},
+        {"path": "/api/unload", "body": {"id": "org:b"}},
+    ]
+
+
+def test_boot_renders_views_without_script_errors(options_server):
+    """Decision Tools is available to app.js before the first status renders; no view throws on a status tick."""
+    with sync_api.sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        context = browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
+        context.route_web_socket("**/*", lambda ws: ws.close())
+        context.route(
+            "**/*",
+            lambda route: route.continue_() if route.request.url.startswith(options_server + "/") else route.abort(),
+        )
+        page = context.new_page()
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        try:
+            page.goto(options_server + "/#playground")
+            page.wait_for_function(
+                "() => typeof DecisionTools !== 'undefined' && typeof statusCache !== 'undefined' && statusCache"
+            )
+            for view in (
+                "dashboard",
+                "manager/library",
+                "playground",
+                "history",
+                "backends",
+                "batch",
+                "api",
+                "logs",
+                "settings",
+            ):
+                page.evaluate("view => showView(view, true)", view)
+                page.evaluate("() => { refreshStatus(); return true; }")  # not awaited: the poll resolves on its own
+            page.wait_for_function("() => typeof DecisionTools !== 'undefined'")
+            assert page.locator("body").inner_text().count("DecisionTools is not defined") == 0
+        finally:
+            context.close()
+            browser.close()
+    assert errors == []

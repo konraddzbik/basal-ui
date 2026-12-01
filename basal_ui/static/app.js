@@ -31,6 +31,8 @@ Object.defineProperties(window.BasalUI, {
   serveData: {configurable: true, get: () => serveData, set: value => { serveData = value; }},
   hw: {configurable: true, get: () => hw},
   examples: {configurable: true, get: () => examples},
+  selectedModel: {configurable: true, get: () => selectedModel},
+  selectedMedia: {configurable: true, get: () => selectedMedia},
 });
 function httpFailure(status,message,code) {
   const hint={422:t('Invalid request: revise the input.'),503:code==='OVERLOADED'?t('Model is busy. Wait and retry.'):t('Service unavailable: if GPU memory is exhausted, shorten the input or unload another model before retrying manually.'),500:t('Internal server error: inspect model logs and request ID.')}[status];
@@ -2138,7 +2140,7 @@ function renderLoadedRows(models) {
     const optionChips=Object.entries(m.options||{}).filter(([k])=>k!=='mode').map(([k,v])=>`<span class="chip" title="${t('load option')}">${esc(v===true?k:v===false?t('no {option}',{option:k}):`${k} ${Array.isArray(v)?v.join('–'):v}`)}</span>`).join('');
     return `<div class="model-row${m.kind==='comparison'?' comparison-model':''}"><div class="model-row-main"><span class="status-dot${m.state==='ready'?' ready':m.state==='error'?' error':''}${answering(m)?' active':''}"></span><span class="state-pill">${esc(t(m.state))}${answering(m)?` · ${esc(t("running"))}`:""}</span><strong>${esc(modelLabel(m))}</strong>${chips}${optionChips}${['comparison','cascade'].includes(m.kind)?'':`<button type="button" class="model-card-open" data-id="${esc(m.id)}" aria-label="${t('Model information')}">ⓘ</button>`}<span class="chip model-load">${esc(load)}</span></div><div class="muted model-row-meta">${m.kind==='comparison'?t('Reported server memory: {memory} (outside the basal budget)',{memory:m.reported_memory_bytes==null?t('Not reported'):gb(m.reported_memory_bytes)}):stats?t('{estimated} estimated → {resident} resident · {requests} · avg prob {prob}',{estimated:m.est_memory_bytes==null?t('unknown'):gb(m.est_memory_bytes),resident:m.rss_bytes==null?'—':gb(m.rss_bytes),requests:tp(stats.requests,'{n} request','{n} requests'),prob:pct(stats.avg_best_prob)}):t('{estimated} estimated → {resident} resident',{estimated:m.est_memory_bytes==null?t('unknown'):gb(m.est_memory_bytes),resident:m.rss_bytes==null?'—':gb(m.rss_bytes)})}</div>${progress}${warning}${m.error?`<div class="reason">${esc(m.error)}</div>`:''}<div class="model-row-actions">${actions}</div></div>`;
   }).join(''):`<div class="empty">${t('No model loaded · {link}',{link:`<a href="#manager/library">${t('Load a model')}</a>`})}</div>`;
-  const list=$('#loadedModels'), renderedRows=new Map([...rendered.children].map((node,index)=>[models[index].id,node]));
+  const list=$('#loadedModels'), renderedRows=models.length?new Map([...rendered.children].map((node,index)=>[models[index].id,node])):new Map();
   if(models.length)window.BasalUI.reconcile(list,model=>model.id,models,model=>renderedRows.get(model.id),(node,model)=>{
     const next=renderedRows.get(model.id);
     if(node.className===next.className&&node.innerHTML===next.innerHTML)return;
@@ -3207,12 +3209,5 @@ loadPresets();refreshUpdates();
 initialLoading=true;updatePendingStatus();
  (async()=>{try{renderHardware(await api('/api/hardware'));}catch(e){$('#deviceName').textContent=t('Hardware unavailable: {message}',{message:e.message});}try{await Promise.all([loadSettings(),loadModels(),loadExamples(),refreshStatus(),loadServe()]);restorePlaygroundLanguageDraft();}finally{initialLoading=false;updatePendingStatus();}})();
 Object.assign(window.BasalUI, {api: (...args) => window.api(...args), esc, setChecked, confirmDialog, toast, $, gb, pct, num, shortName, modelEntry, modelLabel, t, ts, tp, act, copyText, refreshStatus, rerenderFilters, selectModelsTab, showView, buildRequest, connectionEndpoint, syncRequest, parseQuestionCard, updateGateReferences, refreshOpenGates, renderSelectedMedia, showMediaError, decisionBase, certificateGap, decisionView, RESULT_VIEWS, modelEvidenceStamp, invalidateModelEvidence, readyModels, mediaTitle, comparisonBadge, readCostRows, renderCostMatrix, addQuestion, setSelectedMedia});
-Object.defineProperties(window.BasalUI, {
-  modelData: {get: () => modelData},
-  statusCache: {get: () => statusCache},
-  serveData: {get: () => serveData, set: value => { serveData = value; }},
-  hw: {get: () => hw},
-  examples: {get: () => examples},
-  selectedModel: {get: () => selectedModel},
-  selectedMedia: {get: () => selectedMedia},
-});
+// State accessors are published at the top of this file: scripts loaded earlier read them during this file's own
+// top-level rendering (addQuestion → updateMediaEvidence reads BasalUI.selectedMedia).
