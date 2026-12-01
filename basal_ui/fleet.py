@@ -166,7 +166,6 @@ class Downloads:
         return out
 
 
-
 def _child_settings(serve, calibration=None):
     """The settings a basal-serve child is started with (the rest belongs to the API server): the decision log, the
     vLLM / SGLang context and the calibration file selected for the model (None: the shipped one)."""

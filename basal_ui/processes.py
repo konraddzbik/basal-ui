@@ -72,6 +72,7 @@ class CancellableProcess:
         self._finished = threading.Event()
         self.watcher = None
         if cancel is not None:
+
             def stop_on_cancel():
                 while not self._finished.wait(interval):
                     if cancel.is_set() or (

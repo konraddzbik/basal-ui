@@ -482,6 +482,7 @@ def test_determinism_result_preserves_engine_shape(tmp_path, monkeypatch, load_e
     result = {"requests": 5, "identical": 5, "max_abs_diff": 0, "decision_flips": 0, "concurrency": 2}
     if load_errors is not None:
         result["load_errors"] = load_errors
+
     def popen(command, **kwargs):
         from pathlib import Path
 

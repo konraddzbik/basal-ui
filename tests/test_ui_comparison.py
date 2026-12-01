@@ -749,7 +749,7 @@ def test_comparison_batch_snapshot_is_removed_on_rejected_start_and_failure(app_
 def test_comparison_batch_snapshot_removed_on_cancel(app_client, child, tmp_path, monkeypatch):
     import threading
 
-    from basal_ui import batch, jobs
+    from basal_ui import batch
 
     client, fleet = app_client
     _, model = attach(client, child)
