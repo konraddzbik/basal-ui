@@ -249,6 +249,7 @@ def test_state_only_batch_input_requires_preset_and_path_preview_accepts_it(clie
     assert response.status_code == 202 and wait_batch(client)["phase"] == "done"
 
 
+@pytest.mark.skipif(not engine.feature("presets"), reason="Engine 2.5 presets")
 def test_batch_rejects_unknown_preset(client, tmp_path, monkeypatch):
     from basal import presets
 
@@ -265,6 +266,7 @@ def test_batch_rejects_unknown_preset(client, tmp_path, monkeypatch):
     }
 
 
+@pytest.mark.skipif(not engine.feature("presets"), reason="Engine 2.5 presets")
 def test_batch_rejects_invalid_state_with_exact_coded_error_params(client, tmp_path, monkeypatch):
     from basal import presets
 

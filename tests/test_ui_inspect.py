@@ -296,12 +296,14 @@ def _held_explainer(monkeypatch, explain_gate, forward_gate):
     """A stub whose first explain waits on `explain_gate` and whose first served Decision waits on `forward_gate`
     (each when given); records every constructed explainer."""
     created = []
-    explain_entered, forward_entered = threading.Event(), threading.Event()
+    explain_entered, forward_entered, second_created = threading.Event(), threading.Event(), threading.Event()
 
     class HeldExplainer(StubExplainer):
         def __init__(self, args):
             super().__init__(args)
             created.append(self)
+            if len(created) == 2:
+                second_created.set()
             if len(created) == 1 and forward_gate is not None:
 
                 async def decide(_body):
@@ -319,7 +321,7 @@ def _held_explainer(monkeypatch, explain_gate, forward_gate):
             return super().explain(body)
 
     monkeypatch.setattr(inspect, "Explainer", HeldExplainer)
-    return created, explain_entered, forward_entered
+    return created, explain_entered, forward_entered, second_created
 
 
 def _start_replacement(c, monkeypatch):
@@ -363,9 +365,10 @@ def _assert_replacement_waited_for_the_old_session(c, created, needed):
         assert c.fleet._memory()["committed_bytes"] <= max(1024**3, needed)
 
 
-def _assert_replacement_finished(c, created, needed, explain_responses, replacement_responses):
+def _assert_replacement_finished(c, created, second_created, needed, explain_responses, replacement_responses):
     assert explain_responses[0].status_code == 409  # stopped: the request ended before the model went away
     assert replacement_responses[0].status_code == 202
+    assert second_created.wait(5)  # the replacement loads in its job thread, after the POST returned
     assert len(created) == 2
     assert wait_ready(c)["state"] == "ready"
     assert sum(c.fleet.reserved.values()) == needed
@@ -376,7 +379,7 @@ def test_inspection_replacement_waits_for_a_running_explain_to_drain(tmp_path, m
     """A replacement stops the old session at once but loads its model only once the old explain finished."""
     release_explain = threading.Event()
     with make_client(tmp_path, monkeypatch, HW) as c:  # installs StubExplainer: patch the held one afterwards
-        created, explain_entered, _ = _held_explainer(monkeypatch, release_explain, None)
+        created, explain_entered, _, second_created = _held_explainer(monkeypatch, release_explain, None)
         needed = _one_model_budget(c)
         explain_request, explain_responses = _explain_request(c)
         assert explain_entered.wait(3)
@@ -388,7 +391,7 @@ def test_inspection_replacement_waits_for_a_running_explain_to_drain(tmp_path, m
             explain_request.join(5)
             replacement.join(5)
             assert not explain_request.is_alive() and not replacement.is_alive()
-            _assert_replacement_finished(c, created, needed, explain_responses, replacement_responses)
+            _assert_replacement_finished(c, created, second_created, needed, explain_responses, replacement_responses)
         finally:
             release_explain.set()
             explain_request.join(5)
@@ -399,7 +402,7 @@ def test_inspection_replacement_waits_for_a_running_forward_to_drain(tmp_path, m
     """The same for a served Decision (the Engine forward) that was already running when the replacement arrived."""
     release_forward = threading.Event()
     with make_client(tmp_path, monkeypatch, HW) as c:
-        created, _, forward_entered = _held_explainer(monkeypatch, None, release_forward)
+        created, _, forward_entered, second_created = _held_explainer(monkeypatch, None, release_forward)
         needed = _one_model_budget(c)
         explain_request, explain_responses = _explain_request(c)
         assert forward_entered.wait(3)
@@ -411,7 +414,7 @@ def test_inspection_replacement_waits_for_a_running_forward_to_drain(tmp_path, m
             explain_request.join(5)
             replacement.join(5)
             assert not explain_request.is_alive() and not replacement.is_alive()
-            _assert_replacement_finished(c, created, needed, explain_responses, replacement_responses)
+            _assert_replacement_finished(c, created, second_created, needed, explain_responses, replacement_responses)
         finally:
             release_forward.set()
             explain_request.join(5)

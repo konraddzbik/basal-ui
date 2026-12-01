@@ -1022,6 +1022,10 @@ def test_make_record_and_append_handle_nine_hundred_ninety_two_nested_objects(tm
     request = {"state": "deep"}
     for _ in range(992):
         request = {"metadata": request}
+    try:
+        json.dumps({"metadata": request})
+    except RecursionError:  # the stdlib encoder of older Pythons gives up before the shared walker does
+        pytest.skip("this Python's json encoder cannot serialize 992 nested objects")
 
     item = make_record("m", "api", {"metadata": request}, 200, {}, 1)
     history = History(tmp_path / "history.jsonl")

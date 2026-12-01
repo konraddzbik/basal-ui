@@ -34,6 +34,7 @@ WAIT = 120_000  # ms: a decision of a large model, a model start
 
 
 def test_stalled_lanes_and_overload_explanation(page, text_model):
+    page.evaluate("() => { refreshStatus=async()=>{}; clearTimeout(pollTimer); }")  # keep the synthetic status
     page.evaluate(
         """id => updateDashboard({status:{models:[{id, state:'ready', health:{reachable:true,
       status:'stalled', engine_call_s:42, running:3, queued:2, long:{running:1, queued:1}}}]}})""",
