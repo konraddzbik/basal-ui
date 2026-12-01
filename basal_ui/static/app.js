@@ -151,7 +151,10 @@ $('#shortcutViews').innerHTML=[...document.querySelectorAll('.side-nav [data-sho
   .map(button=>`<p><kbd>Alt + ${button.dataset.shortcut}</kbd> ${esc(t(button.textContent.trim()))}</p>`).join('');
 function setChecked(input, value) {
   input.checked=Boolean(value);
+  if(input.getAttribute('role')==='switch')input.setAttribute('aria-checked',String(input.checked));
 }
+document.querySelectorAll('input.switch').forEach(input=>input.setAttribute('role','switch'));
+document.querySelectorAll('input[type=checkbox][role=switch]').forEach(input=>input.setAttribute('aria-checked',String(input.checked)));
 document.querySelectorAll('.icon-button').forEach(button=>{
   const icon=button.id==='logsToggle'
     ?'<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4h12v12H4zM7 8h6M7 11h6M7 14h3"/></svg>'
@@ -833,7 +836,7 @@ const qField=(label,input,help='',cls='')=>{const id=`question-field-${++questio
 const qNum=(f,v,attrs='')=>`<input class="input" type="number" data-f="${f}" aria-label="${esc(t(f.replaceAll('_',' ')))}" value="${esc(v??'')}" ${attrs}>`;
 const qText=(f,v,ph='')=>`<input class="input" type="text" data-f="${f}" aria-label="${esc(t(f.replaceAll('_',' ')))}" value="${esc(v??'')}" placeholder="${esc(t(ph))}">`;
 const qArea=(f,v,ph='',cls='')=>`<textarea class="textarea${cls?` ${cls}`:''}" data-f="${f}" aria-label="${esc(t(f.replaceAll('_',' ')))}" placeholder="${esc(cls==='json'?ph:t(ph))}">${esc(v??'')}</textarea>`;
-const qSwitch=(f,v,label,cls='')=>`<label class="qf-switch${cls?` ${cls}`:''}"><input class="switch" type="checkbox" data-f="${f}"${v?' checked':''}> ${t(label)}</label>`;
+const qSwitch=(f,v,label,cls='')=>`<label class="qf-switch${cls?` ${cls}`:''}"><input class="switch" type="checkbox" role="switch" aria-checked="${String(Boolean(v))}" data-f="${f}"${v?' checked':''}> ${t(label)}</label>`;
 const qSelect=(f,options,v)=>`<select class="select" data-f="${f}" aria-label="${esc(t(f.replaceAll('_',' ')))}">${options.map(([value,label])=>`<option value="${esc(value)}"${String(value)===String(v??'')?' selected':''}>${esc(t(label))}</option>`).join('')}</select>`;
 // the set options of multi, multi-label classify and multi tool; constraints: fallback and exclusive keys (multi and
 // tool only: classify takes objective, threshold, min and max)
@@ -865,7 +868,7 @@ function renderTypeFields(card, type, q) {
     const extra=q.extra??(q.multi?[]:TOOL_EXTRAS);
     html=qField('Tools (JSON array)',qArea('tools',q.tools?JSON.stringify(q.tools,null,2):'','[{"name": "get_weather", "description": "…", "inputSchema": {"type": "object", "properties": {"city": {"type": "string"}}}}]','json'),'OpenAI function, OpenAI Responses, MCP tools/list or Anthropic definitions.')
       +`<button type="button" class="mcp-open">${t('Import or refresh MCP tools')}</button>`
-      +`<div class="qf"><span class="qf-label">${t('Other options')}</span><div class="controls">${TOOL_EXTRAS.map(x=>`<label><input class="switch" type="checkbox" data-extra="${x}"${extra.includes(x)?' checked':''}> ${t(x)}</label>`).join('')}</div></div>`
+      +`<div class="qf"><span class="qf-label">${t('Other options')}</span><div class="controls">${TOOL_EXTRAS.map(x=>`<label><input class="switch" type="checkbox" role="switch" aria-checked="${String(extra.includes(x))}" data-extra="${x}"${extra.includes(x)?' checked':''}> ${t(x)}</label>`).join('')}</div></div>`
       +`<div class="qf-row">${qField('Rank',qNum('rank',q.rank,'min="1" step="1" placeholder="off"'),'also the k most probable options')}${qField('Description chars',qNum('description_chars',q.description_chars,'min="0" step="1" placeholder="300"'),'0 = no cap')}</div>`+qSwitch('multi',q.multi,'Several tools (multi)')
       +`<div class="multi-tool-only">${setFields(q)}<small class="muted">${t('The other options (answer directly, ask the user, none) are always exclusive.')}</small></div>`;
   }
@@ -1341,7 +1344,7 @@ function setRequest(req, names=[], replay=false) {  // names: file names of req.
   fetchInfo=null; replayLocked=replay; renderFetchProvenance();
   clearSelectedMedia();
   const preserveJson=()=>{
-    $('#editJsonToggle').checked=true;$('#editJsonArea').hidden=false;$('#builder').hidden=true;
+    setChecked($('#editJsonToggle'),true);$('#editJsonArea').hidden=false;$('#builder').hidden=true;
     $('#requestJson').value=JSON.stringify(req,null,2);
     renderStateEstimate();
     showMediaError(t('This request contains fields or values the Playground builder cannot edit. It remains in Edit JSON mode.'));
@@ -1373,7 +1376,7 @@ function setRequest(req, names=[], replay=false) {  // names: file names of req.
     return preserveJson();
   }
   selectedMedia=restored;renderSelectedMedia();
-  $('#editJsonToggle').checked=false;$('#editJsonArea').hidden=true;$('#builder').hidden=false;showMediaError();
+  setChecked($('#editJsonToggle'),false);$('#editJsonArea').hidden=true;$('#builder').hidden=false;showMediaError();
   if(req.model&&[...$('#playgroundModel').options].some(o=>o.value===req.model)){
     selectedModel=req.model;localStorage.setItem('basal-ui.model',selectedModel);$('#playgroundModel').value=selectedModel;
     const model=readyModels().find(m=>m.id===selectedModel);setPlaygroundMedia(model?.media||[]);setPlaygroundExperimental(model);
@@ -1419,7 +1422,7 @@ function restorePlaygroundLanguageDraft(){
   sessionStorage.removeItem(PLAYGROUND_DRAFT);
   try{
     const draft=JSON.parse(saved);
-    if(draft.json){$('#editJsonToggle').checked=true;$('#editJsonArea').hidden=false;$('#builder').hidden=true;$('#requestJson').value=draft.text;try{const request=JSON.parse(draft.text);sourceUrl=typeof request?.source_url==='string'?request.source_url:null;}catch{sourceUrl=null;}replayLocked=Boolean(draft.replayLocked);}
+    if(draft.json){setChecked($('#editJsonToggle'),true);$('#editJsonArea').hidden=false;$('#builder').hidden=true;$('#requestJson').value=draft.text;try{const request=JSON.parse(draft.text);sourceUrl=typeof request?.source_url==='string'?request.source_url:null;}catch{sourceUrl=null;}replayLocked=Boolean(draft.replayLocked);}
     else if(draft.request){
       setRequest(draft.request,[],Boolean(draft.replayLocked));
       const cards=[...document.querySelectorAll('#questions .question')];
@@ -1434,7 +1437,7 @@ function restorePlaygroundLanguageDraft(){
         const controls=[...card.querySelectorAll('input,select,textarea')].filter(el=>!el.closest('.choice-editor'));
         (draft.controls?.[i]||[]).forEach((value,j)=>{
           const el=controls[j];if(!el)return;
-          if('checked' in value)el.checked=value.checked;else el.value=value.value;
+          if('checked' in value){if(el.getAttribute('role')==='switch')setChecked(el,value.checked);else el.checked=value.checked;}else el.value=value.value;
         });
         $('.q-name',card).value=draft.names?.[i]??$('.q-name',card).value;
         updateCardVisibility(card);
@@ -1753,8 +1756,8 @@ $('#editJsonToggle').addEventListener('change',()=>{
   else{
     let request;
     try{request=JSON.parse($('#requestJson').value);}
-    catch(e){showMediaError(t('Invalid request JSON: {message}',{message:e.message}));$('#editJsonToggle').checked=true;return;}
-    if(!request||typeof request!=='object'||Array.isArray(request)){showMediaError(t('request JSON must be an object'));$('#editJsonToggle').checked=true;return;}
+    catch(e){showMediaError(t('Invalid request JSON: {message}',{message:e.message}));setChecked($('#editJsonToggle'),true);return;}
+    if(!request||typeof request!=='object'||Array.isArray(request)){showMediaError(t('request JSON must be an object'));setChecked($('#editJsonToggle'),true);return;}
     showMediaError();
     const meta=elementPresetData(),media=Array.isArray(request.media)?request.media:[];
     const names=media.map(item=>selectedMedia.find(current=>current.data===item?.data)?.file.name);
@@ -1839,9 +1842,10 @@ decision = client.decisions.create(
   $('#runningServerNote').hidden=!statusCache?.serving?.restart_required;
   $('#connectTabs').querySelectorAll('[data-connect]').forEach(tab=>{
     const active=tab.dataset.connect===connectTab;
-    tab.classList.toggle('active',active); tab.setAttribute('aria-selected',String(active));
+    tab.classList.toggle('active',active); tab.setAttribute('aria-selected',String(active));tab.tabIndex=active?0:-1;
+    const panel=document.querySelector(`[data-connect-panel="${tab.dataset.connect}"]`);
+    if(panel){panel.id=`connectPanel${tab.dataset.connect[0].toUpperCase()}${tab.dataset.connect.slice(1)}`;panel.setAttribute('role','tabpanel');panel.setAttribute('aria-labelledby',tab.id||`connectTab${tab.dataset.connect[0].toUpperCase()}${tab.dataset.connect.slice(1)}`);panel.tabIndex=0;panel.hidden=!active;tab.id||= `connectTab${tab.dataset.connect[0].toUpperCase()}${tab.dataset.connect.slice(1)}`;tab.setAttribute('aria-controls',panel.id);}
   });
-  document.querySelectorAll('[data-connect-panel]').forEach(panel=>{panel.hidden=panel.dataset.connectPanel!==connectTab;});
   window.RequestCode.connectionChanged();
 }
 
@@ -1864,8 +1868,8 @@ async function loadServe(){
     $('#serveMaxLen').value=s.max_len; $('#serveCors').value=s.cors_origins.join('\n'); $('#serveLog').value=s.log_decisions;
     setChecked($('#serveMcp'),s.mcp); $('#serveMcp').disabled=!serveData.mcp_available; $('#mcpHint').textContent=serveData.mcp_hint||'';
     setChecked($('#autoLoad'),serveData.auto_load); serveHost=s.host;
-    $('#serveLoopback').classList.toggle('active',serveHost==='127.0.0.1');
-    $('#serveLan').classList.toggle('active',serveHost==='0.0.0.0');
+    $('#serveLoopback').classList.toggle('active',serveHost==='127.0.0.1');$('#serveLoopback').setAttribute('aria-pressed',String(serveHost==='127.0.0.1'));
+    $('#serveLan').classList.toggle('active',serveHost==='0.0.0.0');$('#serveLan').setAttribute('aria-pressed',String(serveHost==='0.0.0.0'));
     $('#serveWarning').hidden=s.host!=='0.0.0.0'||s.require_key;
     renderServeStatus(statusCache);
     $('#serveKeys').innerHTML=serveData.keys.map(k=>`<div class="disk-row"><span class="disk-info">${esc(k.name)} · ${esc(k.prefix)} · ${t('created')} ${esc(new Date(k.created*1000).toLocaleString())} · ${t('last used')} ${k.last_used?esc(new Date(k.last_used*1000).toLocaleString()):t('never')}</span><button type="button" data-revoke="${esc(k.name)}">${t('Revoke')}</button></div>`).join('')||`<p class="muted">${t('No API keys created.')}</p>`;
@@ -1880,10 +1884,17 @@ async function loadServe(){
   }catch(error){showServeError(error.message);}
 }
 function showServeError(message) { $('#serveError').textContent=message; $('#serveError').hidden=!message; }
-$('#serveLoopback').onclick=()=>{serveHost='127.0.0.1';$('#serveWarning').hidden=true;$('#serveLoopback').classList.add('active');$('#serveLan').classList.remove('active');};
-$('#serveLan').onclick=()=>{serveHost='0.0.0.0';$('#serveWarning').hidden=$('#serveRequireKey').checked;$('#serveLan').classList.add('active');$('#serveLoopback').classList.remove('active');};
+$('#serveLoopback').onclick=()=>{serveHost='127.0.0.1';$('#serveWarning').hidden=true;$('#serveLoopback').classList.add('active');$('#serveLoopback').setAttribute('aria-pressed','true');$('#serveLan').classList.remove('active');$('#serveLan').setAttribute('aria-pressed','false');};
+$('#serveLan').onclick=()=>{serveHost='0.0.0.0';$('#serveWarning').hidden=$('#serveRequireKey').checked;$('#serveLan').classList.add('active');$('#serveLan').setAttribute('aria-pressed','true');$('#serveLoopback').classList.remove('active');$('#serveLoopback').setAttribute('aria-pressed','false');};
+$('#serveLoopback').setAttribute('aria-pressed','true');$('#serveLan').setAttribute('aria-pressed','false');
 $('#serveRequireKey').addEventListener('change',()=>{$('#serveWarning').hidden=serveHost!=='0.0.0.0'||$('#serveRequireKey').checked;if(serveData)renderConnect();});
 $('#connectTabs').querySelectorAll('[data-connect]').forEach(button=>button.addEventListener('click',()=>{connectTab=button.dataset.connect;renderConnect();}));
+$('#connectTabs').addEventListener('keydown',event=>{const tabs=[...$('#connectTabs').querySelectorAll('[data-connect]')],current=tabs.indexOf(event.target);if(current<0)return;let next;if(event.key==='ArrowRight')next=(current+1)%tabs.length;else if(event.key==='ArrowLeft')next=(current-1+tabs.length)%tabs.length;else if(event.key==='Home')next=0;else if(event.key==='End')next=tabs.length-1;else return;event.preventDefault();connectTab=tabs[next].dataset.connect;renderConnect();tabs[next].focus();});
+$('#connectTabs').querySelectorAll('[data-connect]').forEach(tab=>{
+  const suffix=tab.dataset.connect[0].toUpperCase()+tab.dataset.connect.slice(1),panel=document.querySelector(`[data-connect-panel="${tab.dataset.connect}"]`),active=tab.dataset.connect===connectTab;
+  tab.id=`connectTab${suffix}`;tab.tabIndex=active?0:-1;tab.setAttribute('aria-selected',String(active));
+  if(panel){panel.id=`connectPanel${suffix}`;panel.setAttribute('role','tabpanel');panel.setAttribute('aria-labelledby',tab.id);panel.tabIndex=0;panel.hidden=!active;tab.setAttribute('aria-controls',panel.id);}
+});
 $('#saveServe').onclick=async()=>{
   try{
     await api('/api/serve',{method:'PUT',body:JSON.stringify({
@@ -1969,7 +1980,7 @@ function renderDecisionServers(status){
 let decisionConsentHost='';
 function decisionServerConsent(){
   let host='';try{host=new URL($('#decisionServerUrl').value).hostname.toLowerCase().replace(/^\[|\]$/g,'');}catch{}
-  if(host!==decisionConsentHost)$('#decisionServerConsent').checked=false;
+  if(host!==decisionConsentHost)setChecked($('#decisionServerConsent'),false);
   decisionConsentHost=host;
   const local=host==='localhost'||host==='::1'||/^127(?:\.\d{1,3}){3}$/.test(host);
   $('#decisionServerConsentField').hidden=!host||local;
@@ -2838,8 +2849,8 @@ async function replayRequest(x) {
 function resetHistory(){historyAfter=null;historyBefore=null;historyBrowsingOlder=false;return loadHistory('reset');}
 $('#historySearch').oninput=()=>{clearTimeout(historyDebounce);historyDebounce=setTimeout(resetHistory,300);};
 $('#historyModel').onchange=resetHistory;
-$('#historySource').querySelectorAll('[data-source]').forEach(b=>b.classList.toggle('active',b.dataset.source===historySource));
-$('#historySource').onclick=e=>{const b=e.target.closest('[data-source]');if(!b)return;historySource=b.dataset.source;$('#historySource').querySelectorAll('[data-source]').forEach(x=>x.classList.toggle('active',x===b));resetHistory();};
+$('#historySource').querySelectorAll('[data-source]').forEach(b=>{const active=b.dataset.source===historySource;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active));});
+$('#historySource').onclick=e=>{const b=e.target.closest('[data-source]');if(!b)return;historySource=b.dataset.source;$('#historySource').querySelectorAll('[data-source]').forEach(x=>{const active=x===b;x.classList.toggle('active',active);x.setAttribute('aria-pressed',String(active));});resetHistory();};
 $('#historyMore').onclick=()=>loadHistory('more');
 $('#clearHistory').onclick=async()=>{
   if(!await confirmDialog({title:t('Clear history?'),description:t('Every recorded Decision is deleted, including scheduled Batch.'),confirmLabel:t('Clear history'),destructive:true}))return;
@@ -2854,7 +2865,8 @@ async function loadLogs() {
     if(sequence!==logSequence||source!==logSource||$('#logs').hidden)return;
     if(logGeneration&&d.generation!==logGeneration){out.textContent='';logAfter=0;}
     logGeneration=d.generation;
-    $('#logSources').innerHTML=d.sources.map(x=>`<button type="button" data-logsource="${esc(x.id)}" class="${x.id===logSource?'active':''}" title="${esc(x.id)}">${esc(x.id==='basal-ui'?'basal-ui':shortName(x.id))}${x.state==='gone'?` <span class="chip">${t('gone')}</span>`:x.id.startsWith('job:')&&x.state==='running'?` <span class="chip">${t('running')}</span>`:''}</button>`).join('');
+    $('#logSources').setAttribute('role','group');$('#logSources').setAttribute('aria-label',t('Log source'));
+    $('#logSources').innerHTML=d.sources.map(x=>`<button type="button" data-logsource="${esc(x.id)}" class="${x.id===logSource?'active':''}" aria-pressed="${String(x.id===logSource)}" title="${esc(x.id)}">${esc(x.id==='basal-ui'?'basal-ui':shortName(x.id))}${x.state==='gone'?` <span class="chip">${t('gone')}</span>`:x.id.startsWith('job:')&&x.state==='running'?` <span class="chip">${t('running')}</span>`:''}</button>`).join('');
     const atBottom=out.scrollTop+out.clientHeight>=out.scrollHeight-8;
     if(d.lines.length){
       out.append(document.createTextNode(d.lines.map(x=>source==='basal-ui'?`${clock(x.ts)} ${x.text}`:x.text).join('\n')+'\n'));

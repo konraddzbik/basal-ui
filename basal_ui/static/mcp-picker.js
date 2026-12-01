@@ -67,10 +67,11 @@ function toolBudgetError(request, model) {
     }
     return out;
   }
-  function render() {
+  function render(updateList=true) {
     if (!state) return;
     const displayed = state.ranked || state.items;
-    get('list').innerHTML = displayed.map((item, i) => {const def=toolDefinition(item), name=toolName(item); return `<label class="mcp-item"><input type="checkbox" data-index="${i}" ${state.selected.has(name) ? 'checked' : ''}><span><strong>${esc(name)}</strong><br>${esc(def.description || '')}</span></label>`;}).join('');
+    if (updateList) get('list').innerHTML = displayed.map((item, i) => {const def=toolDefinition(item), name=toolName(item); return `<label class="mcp-item"><input type="checkbox" data-index="${i}" ${state.selected.has(name) ? 'checked' : ''}><span><strong>${esc(name)}</strong><br>${esc(def.description || '')}</span></label>`;}).join('');
+    else get('list').querySelectorAll('[data-index]').forEach(input=>{const item=displayed[Number(input.dataset.index)];input.checked=state.selected.has(toolName(item));});
     const total = merged().length, extras = JSON.parse(state.extras).filter(Boolean).length, limit = toolLimit(state.model);
     const clashes = merged().some(item => [...state.card.querySelectorAll('[data-extra]:checked')].some(extra => extra.dataset.extra === toolName(item)));
     get('status').textContent = t('{selected} selected, {total} merged tools.', {selected:state.selected.size,total}) + ' ' +
@@ -79,6 +80,7 @@ function toolBudgetError(request, model) {
       (limit !== null && total + extras > limit ? ' ' + t('Tools and other options exceed the active model limit of {limit}.', {limit}) : '');
     get('apply').disabled = !(state.ranked || state.items).length || clashes || (limit !== null && total + extras > limit);
     if (clashes) error(t('A tool name clashes with another enabled option.'));
+    else if (get('error').textContent === t('A tool name clashes with another enabled option.')) error('');
   }
   function error(message) { get('error').textContent = message; }
   async function operation(path, body, done) {
@@ -105,9 +107,9 @@ function toolBudgetError(request, model) {
   document.addEventListener('change', event => { if (state && (state.card.contains(event.target) || event.target.matches('#playgroundModel, #editJsonToggle, #examples'))) { state.stale = true; invalidate(true); error(t('Question changed. Close and reopen the picker.')); } });
   get('url').addEventListener('input', () => { invalidate(origin(state?.url) !== origin(get('url').value)); if (state) { state.url = get('url').value; state.items = []; state.selected.clear(); state.ranked = null; state.imported = false; render(); } });
   get('import').onclick = () => { const s=state, token=get('token').value, url=get('url').value; s.url=url; operation('/api/mcp/tools', {url,...(token ? {token} : {})}, result => { if (s.ranked) s.original=merged(); s.ranked=null; s.imported=true; s.items=result.tools; s.selected=new Set(s.remembered?.url === url && Array.isArray(s.remembered.selected) ? s.items.filter(x=>s.remembered.selected.includes(x.name)).map(x=>x.name) : s.items.map(x=>x.name)); }); };
-  get('all').onclick = () => { invalidate(); state.selected = new Set((state.ranked || state.items).map(toolName)); render(); };
-  get('none').onclick = () => { invalidate(); state.selected.clear(); render(); };
-  get('list').onchange = event => { invalidate(); const item=(state.ranked || state.items)[Number(event.target.dataset.index)]; if (!item) return; const name=toolName(item); event.target.checked ? state.selected.add(name) : state.selected.delete(name); render(); };
+  get('all').onclick = () => { invalidate(); state.selected = new Set((state.ranked || state.items).map(toolName)); render(false); };
+  get('none').onclick = () => { invalidate(); state.selected.clear(); render(false); };
+  get('list').onchange = event => { invalidate(); const item=(state.ranked || state.items)[Number(event.target.dataset.index)]; if (!item) return; const name=toolName(item); event.target.checked ? state.selected.add(name) : state.selected.delete(name); render(false); };
   get('shortlist').onclick = () => { const s=state, k=Number(get('k').value), limit=toolLimit(s.model), extras=JSON.parse(s.extras).filter(Boolean).length; if (!Number.isInteger(k) || k<1 || k>255 || (limit && k>limit-extras)) return error(t('Choose K within the remaining option limit.')); const tools=merged(); operation('/api/tools/shortlist', {tools, query:s.instructions, k}, result => { s.ranked=result.tools; s.selected=new Set(result.tools.map(toolName)); }); };
   get('apply').onclick = () => { const s=state; if (!current(s)) return error(t('Question changed. Close and reopen the picker.')); const result=merged(), limit=toolLimit(s.model), extras=JSON.parse(s.extras).filter(Boolean).length; if (limit && result.length+extras>limit) return error(t('Tools and other options exceed the active model limit of {limit}.', {limit})); $('[data-f="tools"]',s.card).value=JSON.stringify(result,null,2); const names=new Set(result.map(toolName)); const source=s.imported?{url:s.url,selected:[...s.selected].filter(n=>s.items.some(item=>toolName(item)===n))}:s.remembered; if(source && typeof source.url==='string' && Array.isArray(source.selected)) s.card._extra._mcp_source={url:source.url,selected:source.selected.filter(n=>names.has(n))}; if (s.card._orig?.type === 'tool') { if(s.card._extra._mcp_source) s.card._orig.q._mcp_source=structuredClone(s.card._extra._mcp_source); else delete s.card._orig.q._mcp_source; } syncRequest(); close(); };
   get('close').onclick = close;
