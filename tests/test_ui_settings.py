@@ -8,16 +8,47 @@ from pathlib import Path
 import pytest
 from huggingface_hub.constants import HF_HUB_CACHE
 
-from basal_ui import settings
+from basal_ui import settings, storage
 from basal_ui.auth import ApiKeys
 
 
 def test_interprocess_lock_context_runs_the_wrapped_function(tmp_path, monkeypatch):
     monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
     called = []
-    locked = settings._locked(lambda: called.append("inside"))
+    locked = storage.locked(lambda: called.append("inside"))
     locked()
     assert called == ["inside"]
+
+
+def test_storage_resolves_fallback_from_settings_after_import_order(tmp_path):
+    script = """
+import os
+from pathlib import Path
+
+os.environ["BASAL_UI_CONFIG"] = str(Path.home() / "early-settings.json")
+from basal_ui import storage
+os.environ.pop("BASAL_UI_CONFIG")
+from basal_ui import settings
+
+expected = settings.SETTINGS_PATH
+assert storage.sibling("stats.json") == expected.with_name(f"{expected.stem}.stats.json")
+
+@storage.locked
+def locked_call():
+    return None
+
+locked_call()
+assert Path(str(expected) + ".lock").exists()
+"""
+    environment = {**os.environ, "HOME": str(tmp_path)}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).parents[1],
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_set_and_reset_models_dir(tmp_path, monkeypatch):
@@ -80,7 +111,8 @@ def test_serve_settings_validation_and_api_key_file(tmp_path, monkeypatch):
     settings.update_serve({"enabled": True, "cors_origins": ["https://example.com"]})
     record, secret = settings.create_key("laptop")
     assert secret.startswith("bsl_") and record["prefix"] == secret[:8]
-    path = settings.keys_file("a" * 64)
+    owner = settings.KeyFileOwner()
+    path = settings.keys_file("a" * 64, owner=owner)
     content = __import__("json").loads(path.read_text())
     assert content["keys"] == [
         {"name": "laptop", "sha256": __import__("hashlib").sha256(secret.encode()).hexdigest(), "admin": False},
@@ -88,7 +120,7 @@ def test_serve_settings_validation_and_api_key_file(tmp_path, monkeypatch):
     ]
     assert path.stat().st_mode & 0o777 == 0o600
     assert (tmp_path / "settings.json").stat().st_mode & 0o777 == 0o600
-    settings.delete_key("laptop")
+    settings.delete_key("laptop", owner=owner)
     assert settings.keys() == []
 
 
@@ -141,14 +173,15 @@ def test_api_key_names_are_unique_validated_and_revocable(tmp_path, monkeypatch)
     with pytest.raises(ValueError, match="already exists"):
         settings.create_key("laptop")
     assert settings.keys() == [{**record, "sha256": settings.load()["api_keys"][0]["sha256"]}]
-    own = settings.keys_file("a" * 64)
+    owner = settings.KeyFileOwner()
+    own = settings.keys_file("a" * 64, owner=owner)
     assert own.name == f"settings.keys-{os.getpid()}.json"
     first = own.read_text()
-    settings.delete_key("laptop")
+    settings.delete_key("laptop", owner=owner)
     second = own.read_text()
     assert "laptop" in first and "laptop" not in second
     with pytest.raises(ValueError, match="unknown API key"):
-        settings.delete_key("laptop")
+        settings.delete_key("laptop", owner=owner)
 
 
 def test_key_changes_reach_every_live_instance_and_drop_dead_ones(tmp_path, monkeypatch):
@@ -160,12 +193,13 @@ def test_key_changes_reach_every_live_instance_and_drop_dead_ones(tmp_path, monk
     unrelated_file.write_text(json.dumps({"keys": []}))
     other_internal = {"name": "basal-ui", "sha256": "b" * 64, "admin": True}
     other_file.write_text(json.dumps({"keys": [other_internal]}))
-    settings.keys_file("a" * 64)
-    _record, _secret = settings.create_key("laptop")
+    owner = settings.KeyFileOwner()
+    settings.keys_file("a" * 64, owner=owner)
+    _record, _secret = settings.create_key("laptop", owner=owner)
     other_keys = json.loads(other_file.read_text())["keys"]
     assert [k["name"] for k in other_keys] == ["laptop", "basal-ui"] and other_internal in other_keys
     assert not dead_file.exists()
-    settings.delete_key("laptop")
+    settings.delete_key("laptop", owner=owner)
     assert json.loads(other_file.read_text())["keys"] == [other_internal]
     own = json.loads((tmp_path / f"settings.keys-{os.getpid()}.json").read_text())["keys"]
     assert own == [{"name": "basal-ui", "sha256": "a" * 64, "admin": True}]
@@ -179,17 +213,18 @@ def test_key_create_and_revoke_sync_only_the_exact_settings_stem(tmp_path, monke
     config = tmp_path / filename
     monkeypatch.setenv("BASAL_UI_CONFIG", str(config))
     admin_secret = "internal-test-key"
-    own = settings.keys_file(hashlib.sha256(admin_secret.encode()).hexdigest())
+    owner = settings.KeyFileOwner()
+    own = settings.keys_file(hashlib.sha256(admin_secret.encode()).hexdigest(), owner=owner)
     unrelated = tmp_path / f"{config.stem}X.keys-{os.getpid()}.json"
     unrelated.write_text(json.dumps({"keys": [{"name": "other", "sha256": "b" * 64}]}))
     api_keys = ApiKeys(own)
 
-    _record, secret = settings.create_key("laptop")
+    _record, secret = settings.create_key("laptop", owner=owner)
     assert api_keys.check(secret)["name"] == "laptop"
     assert api_keys.check(admin_secret)["admin"] is True
     assert json.loads(unrelated.read_text())["keys"][0]["name"] == "other"
 
-    settings.delete_key("laptop")
+    settings.delete_key("laptop", owner=owner)
     assert api_keys.check(secret) is None
     assert api_keys.check(admin_secret)["admin"] is True
     assert json.loads(unrelated.read_text())["keys"][0]["name"] == "other"
@@ -373,7 +408,7 @@ def test_cascades_validate_shape_and_store_secrets_owner_only(tmp_path, monkeypa
     assert spec["levels"] == base["levels"]
     assert "key" not in spec["fallback"]
     assert settings.decision_secret("cascade:tri") == "secret"
-    assert settings._sibling("decision-secrets.json").stat().st_mode & 0o777 == 0o600
+    assert storage.sibling("decision-secrets.json").stat().st_mode & 0o777 == 0o600
     assert "secret" not in json.dumps(settings.cascades())
     settings.delete_cascade("tri")
     assert settings.decision_secret("cascade:tri") is None
@@ -404,7 +439,7 @@ def test_cascade_rejects_invalid_numbers_and_urls_and_preserves_secrets_on_failu
 
 def test_cascade_secret_corruption_is_not_treated_as_missing(tmp_path, monkeypatch):
     monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
-    settings._sibling("decision-secrets.json").write_text("{")
+    storage.sibling("decision-secrets.json").write_text("{")
     with pytest.raises(ValueError):
         settings.decision_secret("cascade:route")
 
@@ -432,7 +467,7 @@ def test_blend_fallback_rejected_before_saving(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="Blend cannot use"):
         settings.set_cascade(spec)
     assert settings.cascades() == []
-    assert not settings._sibling("decision-secrets.json").exists()
+    assert not storage.sibling("decision-secrets.json").exists()
 
 
 def test_private_writer_rejects_symlink_temp_and_uses_private_atomic_file(tmp_path, monkeypatch):
@@ -442,12 +477,12 @@ def test_private_writer_rejects_symlink_temp_and_uses_private_atomic_file(tmp_pa
     target.write_text("untouched")
     destination = tmp_path / "settings.json"
     syncs = []
-    monkeypatch.setattr(settings.os, "fsync", lambda fd: syncs.append(stat.S_ISDIR(settings.os.fstat(fd).st_mode)))
+    monkeypatch.setattr(storage.os, "fsync", lambda fd: syncs.append(stat.S_ISDIR(storage.os.fstat(fd).st_mode)))
     tokens = iter(["a" * 32, "b" * 32])
-    monkeypatch.setattr(settings.secrets, "token_hex", lambda _length: next(tokens))
+    monkeypatch.setattr(storage.secrets, "token_hex", lambda _length: next(tokens))
     (tmp_path / f".{destination.name}.{'a' * 32}.tmp").symlink_to(target)
 
-    settings._write_private(destination, "replacement")
+    storage.write_private(destination, "replacement")
 
     assert target.read_text() == "untouched"
     assert destination.read_text() == "replacement"
@@ -461,8 +496,7 @@ def test_invalid_nonpositive_key_file_pids_are_left_alone(tmp_path, monkeypatch)
     for path in files:
         path.write_text("untouched")
     monkeypatch.setattr(settings, "_alive", lambda _pid: pytest.fail("invalid PID was probed"))
-
-    settings._sync_key_files({})
+    settings.create_key("test")
 
     assert [path.read_text() for path in files] == ["untouched", "untouched"]
 
@@ -471,7 +505,7 @@ def test_read_only_saved_option_migration_does_not_break_load(tmp_path, monkeypa
     path = tmp_path / "settings.json"
     monkeypatch.setenv("BASAL_UI_CONFIG", str(path))
     path.write_text(json.dumps({"load_options": {"model": {"long_lane": True}}}))
-    monkeypatch.setattr(settings, "_write_private", lambda *_: (_ for _ in ()).throw(PermissionError("read only")))
+    monkeypatch.setattr(storage, "write_private", lambda *_: (_ for _ in ()).throw(PermissionError("read only")))
 
     loaded = settings.load(strict=True)
 
@@ -507,3 +541,33 @@ def test_schedule_recovery_keeps_publication_on_transient_lstat_error(tmp_path, 
 
     assert "run" in settings.load().get("schedule_publications", {})
     assert temporary.exists()
+
+
+@pytest.mark.parametrize("sidecar", ["not-json", '{"keys":[null]}'])
+def test_key_owner_preserves_local_admin_digest_when_sidecar_is_corrupt(tmp_path, monkeypatch, sidecar):
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    owner = settings.KeyFileOwner()
+    path = settings.keys_file("a" * 64, owner=owner)
+    path.write_text(sidecar)
+
+    settings.create_key("laptop", owner=owner)
+
+    records = json.loads(path.read_text())["keys"]
+    assert {"name": "basal-ui", "sha256": "a" * 64, "admin": True} in records
+    assert any(record["name"] == "laptop" and not record["admin"] for record in records)
+
+
+@pytest.mark.parametrize("sidecar", ["{}", "not-json", '{"keys":[null]}'])
+def test_ownerless_key_mutations_preserve_admin_digest_after_sidecar_corruption(tmp_path, monkeypatch, sidecar):
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    path = settings.keys_file("a" * 64)
+
+    path.write_text(sidecar)
+    settings.create_key("laptop")
+    records = json.loads(path.read_text())["keys"]
+    assert {"name": "basal-ui", "sha256": "a" * 64, "admin": True} in records
+
+    path.write_text(sidecar)
+    settings.delete_key("laptop")
+    records = json.loads(path.read_text())["keys"]
+    assert {"name": "basal-ui", "sha256": "a" * 64, "admin": True} in records

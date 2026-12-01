@@ -5,7 +5,6 @@ temp file renamed over the old one), so concurrent requests and processes never 
 the basal-serve key file hold SHA-256 digests of API keys only and are readable by the owner alone (0600)."""
 
 import errno
-import functools
 import hashlib
 import json
 import math
@@ -13,14 +12,17 @@ import os
 import re
 import secrets
 import sys
-import threading
 import time
 import uuid
 from contextlib import suppress
+from functools import cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from huggingface_hub.constants import HF_HUB_CACHE
+
+from . import storage
+from .storage import locked, sibling
 
 DEFAULT_SERVE = {
     "enabled": False,
@@ -33,9 +35,6 @@ DEFAULT_SERVE = {
     "mcp": False,
 }
 KEY_NAME = re.compile(r"[\w][\w .-]{0,63}\Z")
-_internal_sha256 = None
-_LOCK = threading.RLock()
-_LOCK_STATE = threading.local()
 
 SETTINGS_PATH = Path(os.environ.get("BASAL_UI_CONFIG", "~/.config/basal-ui/settings.json")).expanduser()
 
@@ -44,53 +43,11 @@ def _settings_path() -> Path:
     return Path(os.environ.get("BASAL_UI_CONFIG", SETTINGS_PATH)).expanduser()
 
 
-def _locked(fn):
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        with _LOCK:
-            depth = getattr(_LOCK_STATE, "depth", 0)
-            if depth:
-                _LOCK_STATE.depth = depth + 1
-                try:
-                    return fn(*args, **kwargs)
-                finally:
-                    _LOCK_STATE.depth -= 1
-            path = _settings_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                if os.name == "posix":
-                    import fcntl
-
-                    fcntl.flock(fd, fcntl.LOCK_EX)
-                elif os.name == "nt":
-                    import msvcrt
-
-                    if os.fstat(fd).st_size == 0:
-                        os.write(fd, b"\0")
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                _LOCK_STATE.depth = 1
-                try:
-                    return fn(*args, **kwargs)
-                finally:
-                    _LOCK_STATE.depth = 0
-                    if os.name == "posix":
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                    elif os.name == "nt":
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            finally:
-                os.close(fd)
-
-    return wrapper
-
-
 def check_updates() -> bool:
     return load().get("check_updates", True) is not False
 
 
-@_locked
+@locked
 def set_check_updates(enabled: bool) -> bool:
     if not isinstance(enabled, bool):
         raise ValueError("check_updates must be a boolean")
@@ -129,7 +86,7 @@ def keep_history_audio() -> bool:
     if not history_audio.supported():
         return False
     try:
-        return _locked(lambda: _audio_policy_data().get("keep_history_audio", False))()
+        return locked(lambda: _audio_policy_data().get("keep_history_audio", False))()
     except OSError as exc:
         raise HistoryAudioPolicyError("History audio policy unavailable") from exc
 
@@ -149,7 +106,7 @@ def set_keep_history_audio(enabled: bool) -> bool:
         return enabled
 
     try:
-        return _locked(update)()
+        return locked(update)()
     except (OSError, CorruptSettings) as exc:
         raise HistoryAudioPolicyError("History audio policy unavailable") from exc
 
@@ -160,7 +117,7 @@ def presets(*, strict=False, require_file=False) -> dict:
     return {kind: value.get(kind) if isinstance(value.get(kind), dict) else {} for kind in ("load", "request")}
 
 
-@_locked
+@locked
 def set_preset(kind: str, name: str, value) -> None:
     if kind not in ("load", "request"):
         raise ValueError("kind must be load or request")
@@ -178,7 +135,7 @@ def set_preset(kind: str, name: str, value) -> None:
     save(data)
 
 
-@_locked
+@locked
 def mark_models_seen(model_ids) -> None:
     data = load()
     seen = data.get("seen_models", [])
@@ -198,39 +155,6 @@ def update_seen_ids(model_ids) -> list[str]:
         mark_models_seen(model_ids)
         return []
     return sorted(model_ids - seen_models())
-
-
-def _write_private(path: Path, text: str) -> None:
-    """Replace path with text atomically; the file is created 0600, never briefly readable by others."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    for _ in range(10):
-        tmp = path.with_name(f".{path.name}.{secrets.token_hex(16)}.tmp")
-        try:
-            fd = os.open(tmp, flags, 0o600)
-            break
-        except FileExistsError:
-            continue
-    else:
-        raise FileExistsError("Could not create a unique private temporary file")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-        try:
-            if hasattr(os, "O_DIRECTORY"):
-                directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
-        except OSError:
-            pass
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
 
 
 def _read(*, strict=False, require_file=False) -> dict:
@@ -270,7 +194,7 @@ def _migrate_options(value):
     return changed
 
 
-@_locked
+@locked
 def _migrate_saved_options(*, strict=False, require_file=False):
     value = _read(strict=strict, require_file=require_file)
     if _migrate_options(value):
@@ -293,7 +217,7 @@ class CorruptSettings(ValueError):
     """The settings file exists but is not a JSON object: saving would replace what the user may still recover."""
 
 
-@_locked
+@locked
 def save(settings: dict) -> None:
     path = _settings_path()
     try:
@@ -306,7 +230,7 @@ def save(settings: dict) -> None:
         raise CorruptSettings(
             f"{path} is not valid JSON (a settings object); fix or delete it before changing settings"
         )
-    _write_private(path, json.dumps(settings, indent=2))
+    storage.write_private(path, json.dumps(settings, indent=2))
 
 
 def models_dir() -> Path:
@@ -314,7 +238,7 @@ def models_dir() -> Path:
     return Path(configured).expanduser() if configured else Path(HF_HUB_CACHE)
 
 
-@_locked
+@locked
 def set_models_dir(path: str | None) -> Path:
     if path is None:
         value = load()
@@ -339,7 +263,7 @@ def serve_settings() -> dict:
     return {**DEFAULT_SERVE, **(value if isinstance(value, dict) else {})}
 
 
-@_locked
+@locked
 def update_serve(patch: dict) -> dict:
     """Validate a partial update of the API server settings and save it; ValueError names the offending field."""
     allowed = set(DEFAULT_SERVE)
@@ -384,7 +308,7 @@ def update_serve(patch: dict) -> dict:
     return value
 
 
-@_locked
+@locked
 def set_auto_load(enabled: bool) -> bool:
     if not isinstance(enabled, bool):
         raise ValueError("auto_load must be a boolean")  # noqa: TRY004 — setting validation uses ValueError
@@ -394,7 +318,7 @@ def set_auto_load(enabled: bool) -> bool:
     return enabled
 
 
-@_locked
+@locked
 def remember_loaded(model_id: str, media: bool, options: dict | None = None) -> None:
     """A model that reached ready, for auto-load at the next start (load order kept), with the load options it was
     started with (only the ones that differ from basal-serve's defaults)."""
@@ -415,7 +339,7 @@ def load_options(model_id: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-@_locked
+@locked
 def set_load_options(model_id: str, options: dict | None) -> None:
     data = load()
     saved = data.get("load_options") if isinstance(data.get("load_options"), dict) else {}
@@ -427,7 +351,7 @@ def set_load_options(model_id: str, options: dict | None) -> None:
     save(data)
 
 
-@_locked
+@locked
 def forget_loaded(model_id: str) -> None:
     data = load()
     data["last_models"] = [e for e in last_models(data) if e["id"] != model_id]
@@ -457,7 +381,7 @@ def memory_settings() -> dict:
     }
 
 
-@_locked
+@locked
 def with_idle_unload_state(callback):
     data = load()
     revision = data.get("_idle_unload_revision", 0)
@@ -465,7 +389,7 @@ def with_idle_unload_state(callback):
     return callback(memory_settings()["idle_unload_minutes"], revision)
 
 
-@_locked
+@locked
 def update_memory(patch: dict) -> dict:
     """budget_bytes: null (the hardware budget) or at least 1 GiB; reserve_bytes: kept free, >= 0."""
     unknown = set(patch) - {"budget_bytes", "reserve_bytes", "idle_unload_minutes"}
@@ -491,21 +415,16 @@ def update_memory(patch: dict) -> dict:
     return value
 
 
-def _sibling(suffix: str) -> Path:
-    path = _settings_path()
-    return path.with_name(f"{path.stem}.{suffix}")
-
-
 def stats_path() -> Path:
-    return _sibling("stats.json")
+    return storage.sibling("stats.json", _settings_path())
 
 
 def history_path() -> Path:
-    return _sibling("history.jsonl")
+    return storage.sibling("history.jsonl", _settings_path())
 
 
 def _decision_secrets() -> dict:
-    path = _sibling("decision-secrets.json")
+    path = storage.sibling("decision-secrets.json", _settings_path())
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -515,7 +434,7 @@ def _decision_secrets() -> dict:
     return value
 
 
-@_locked
+@locked
 def decision_secret(server_id: str) -> str | None:
     value = _decision_secrets().get(server_id)
     if value is not None and not isinstance(value, str):
@@ -528,7 +447,7 @@ def cascades() -> list[dict]:
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
-@_locked
+@locked
 def cascade_launch(name: str) -> tuple[dict, str | None]:
     spec = next((row for row in cascades() if row["name"] == name), None)
     if spec is None:
@@ -537,7 +456,7 @@ def cascade_launch(name: str) -> tuple[dict, str | None]:
     return spec, key
 
 
-@_locked
+@locked
 def set_cascade(spec: dict, replace: bool = False) -> dict:
     if not isinstance(spec, dict):
         raise ValueError("cascade must be an object")
@@ -653,17 +572,17 @@ def set_cascade(spec: dict, replace: bool = False) -> dict:
     data = load()
     data["cascades"] = [x for x in cascades() if x.get("name") != name] + [normalized]
     if new_secrets != old_secrets:
-        _write_private(_sibling("decision-secrets.json"), json.dumps(new_secrets, indent=2))
+        storage.write_private(sibling("decision-secrets.json"), json.dumps(new_secrets, indent=2))
     try:
         save(data)
     except BaseException:
         if new_secrets != old_secrets:
-            _write_private(_sibling("decision-secrets.json"), json.dumps(old_secrets, indent=2))
+            storage.write_private(sibling("decision-secrets.json"), json.dumps(old_secrets, indent=2))
         raise
     return normalized
 
 
-@_locked
+@locked
 def delete_cascade(name: str) -> None:
     data = load()
     old_secrets = _decision_secrets()
@@ -671,12 +590,12 @@ def delete_cascade(name: str) -> None:
     new_secrets.pop(f"cascade:{name}", None)
     data["cascades"] = [x for x in cascades() if x.get("name") != name]
     if new_secrets != old_secrets:
-        _write_private(_sibling("decision-secrets.json"), json.dumps(new_secrets, indent=2))
+        storage.write_private(sibling("decision-secrets.json"), json.dumps(new_secrets, indent=2))
     try:
         save(data)
     except BaseException:
         if new_secrets != old_secrets:
-            _write_private(_sibling("decision-secrets.json"), json.dumps(old_secrets, indent=2))
+            storage.write_private(sibling("decision-secrets.json"), json.dumps(old_secrets, indent=2))
         raise
 
 
@@ -685,7 +604,7 @@ def decision_servers() -> list[dict]:
     return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
 
 
-@_locked
+@locked
 def add_decision_server(name: str, url: str, consent: bool, key: str | None = None) -> dict:
     if not isinstance(name, str) or not name.strip():
         raise ValueError("name must be a non-empty string")
@@ -714,17 +633,17 @@ def add_decision_server(name: str, url: str, consent: bool, key: str | None = No
     data["decision_servers"] = [*decision_servers(), record]
     secrets = _decision_secrets()
     if key:
-        _write_private(_sibling("decision-secrets.json"), json.dumps({**secrets, record["id"]: key}, indent=2))
+        storage.write_private(sibling("decision-secrets.json"), json.dumps({**secrets, record["id"]: key}, indent=2))
     try:
         save(data)
     except BaseException:
         if key:
-            _write_private(_sibling("decision-secrets.json"), json.dumps(secrets, indent=2))
+            storage.write_private(sibling("decision-secrets.json"), json.dumps(secrets, indent=2))
         raise
     return record
 
 
-@_locked
+@locked
 def remove_decision_server(server_id: str) -> bool:
     data = load()
     servers = decision_servers()
@@ -732,8 +651,8 @@ def remove_decision_server(server_id: str) -> bool:
         return False
     secrets = _decision_secrets()
     if server_id in secrets:
-        _write_private(
-            _sibling("decision-secrets.json"),
+        storage.write_private(
+            sibling("decision-secrets.json"),
             json.dumps({k: v for k, v in secrets.items() if k != server_id}, indent=2),
         )
     data["decision_servers"] = [x for x in servers if x.get("id") != server_id]
@@ -741,7 +660,7 @@ def remove_decision_server(server_id: str) -> bool:
         save(data)
     except BaseException:
         if server_id in secrets:
-            _write_private(_sibling("decision-secrets.json"), json.dumps(secrets, indent=2))
+            storage.write_private(sibling("decision-secrets.json"), json.dumps(secrets, indent=2))
         raise
     return True
 
@@ -768,7 +687,7 @@ def finetune_results() -> list[dict]:
     return [record for record in value if isinstance(record, dict)] if isinstance(value, list) else []
 
 
-@_locked
+@locked
 def put_finetune(record: dict) -> None:
     data = load()
     records = data.get("finetune", [])
@@ -779,7 +698,7 @@ def put_finetune(record: dict) -> None:
     save(data)
 
 
-@_locked
+@locked
 def remove_finetune(model_id: str, name: str) -> None:
     data = load()
     records = data.get("finetune", [])
@@ -791,7 +710,7 @@ def remove_finetune(model_id: str, name: str) -> None:
     save(data)
 
 
-@_locked
+@locked
 def add_attached(record: dict) -> None:
     required = ("id", "base", "revision", "out_dir", "format", "created")
     if not isinstance(record, dict) or any(key not in record for key in required):
@@ -805,7 +724,7 @@ def add_attached(record: dict) -> None:
     save(data)
 
 
-@_locked
+@locked
 def remove_attached(model_id: str) -> dict:
     data = load()
     attached = data.get("attached")
@@ -821,7 +740,7 @@ def remove_attached(model_id: str) -> dict:
     return record
 
 
-@_locked
+@locked
 def select_calibration(model_id: str, path: str | None) -> None:
     """Use `path` for the model from its next start; None returns it to the shipped calibration."""
     data = load()
@@ -837,8 +756,37 @@ def keys() -> list[dict]:
     return value if isinstance(value, list) else []
 
 
-@_locked
-def create_key(name: str) -> tuple[dict, str]:
+class KeyFileOwner:
+    """Per-settings-path state for this process's internal API-key digest."""
+
+    __slots__ = ("internal_sha256",)
+
+    def __init__(self):
+        self.internal_sha256: str | None = None
+
+
+class SettingsPathState:
+    """Process-local state that follows one configured settings path."""
+
+    __slots__ = ("path", "key_file_owner")
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.key_file_owner = KeyFileOwner()
+
+
+@cache
+def _settings_path_state(path: Path) -> SettingsPathState:
+    return SettingsPathState(path)
+
+
+def key_file_owner() -> KeyFileOwner:
+    """Return this process's API-key owner for the active settings path."""
+    return _settings_path_state(_settings_path()).key_file_owner
+
+
+@locked
+def create_key(name: str, owner: KeyFileOwner | None = None) -> tuple[dict, str]:
     """A new API key -> (its public record, the secret). Only the secret's SHA-256 is stored: the secret is returned
     this once."""
     if not isinstance(name, str) or not KEY_NAME.fullmatch(name):
@@ -858,12 +806,12 @@ def create_key(name: str) -> tuple[dict, str]:
     }
     data["api_keys"] = [*records, record]
     save(data)
-    _sync_key_files(data)
+    _sync_key_files(data, owner)
     return {k: v for k, v in record.items() if k != "sha256"}, secret
 
 
-@_locked
-def delete_key(name: str) -> None:
+@locked
+def delete_key(name: str, owner: KeyFileOwner | None = None) -> None:
     """Revoke a key: a running basal-serve re-reads the key file on its next request."""
     data = load()
     records = data.get("api_keys", [])
@@ -872,7 +820,7 @@ def delete_key(name: str) -> None:
         raise ValueError(f"unknown API key {name!r}")
     data["api_keys"] = remaining
     save(data)
-    _sync_key_files(data)
+    _sync_key_files(data, owner)
 
 
 # Each basal-ui process writes a key file next to the settings file: <stem>.keys-<pid>.json holds the user's keys
@@ -920,8 +868,9 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def _sync_key_files(data: dict) -> None:
+def _sync_key_files(data: dict, owner: KeyFileOwner | None = None) -> None:
     """Rewrite every live instance's key file with the current user keys; drop the files of dead processes."""
+    owner = owner if owner is not None else key_file_owner()
     settings_path = _settings_path()
     prefix = f"{settings_path.stem}.keys-"
     for path in settings_path.parent.iterdir():
@@ -937,27 +886,31 @@ def _sync_key_files(data: dict) -> None:
             path.unlink(missing_ok=True)
             continue
         if pid == os.getpid():
-            internal = [{"name": "basal-ui", "sha256": _internal_sha256, "admin": True}] if _internal_sha256 else []
+            internal = (
+                [{"name": "basal-ui", "sha256": owner.internal_sha256, "admin": True}] if owner.internal_sha256 else []
+            )
         else:
             try:
                 internal = [r for r in json.loads(path.read_text(encoding="utf-8"))["keys"] if r.get("admin")]
             except (OSError, ValueError, KeyError, TypeError):
                 internal = []
-        _write_private(path, json.dumps({"keys": _user_records(data) + internal}, indent=2))
+        storage.write_private(path, json.dumps({"keys": _user_records(data) + internal}, indent=2))
 
 
-@_locked
-def keys_file(internal_sha256: str) -> Path:
+@locked
+def keys_file(internal_sha256: str, owner: KeyFileOwner | None = None) -> Path:
     """This process's API server key file (format: basal_ui/auth.py): the user's keys and this app's own admin key."""
-    global _internal_sha256
-    _internal_sha256 = internal_sha256
+
     path = _keys_path()
+    owner = owner if owner is not None else key_file_owner()
+    if owner is not None:
+        owner.internal_sha256 = internal_sha256
     records = _user_records(load()) + [{"name": "basal-ui", "sha256": internal_sha256, "admin": True}]
-    _write_private(path, json.dumps({"keys": records}, indent=2))
+    storage.write_private(path, json.dumps({"keys": records}, indent=2))
     return path
 
 
-@_locked
+@locked
 def remove_keys_file() -> None:
     """Called when basal-ui exits: its API server is gone, so is its key file."""
     _keys_path().unlink(missing_ok=True)
@@ -976,7 +929,7 @@ def _schedule_settings() -> dict:
         raise CorruptSettings(f"{path} is not valid JSON (a settings object)") from exc
 
 
-@_locked
+@locked
 def schedules() -> list[dict]:
     value = _schedule_settings().get("schedules", [])
     if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
@@ -984,7 +937,7 @@ def schedules() -> list[dict]:
     return value
 
 
-@_locked
+@locked
 def update_schedules(change, reset_state_id=None):
     data = _schedule_settings()
     rows = data.get("schedules", [])
@@ -1031,7 +984,7 @@ def try_schedule_lock():
         raise
 
 
-@_locked
+@locked
 def reserve_schedule(spec, start):
     """Reserve a job only while its persisted definition still matches."""
     rows = _schedule_settings().get("schedules", [])
@@ -1042,7 +995,7 @@ def reserve_schedule(spec, start):
     return start()
 
 
-@_locked
+@locked
 def complete_schedule_scan(spec, scan):
     data = _schedule_settings()
     if spec not in data.get("schedules", []):
@@ -1059,7 +1012,7 @@ def schedule_history_path() -> Path:
     return path.with_name(f"{path.stem}.schedules.jsonl")
 
 
-@_locked
+@locked
 def _schedule_history() -> list[dict]:
     path = schedule_history_path()
     try:
@@ -1082,10 +1035,10 @@ def _write_schedule_history(rows):
         if size > 1024 * 1024:
             break
         kept.append(line)
-    _write_private(schedule_history_path(), "".join(reversed(kept)))
+    storage.write_private(schedule_history_path(), "".join(reversed(kept)))
 
 
-@_locked
+@locked
 def schedule_history() -> list[dict]:
     rows = _schedule_history()
     data = _schedule_settings()
@@ -1101,13 +1054,13 @@ def schedule_history() -> list[dict]:
     return rows
 
 
-@_locked
+@locked
 def schedule_runs(schedule_id: str, cursor: int = 0) -> dict:
     rows = [row for row in reversed(schedule_history()) if row.get("schedule") == schedule_id]
     return {"runs": rows[cursor : cursor + 100], "next_cursor": cursor + 100 if cursor + 100 < len(rows) else None}
 
 
-@_locked
+@locked
 def schedule_state(schedule_id: str) -> dict:
     states = _schedule_settings().get("schedule_state", {})
     if not isinstance(states, dict) or not isinstance(states.get(schedule_id, {}), dict):
@@ -1115,7 +1068,7 @@ def schedule_state(schedule_id: str) -> dict:
     return states.get(schedule_id, {})
 
 
-@_locked
+@locked
 def update_schedule_state(schedule_id: str, change, expected_spec=None) -> bool:
     data = _schedule_settings()
     if expected_spec is not None and expected_spec not in data.get("schedules", []):
@@ -1130,7 +1083,7 @@ def update_schedule_state(schedule_id: str, change, expected_spec=None) -> bool:
     return True
 
 
-@_locked
+@locked
 def append_schedule_run(row: dict, spec: dict, checkpoint: bool = False) -> None:
     row = dict(row)
     matched = row.pop("_matched", None)
@@ -1193,7 +1146,7 @@ def append_schedule_run(row: dict, spec: dict, checkpoint: bool = False) -> None
     save(data)
 
 
-@_locked
+@locked
 def begin_schedule_publication(spec: dict, row: dict, temporary: Path) -> None:
     stat = temporary.stat()
     data = _schedule_settings()
@@ -1211,7 +1164,7 @@ def begin_schedule_publication(spec: dict, row: dict, temporary: Path) -> None:
     save(data)
 
 
-@_locked
+@locked
 def recover_schedule_publications() -> None:
     data = _schedule_settings()
     publications = data.get("schedule_publications", {})

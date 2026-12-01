@@ -160,6 +160,7 @@ def create_app(
     schedules=None,
     memory_providers=None,
     memory_sampler=None,
+    key_file_owner=None,
 ) -> FastAPI:
     stats = stats or Stats(settings_mod.stats_path())
     sampler = (
@@ -184,7 +185,14 @@ def create_app(
         stats=stats,
         history=history,
     )
-    gateway = gateway or Gateway(fleet, settings_mod, stats)
+    if key_file_owner is None:
+        key_file_owner = getattr(gateway, "key_file_owner", None) if gateway is not None else None
+        if key_file_owner is None:
+            owner_factory = getattr(settings_mod, "key_file_owner", None)
+            key_file_owner = owner_factory() if callable(owner_factory) else None
+    gateway = gateway or Gateway(fleet, settings_mod, stats, key_file_owner=key_file_owner)
+    if isinstance(gateway, Gateway) and key_file_owner is not None:
+        gateway.key_file_owner = key_file_owner
     addon_manager = addons or AddonManager(fleet, hardware_fn)
     fetch_manager = fetch_manager or FetchManager()
     from .finetune import FineTune
@@ -745,7 +753,10 @@ def create_app(
     @app.post("/api/serve/keys", status_code=201)
     def post_key(body: dict = Body(...)):
         try:
-            record, secret = settings_mod.create_key(body.get("name"))
+            if key_file_owner is None:
+                record, secret = settings_mod.create_key(body.get("name"))
+            else:
+                record, secret = settings_mod.create_key(body.get("name"), owner=key_file_owner)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {**record, "key": secret}
@@ -753,7 +764,10 @@ def create_app(
     @app.delete("/api/serve/keys/{name}")
     def remove_key(name: str):
         try:
-            settings_mod.delete_key(name)
+            if key_file_owner is None:
+                settings_mod.delete_key(name)
+            else:
+                settings_mod.delete_key(name, owner=key_file_owner)
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
         return {"deleted": name}

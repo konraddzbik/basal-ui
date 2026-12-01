@@ -31,7 +31,7 @@ flowchart LR
 
 | Path | Purpose |
 |---|---|
-| `basal_ui/` | Python package. Feature modules: `catalog`, `hardware`, `backends`, `options`, `calibration`, `bench`, `batch`, `inspect`, `auth`, `history`, `stats`, `settings`, `jobs`, `processes`, `updates` |
+| `basal_ui/` | Python package. Feature modules: `catalog`, `hardware`, `backends`, `options`, `calibration`, `bench`, `batch`, `inspect`, `auth`, `history`, `history_media`, `history_audio`, `storage`, `stats`, `settings`, `jobs`, `processes`, `updates` |
 | `basal_ui/static/` | Plain HTML/JS/CSS SPA with no build step. Basecoat, fonts, and vendor assets are bundled locally, with no CDN (ADR 0001) |
 | `basal_ui/examples/` | Bundled example requests, shipped as package-data |
 | `tests/` | Unit tests (`test_ui_<area>.py`, grouped by topic rather than one file per module) |
@@ -63,7 +63,7 @@ After `make engine`, running `make install` restores the pinned Engine.
 - **Python:** 3.10+, 120-column lines. Ruff lints `F,I,B,UP,SIM` (`B008` ignored for FastAPI `Body(...)`) and `ruff format` is the formatter; `make lint` checks both, `make format` applies the formatter. No type checker is configured. Avoid speculative abstractions (`CONTRIBUTING.md`).
 - **Data shapes:** API, config, and records are plain dicts. Catalog and model structures are `dataclass`es. Pydantic is not the domain model.
 - **Errors:** raise `ValueError`/`RuntimeError` internally and convert them to HTTP errors at route boundaries. Job failures go into job state and logs. Server error text stays in English. Errors the UI must explain also carry a **message code** that the frontend translates.
-- **Persistence:** settings live in `~/.config/basal-ui/settings.json`, overridable with `BASAL_UI_CONFIG`. History (JSONL) and stats (JSON, periodic flush, cross-process merge) share the settings thread/OS file lock. Replacements are atomic; History normally appends and only rotates/clears by replacement. Change in-memory History only after persistence succeeds. Stats record/reset share the cross-process lock so post-reset Decisions survive. API-key files store digests and are owner-only; match their configured filename stem literally. Reuse the `settings.py` helpers.
+- **Persistence:** settings live in `~/.config/basal-ui/settings.json`, overridable with `BASAL_UI_CONFIG`. History (JSONL) and stats (JSON, periodic flush, cross-process merge) share the settings thread/OS file lock. Replacements are atomic; History normally appends and only rotates/clears by replacement. Change in-memory History only after persistence succeeds. Stats record/reset share the cross-process lock so post-reset Decisions survive. API-key files store digests and are owner-only; match their configured filename stem literally. Reuse `storage.locked`, `storage.write_private`, and `storage.sibling`.
 - **Process state:** runners, jobs, downloads, and logs live in process memory. Model weights sit in the HF cache or the configured models directory.
 - **Frontend i18n:** write UI strings in English in code and wrap them in `t()`/`tp()`. Add the Polish translation to `basal_ui/static/i18n.js`. The English literal is the key. Language and theme persist in `localStorage`.
 - **Static caching:** `/`, `/viz/` and `/static` are served `no-cache` so the frontend and API cannot drift apart; HTML pages also carry `X-Frame-Options: SAMEORIGIN` and `frame-ancestors 'self'` (`page_headers` middleware in `app.py`). Keep this when adding assets.
@@ -78,7 +78,7 @@ After `make engine`, running `make install` restores the pinned Engine.
 - `basal_ui/stats.py`, `basal_ui/traffic.py`: persisted lifetime usage and process-local rolling traffic, recorded through Fleet. Rolling data is neither persisted nor merged; see `docs/API.md` for window/reset semantics.
 - `basal_ui/addons.py`: allowlisted Engine extra installation, installed-metadata requirements, environment/version/source safeguards and the `engine-addon` job.
 - `basal_ui/engine.py`: Engine version gate and pins.
-- `basal_ui/settings.py`: config path, locking, atomic writes.
+- `basal_ui/storage.py`: shared settings-file locking, private atomic writes and sibling paths.
 - `basal_ui/static/{index.html,app.js,i18n.js}`: SPA shell, fetch/error helpers, translations.
 - `basal_ui/static/dashboard.js`: pure Dashboard renderer; `app.js` owns status/traffic fetching and the existing poll cycle. Keep one polling owner.
 - `basal_ui/static/backends.js`: Backend checks and add-on UI; consume `app:status` for add-on progress rather than creating another status timer. Shared downloaded-model loading and recommendation Backend selection live in `app.js`.

@@ -3,7 +3,7 @@ from datetime import datetime
 
 import pytest
 
-from basal_ui import schedules, settings
+from basal_ui import schedules, settings, storage
 from tests import test_ui_batch
 
 client = test_ui_batch.client  # reuse the real basal-run and child fixture
@@ -1433,16 +1433,17 @@ def test_history_interruption_does_not_replay_settled_skip(client, child, tmp_pa
     protected.write_text("existing answers")
     assert client.post("/api/schedules", json=definition(inputs, outputs)).status_code == 201
     scheduler = client.app.state.schedules
-    write_history, save_settings = settings._write_schedule_history, settings.save
+    write_history, save_settings = storage.write_private, settings.save
     interrupted = history_written = False
 
-    def write(rows):
+    def write(path, text):
         nonlocal interrupted, history_written
-        if failure_stage == "history_write" and not interrupted:
-            interrupted = True
-            raise OSError("history persistence interrupted")
-        write_history(rows)
-        history_written = True
+        if path == settings.schedule_history_path():
+            if failure_stage == "history_write" and not interrupted:
+                interrupted = True
+                raise OSError("history persistence interrupted")
+            history_written = True
+        write_history(path, text)
 
     def save(data):
         nonlocal interrupted
@@ -1456,7 +1457,7 @@ def test_history_interruption_does_not_replay_settled_skip(client, child, tmp_pa
             raise OSError("history persistence interrupted")
         save_settings(data)
 
-    monkeypatch.setattr(settings, "_write_schedule_history", write)
+    monkeypatch.setattr(storage, "write_private", write)
     monkeypatch.setattr(settings, "save", save)
     with pytest.raises(OSError, match="history persistence interrupted"):
         scheduler.run_due(1000)

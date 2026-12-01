@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 import pytest
 from fastapi.testclient import TestClient
 
-from basal_ui import engine, processes, settings
+from basal_ui import engine, processes, settings, storage
 from basal_ui.app import create_app
 from basal_ui.fleet import ComparisonRunner, Fleet, Runner
 from basal_ui.gateway import build_app
@@ -347,23 +347,23 @@ def test_detach_keeps_an_inflight_decision_and_server_provenance(app_client, chi
 
 def test_secret_writes_roll_back_on_settings_failure(tmp_path, monkeypatch):
     monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
-    write = settings._write_private
+    write = storage.write_private
 
     def fail_settings(path, text):
         if path == tmp_path / "settings.json":
             raise OSError("simulated settings failure")
         write(path, text)
 
-    monkeypatch.setattr(settings, "_write_private", fail_settings)
+    monkeypatch.setattr(storage, "write_private", fail_settings)
     with pytest.raises(OSError):
         settings.add_decision_server("X", "http://127.0.0.1:8000", False, "secret")
     assert (
         settings.decision_servers() == []
         and json.loads((tmp_path / "settings.decision-secrets.json").read_text()) == {}
     )
-    monkeypatch.setattr(settings, "_write_private", write)
+    monkeypatch.setattr(storage, "write_private", write)
     record = settings.add_decision_server("X", "http://127.0.0.1:8000", False, "secret")
-    monkeypatch.setattr(settings, "_write_private", fail_settings)
+    monkeypatch.setattr(storage, "write_private", fail_settings)
     with pytest.raises(OSError):
         settings.remove_decision_server(record["id"])
     assert settings.decision_servers() == [record] and settings.decision_secret(record["id"]) == "secret"
