@@ -85,6 +85,37 @@ def test_child_environment_never_inherits_admin_key(monkeypatch):
     assert environment["OTHER"] == "value"
 
 
+def test_join_waits_for_worker_startup_without_joining_an_unstarted_thread(monkeypatch):
+    jobs = Jobs({})
+    pending_start, allow_start, target_started, release_target = (threading.Event() for _ in range(4))
+    original_start = threading.Thread.start
+
+    def delayed_start(thread):
+        if thread.name == "basal-ui-join-race":
+            pending_start.set()
+            allow_start.wait()
+        original_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", delayed_start)
+    starter = threading.Thread(
+        target=lambda: jobs.start(
+            "join-race", None, "join race", lambda job: (target_started.set(), release_target.wait())
+        ),
+        name="starter",
+    )
+    original_start(starter)
+    assert pending_start.wait(2)
+    job = jobs.get("join-race")
+    assert job is not None and job.thread is not None
+    assert jobs.join(0) == ["join-race"]
+    allow_start.set()
+    assert target_started.wait(2)
+    release_target.set()
+    starter.join(2)
+    job.thread.join(2)
+    assert not starter.is_alive() and not job.thread.is_alive()
+
+
 def test_shutdown_join_waits_for_a_cancelled_job_and_reports_the_stuck_one():
     jobs = Jobs({})
     stuck_release = threading.Event()

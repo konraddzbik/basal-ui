@@ -122,13 +122,17 @@ class Downloads:
 
     def _run(self, record, variant, cache_dir):
         try:
-            record["path"] = catalog.download(variant, cache_dir, tqdm_class=record["bar"], revision=record["revision"])
-            self.event("info", f"download finished: {variant.repo}")
+            path = catalog.download(variant, cache_dir, tqdm_class=record["bar"], revision=record["revision"])
         except Exception as exc:  # reported in the UI and re-raised by a waiting load
-            record["error"] = exc
+            with self.lock:
+                record["error"] = exc
+                record["ended"] = time.monotonic()
             self.event("error", f"download failed: {variant.repo}: {exc}")
-        finally:
-            record["ended"] = time.monotonic()
+        else:
+            with self.lock:
+                record["path"] = path
+                record["ended"] = time.monotonic()
+            self.event("info", f"download finished: {variant.repo}")
 
     def alive(self, repo) -> bool:
         with self.lock:
@@ -143,7 +147,11 @@ class Downloads:
         now, out = time.monotonic(), {}
         with self.lock:
             for repo, record in list(self.records.items()):
-                failed = record["error"] is not None and now - record["ended"] < self.ERROR_KEEP_S
+                failed = (
+                    record["error"] is not None
+                    and record["ended"] is not None
+                    and now - record["ended"] < self.ERROR_KEEP_S
+                )
                 if record["thread"].is_alive() or failed:
                     done = record["bar"].done
                     out[repo] = {
@@ -205,7 +213,7 @@ class Runner:
         self.model_path = None
         self.serve_snapshot = None  # the child settings the running basal-serve was started with
         self.extra_args, self.temporary, self.options = (), False, {}
-        self.local_only, self.remember, self.snapshot_override = False, True, None
+        self.local_only, self.remember, self.snapshot_override, self.startup_calibration = False, True, None, None
         self.generation = secrets.token_hex(16)
         self.health = {"reachable": None, "running": None, "queued": None}
         self.health_checked = 0.0
@@ -325,18 +333,30 @@ class Runner:
             self.mode = assessment.mode
             self.media_requested, self.media = media, []
             self.est_memory_bytes = assessment.est_memory_bytes
-            self.extra_args, self.temporary, self.options = tuple(extra_args), temporary, options
+            self.extra_args, self.temporary, self.options = tuple(extra_args), temporary, dict(options)
             self.local_only, self.snapshot_override, self.remember, self.model_path = (
                 local_only,
-                snapshot,
+                dict(snapshot) if snapshot is not None else None,
                 remember,
                 model_path,
             )
             gen = self.gen
             cache_dir = self.models_dir_fn()
             serve = {**self.settings_mod.serve_settings(), **(snapshot or {})}
+            calibration = (
+                snapshot.get("calibration")
+                if snapshot is not None
+                else None
+                if temporary
+                else self.settings_mod.calibration_selection().get(assessment.variant.id)
+            )
+            self.startup_calibration = calibration
         self._terminate(old)
-        threading.Thread(target=self._start, args=(assessment, gen, media, cache_dir, serve), daemon=True).start()
+        threading.Thread(
+            target=self._start,
+            args=(assessment, gen, media, cache_dir, serve),
+            daemon=True,
+        ).start()
         return self.status()
 
     def _update(self, gen, **fields):
@@ -349,7 +369,10 @@ class Runner:
             return True
 
     def _download(self, v, gen, cache_dir, revision=None):
-        record = self.downloads.start(v, cache_dir, revision=revision)
+        with self.lock:
+            if gen != self.gen:
+                return None
+            record = self.downloads.start(v, cache_dir, revision=revision)
         while record["thread"].is_alive():
             done = record["bar"].done
             if not self._update(gen, progress={"done_bytes": done, "total_bytes": max(v.weights_bytes or 0, done)}):
@@ -364,8 +387,17 @@ class Runner:
             return self.snapshot_override.get("calibration")
         return None if self.temporary else self.settings_mod.calibration_selection().get(v.id)
 
-    def _build_command(self, v, path, assessment, media, port, serve, calibration=None):
+    def _build_command(
+        self, v, path, assessment, media, port, serve, calibration=None, options=None, temporary=None, extra_args=None
+    ):
         """The child is private: loopback and a free port only basal-ui knows."""
+        if options is None:
+            options, temporary, extra_args = self.options, self.temporary, self.extra_args
+            calibration = self._calibration(v) if calibration is None else calibration
+        if temporary is None:
+            temporary = self.temporary
+        if extra_args is None:
+            extra_args = self.extra_args
         command = [
             sys.executable,
             "-m",
@@ -380,24 +412,22 @@ class Runner:
             "--port",
             str(port),
         ]
-        if calibration is None:
-            calibration = self._calibration(v)
         if calibration:
             command += ["--calibration", calibration]
-        if serve["log_decisions"] and not self.temporary:
+        if serve["log_decisions"] and not temporary:
             command += ["--log-decisions", serve["log_decisions"]]
-        if assessment.mode in ("vllm", "sglang") and self.options.get("max_len") is None:
+        if assessment.mode in ("vllm", "sglang") and options.get("max_len") is None:
             command += ["--max-len", str(serve["max_len"])]
-        if not media and assessment.mode == "mps" and self.platform_fn() != "apple" and not self.options.get("device"):
+        if not media and assessment.mode == "mps" and self.platform_fn() != "apple" and not options.get("device"):
             command += ["--device", "cpu"]
-        return command + load_options.args(self.options, assessment.mode) + list(self.extra_args)
+        return command + load_options.args(options, assessment.mode) + list(extra_args)
 
-    def _models_entry(self, media):
+    def _models_entry(self, media, base_url):
         """The child's GET /v1/models entry and, with media, its media kinds (required then, best effort else)."""
         attempts, error = (5 if media else 3), None
         for attempt in range(attempts):
             try:
-                response = httpx.get(self.base_url + "/v1/models", timeout=1, trust_env=False)
+                response = httpx.get(base_url + "/v1/models", timeout=1, trust_env=False)
                 response.raise_for_status()
                 models = response.json().get("models", [])
                 entry = models[0] if models else None
@@ -413,14 +443,28 @@ class Runner:
     def _start(self, assessment, gen, media=False, cache_dir=None, serve=None):
         v = assessment.variant
         serve = serve or self.settings_mod.serve_settings()
+        with self.lock:
+            if gen != self.gen:
+                return
+            options = dict(self.options)
+            model_path = self.model_path
+            local_only = self.local_only
+            temporary = self.temporary
+            extra_args = self.extra_args
+            remember = self.remember
+            calibration = self.startup_calibration
         try:
-            revision = self.options.get("revision")
+            with self.lock:
+                if gen != self.gen:
+                    return
+            revision = options.get("revision")
             path = (
-                Path(self.model_path)
-                if self.model_path is not None
-                else catalog.is_downloaded(v, cache_dir, revision=revision)
+                Path(model_path) if model_path is not None else catalog.is_downloaded(v, cache_dir, revision=revision)
             )
-            if path is None and (self.local_only or v.local_dir is not None):
+            with self.lock:
+                if gen != self.gen:
+                    return
+            if path is None and (local_only or v.local_dir is not None):
                 raise RuntimeError("downloaded model files are missing; this operation never downloads")
             path = path or self._download(v, gen, cache_dir, revision)
             if path is None:
@@ -428,14 +472,16 @@ class Runner:
             with socket.socket() as s:
                 s.bind(("127.0.0.1", 0))
                 port = s.getsockname()[1]
-            calibration = self._calibration(v)
-            command = self._build_command(v, path, assessment, media, port, serve, calibration or False)
+            command = self._build_command(
+                v, path, assessment, media, port, serve, calibration, options, temporary, extra_args
+            )
             with self.lock:
                 if gen != self.gen:
                     return
                 self.loaded_path = str(path)
                 self.state, self.progress, self.command = "starting", None, command
                 self.base_url = f"http://127.0.0.1:{port}"
+                base_url = self.base_url
                 self.serve_snapshot = _child_settings(serve, calibration)
                 self.process = proc = subprocess.Popen(
                     command,
@@ -446,9 +492,7 @@ class Runner:
                     encoding="utf-8",
                     errors="replace",
                     bufsize=1,
-                    env=child_environment(
-                        {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"} if self.local_only else {}
-                    ),
+                    env=child_environment({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"} if local_only else {}),
                     **_child_process_group(),
                 )
                 self.log_thread = log_thread = threading.Thread(target=self._read_logs, args=(proc,), daemon=True)
@@ -456,18 +500,21 @@ class Runner:
             self.event("info", f"{v.id}: basal-serve starting on 127.0.0.1:{port}: {shlex.join(map(str, command))}")
             deadline = time.monotonic() + START_TIMEOUT_S
             while time.monotonic() < deadline:
+                with self.lock:
+                    if gen != self.gen:
+                        return
                 if proc.poll() is not None:
                     raise RuntimeError(self._exit_error(proc, log_thread))
                 try:
-                    if httpx.get(self.base_url + "/health", timeout=1, trust_env=False).status_code == 200:
-                        entry, media_kinds = self._models_entry(media)
+                    if httpx.get(base_url + "/health", timeout=1, trust_env=False).status_code == 200:
+                        entry, media_kinds = self._models_entry(media, base_url)
                         if entry is not None and "certified" not in entry:  # basal-serve 2.4.1 does not report them
                             # (2.5.0 does, from the calibration it applies; absent on a calibration mismatch: {})
                             from .calibration import served_certified
 
                             entry = {
                                 **entry,
-                                "certified": served_certified(entry, path, assessment.mode, self.options, calibration),
+                                "certified": served_certified(entry, path, assessment.mode, options, calibration),
                             }
                         if entry is not None and "context" not in entry:
                             from basal.server import parser
@@ -487,25 +534,27 @@ class Runner:
                             self.state, self.media = "ready", media_kinds
                             self.models_entry, self.ready_at = entry, time.time()
                             self.last_used = time.monotonic()
-                            if not self.temporary and self.remember:
-                                self.settings_mod.remember_loaded(v.id, media, self.options)
+                            if not temporary and remember:
+                                self.settings_mod.remember_loaded(v.id, media, options)
                         self.event("info", f"{v.id}: ready")
                         return
                 except httpx.HTTPError:
                     pass
-                if gen != self.gen:
-                    return
+                with self.lock:
+                    if gen != self.gen:
+                        return
                 time.sleep(0.5)
             raise RuntimeError(f"basal-serve did not become healthy within {START_TIMEOUT_S} s")
         except Exception as exc:  # any failure of this load is shown in the UI
-            proc = None
+            proc, current = None, False
             with self.lock:
                 if gen == self.gen:
+                    current = True
                     proc = self.process
                     self.process = None
                     self.gen += 1
                     self.state, self.error = "error", str(exc)
-            if proc is not None or self.state == "error":
+            if current:
                 self.event("error", f"{v.id}: {exc}")
             self._terminate(proc)
 
@@ -1135,6 +1184,8 @@ class Fleet:
                         raise RuntimeError("fine-tune output is pending cleanup")
 
     def _check_job_start(self, kind, target):
+        if self.stopping:
+            raise RuntimeError("app is shutting down")
         self._check_finetune_delete()
         if self.engine_addon_installing and (kind != "engine-addon" or target != self._engine_addon_job_target):
             raise RuntimeError("jobs are unavailable during Engine add-on installation")
@@ -1179,13 +1230,16 @@ class Fleet:
             "over": committed > budget - config["reserve_bytes"],
         }
 
-    def check_budget(self, needed):
-        """RuntimeError when `needed` more bytes would go over the memory budget (call under the fleet lock)."""
-        memory = self._memory()  # an errored load being replaced has no process and does not count
+    def check_budget(self, needed, replacing=None):
+        """Raise when `needed` exceeds the budget, optionally replacing one active runner (call under the fleet lock)."""
+        memory = self._memory()
+        committed = memory["committed_bytes"]
+        if replacing is not None and replacing.state not in ("idle", "error"):
+            committed -= replacing.est_memory_bytes or 0
         limit = memory["budget_bytes"] - memory["reserve_bytes"]
-        if memory["committed_bytes"] + (needed or 0) > limit:
+        if committed + (needed or 0) > limit:
             raise RuntimeError(
-                f"over memory budget: {_fmt(memory['committed_bytes'])} loaded + {_fmt(needed or 0)} needed > "
+                f"over memory budget: {_fmt(committed)} loaded + {_fmt(needed or 0)} needed > "
                 f"{_fmt(limit)} ({_fmt(memory['budget_bytes'])} budget − {_fmt(memory['reserve_bytes'])} kept "
                 "free); unload a model or raise the budget"
             )
@@ -1568,6 +1622,7 @@ class Fleet:
                 raise RuntimeError("Comparison models cannot be restarted")
             if options is None:
                 options = current.options
+            self.check_budget(assessment.est_memory_bytes, replacing=current)
             stopped = self._detach_cascades(model_id, "restarted")
             proc, est = current.detach()
             self.runners.pop(model_id)

@@ -1,5 +1,6 @@
 """Local backend inventory and isolated, explicitly requested inference checks."""
 
+import contextlib
 import dataclasses
 import json
 import re
@@ -72,6 +73,7 @@ BACKENDS = {
     "tpu": ("TPU / JAX", ("jax", "libtpu"), ("tpu",), "https://docs.jax.dev/en/latest/installation.html#tpu"),
 }
 PROBE_TIMEOUT = 20
+MAX_TEST_RECORDS = 50
 START_TIMEOUT = 1800
 DECIDE_TIMEOUT = 120
 PROBE = r"""
@@ -95,10 +97,10 @@ if not missing:
             mx.eval(mx.ones((1,)))
         elif kind == 'tpu':
             import jax
-            assert any(d.platform=='tpu' for d in jax.devices()), 'No TPU device accessible'
+            if not any(d.platform=='tpu' for d in jax.devices()): raise RuntimeError('No TPU device accessible')
         elif kind in ('vllm','sglang'):
             import torch
-            assert torch.cuda.is_available(), 'No CUDA device accessible'
+            if not torch.cuda.is_available(): raise RuntimeError('No CUDA device accessible')
             torch.ones(1,device='cuda').cpu()
     except Exception as exc: result['error'] = str(exc)
 print('BASAL_PROBE='+json.dumps(result))
@@ -335,18 +337,33 @@ class Manager:
         )
 
     def records(self):
-        return [
-            {k: v for k, v in record.items() if k != "snapshots"}
-            | {
-                "status_code": f"backend_test_status_{record['status']}",
-                "status_params": {},
-                "stopped_models": [
-                    {"id": s["variant"].id, "mode": s["mode"], "error": s.get("restore_error")}
-                    for s in record["snapshots"]
-                ],
-            }
-            for record in self.tests.values()
-        ]
+        with self.lock:
+            return [
+                {k: v for k, v in record.items() if k != "snapshots"}
+                | {
+                    "status_code": f"backend_test_status_{record['status']}",
+                    "status_params": {},
+                    "stopped_models": [
+                        {"id": s["variant"].id, "mode": s["mode"], "error": s.get("restore_error")}
+                        for s in record["snapshots"]
+                    ],
+                }
+                for record in self.tests.values()
+            ]
+
+    def _prune_tests(self):
+        while len(self.tests) > MAX_TEST_RECORDS:
+            oldest = next(
+                (
+                    token
+                    for token, record in self.tests.items()
+                    if not record["restoring"] and record["status"] not in ("starting", "running")
+                ),
+                None,
+            )
+            if oldest is None:
+                return
+            del self.tests[oldest]
 
     def _lookup_revision(self, model_id):
         """The pinned cache commit of an active runner, else the saved load revision."""
@@ -512,6 +529,7 @@ class Manager:
                     process, estimate_bytes = runner.detach()
                     fleet.retiring[runner] = estimate_bytes
                     detached.append((runner, process))
+            with self.lock:
                 record["snapshots"] = snapshots
             job.progress("unloading selected models")
             for runner, process in detached:
@@ -578,10 +596,14 @@ class Manager:
                 raise RuntimeError("Backend returned an invalid decision response")
             result = {k: record[k] for k in ("backend", "model", "mode", "revision")}
             result.update(elapsed_seconds=round(time.monotonic() - started, 2), response_valid=True)
-            record.update(status="passed", result=result)
+            with self.lock:
+                record.update(status="passed", result=result)
+                self._prune_tests()
             return result
         except BaseException as exc:
-            record.update(status="cancelled" if isinstance(exc, Cancelled) else "error", error=str(exc))
+            with self.lock:
+                record.update(status="cancelled" if isinstance(exc, Cancelled) else "error", error=str(exc))
+                self._prune_tests()
             raise
         finally:
             fleet.stop_temporary("backend-test")
@@ -616,7 +638,9 @@ class Manager:
     def _restore(self, job, record):
         fleet, outcomes = self.fleet, []
         try:
-            for snapshot in list(record["snapshots"]):
+            with self.lock:
+                snapshots = list(record["snapshots"])
+            for snapshot in snapshots:
                 job.check()
                 model_id = snapshot["variant"].id
                 runner = None
@@ -668,18 +692,20 @@ class Manager:
                         if state["state"] in ("idle", "error") or time.monotonic() >= deadline:
                             raise RuntimeError(state.get("error") or "Restoration stopped or timed out")
                         time.sleep(0.1)
-                    record["snapshots"].remove(snapshot)
+                    with self.lock:
+                        record["snapshots"].remove(snapshot)
                     outcomes.append({"id": model_id, "restored": True})
                 except BaseException as exc:
-                    snapshot["restore_error"] = str(exc) or "Restoration cancelled"
+                    with self.lock:
+                        snapshot["restore_error"] = str(exc) or "Restoration cancelled"
                     if runner is not None:
-                        with fleet.lock:
-                            if fleet.runners.get(model_id) is runner:
-                                # Do not leave a half-started restore holding resources.
-                                fleet.unload(model_id, forget=False)
+                        with contextlib.suppress(KeyError):
+                            # Do not leave a half-started restore holding resources or unload a replacement runner.
+                            fleet.unload(model_id, forget=False, _expected=runner)
                     if isinstance(exc, Cancelled):
                         raise
                     outcomes.append({"id": model_id, "restored": False, "error": str(exc)})
             return {"models": outcomes}
         finally:
-            record["restoring"] = False
+            with self.lock:
+                record["restoring"] = False

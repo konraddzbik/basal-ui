@@ -21,7 +21,21 @@ def manager(tmp_path, monkeypatch):
     monkeypatch.setattr(backends, "probe", lambda *a: {"versions": {"torch": "test"}, "missing": [], "error": None})
     monkeypatch.setattr(catalog, "is_downloaded", lambda *a, **kw: tmp_path / ("a" * 40))
 
-    def start(self, assessment, gen, media=False, cache_dir=None, serve=None):
+    def start(
+        self,
+        assessment,
+        gen,
+        media=False,
+        cache_dir=None,
+        serve=None,
+        options=None,
+        model_path=None,
+        local_only=False,
+        temporary=False,
+        extra_args=(),
+        calibration=None,
+        remember=True,
+    ):
         with self.lock:
             self.state, self.ready_at = "ready", time.time()
             self.loaded_path = str(tmp_path / ("a" * 40))
@@ -331,6 +345,126 @@ def test_test_deadlines_cleanup(manager, monkeypatch):
     assert finish(manager).phase == "error"
     assert "timed out" in manager.records()[0]["error"]
     assert not manager.fleet.temporary and not manager.fleet.reserved
+
+
+def test_failed_restore_unloads_without_holding_fleet_lock(manager, monkeypatch):
+    snapshot = {
+        "variant": SMALL,
+        "mode": "eager",
+        "options": {},
+        "media": False,
+        "serve": {"log_decisions": "", "max_len": 4096, "calibration": None},
+        "generation": "old",
+        "estimated_memory_bytes": 100,
+    }
+    record = {
+        "id": "restore",
+        "backend": "torch",
+        "model": SMALL.id,
+        "mode": "eager",
+        "revision": None,
+        "status": "passed",
+        "result": None,
+        "error": None,
+        "snapshots": [snapshot],
+        "restoring": False,
+    }
+    with manager.lock:
+        manager.tests[record["id"]] = record
+
+    def failed_start(self, *args, **kwargs):
+        with self.lock:
+            self.state, self.error = "error", "restore failed"
+
+    monkeypatch.setattr(Runner, "_start", failed_start)
+    original_unload = manager.fleet.unload
+    lock_owned = []
+
+    def unload(*args, **kwargs):
+        lock_owned.append(manager.fleet.lock._is_owned())
+        return original_unload(*args, **kwargs)
+
+    monkeypatch.setattr(manager.fleet, "unload", unload)
+    manager.restore(record["id"])
+    assert finish(manager, "backend-restore").phase == "done"
+    assert lock_owned == [False]
+    assert "restore failed" in manager.records()[0]["stopped_models"][0]["error"]
+
+
+def test_probe_accelerator_checks_are_not_assertions():
+    assert "assert " not in backends.PROBE
+    assert "RuntimeError('No TPU device accessible')" in backends.PROBE
+    assert "RuntimeError('No CUDA device accessible')" in backends.PROBE
+
+
+def test_backend_test_records_are_bounded(manager):
+    with manager.lock:
+        manager.tests.update(
+            {
+                str(index): {
+                    "status": "passed",
+                    "restoring": False,
+                    "snapshots": [],
+                }
+                for index in range(backends.MAX_TEST_RECORDS + 5)
+            }
+        )
+        manager._prune_tests()
+    assert len(manager.records()) == backends.MAX_TEST_RECORDS
+
+
+def test_backend_records_wait_for_atomic_record_mutations(manager):
+    record = {"status": "passed", "restoring": False, "snapshots": []}
+    manager.tests["session"] = record
+    lock, mutation_started, release, reader_entering, reader_done = (
+        manager.lock,
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+
+    class ObservedLock:
+        def __enter__(self):
+            if threading.current_thread().name == "records-reader":
+                reader_entering.set()
+            lock.acquire()
+            return self
+
+        def __exit__(self, *_):
+            lock.release()
+
+    manager.lock = ObservedLock()
+
+    def mutate():
+        with manager.lock:
+            del record["status"]
+            mutation_started.set()
+            release.wait()
+            record["status"] = "passed"
+
+    result = []
+
+    def read_records():
+        result.extend(manager.records())
+        reader_done.set()
+
+    writer = threading.Thread(target=mutate)
+    reader = None
+    writer.start()
+    try:
+        assert mutation_started.wait(2)
+        reader = threading.Thread(target=read_records, name="records-reader")
+        reader.start()
+        assert reader_entering.wait(2)
+        assert not reader_done.is_set()
+    finally:
+        release.set()
+        writer.join(2)
+        if reader is not None:
+            reader.join(2)
+    assert not writer.is_alive() and (reader is None or not reader.is_alive())
+    assert result[0]["status"] == "passed"
 
 
 def test_backend_api_contract(manager, tmp_path):

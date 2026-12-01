@@ -1,5 +1,6 @@
 """Safe Engine add-on inventory, provenance, and maintenance behavior."""
 
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -324,7 +325,13 @@ def test_cancel_terminates_installer_process_group_and_releases_maintenance(monk
         released.set()
         process.returncode = -15
 
-    monkeypatch.setattr(addons.subprocess, "Popen", lambda *args, **kwargs: proc)
+    popen_kwargs = {}
+
+    def popen(*args, **kwargs):
+        popen_kwargs.update(kwargs)
+        return proc
+
+    monkeypatch.setattr(addons.subprocess, "Popen", popen)
     monkeypatch.setattr(addons, "terminate", stop)
     subject = manager()
     subject.install({"extra": "media", "confirmed": True})
@@ -338,6 +345,62 @@ def test_cancel_terminates_installer_process_group_and_releases_maintenance(monk
     assert subject.fleet.jobs.get(addons.ADDON_JOB).state()["phase"] == "cancelled"
     assert released.is_set()
     assert subject.fleet.engine_addon_installing is False
+    assert popen_kwargs["stdin"] is addons.subprocess.DEVNULL
+    assert not any(thread.name == "basal-ui-engine-addon-cancel" for thread in threading.enumerate())
+
+
+def test_comparison_runner_does_not_block_addon_install(monkeypatch):
+    from basal_ui.fleet import ComparisonRunner
+
+    subject = manager()
+    subject.fleet.runners["comparison:remote/model"] = ComparisonRunner(
+        {"id": "remote", "base_url": "http://127.0.0.1:1"}, {"id": "model"}, None
+    )
+    monkeypatch.setattr(addons, "_extra_installed", lambda extra: False)
+    monkeypatch.setattr(subject, "_run", lambda *args: {})
+    subject.fleet._engine_addon_job_target = subject._run
+    subject.install({"extra": "media", "confirmed": True})
+    job = subject.fleet.jobs.get(addons.ADDON_JOB)
+    job.thread.join(2)
+    assert not job.thread.is_alive()
+    assert job.state()["phase"] == "done"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX-only")
+def test_addon_reaps_live_group_and_joins_cancel_watcher(monkeypatch):
+    monkeypatch.setattr(addons, "_installed_constraints", lambda: "")
+    monkeypatch.setattr(addons, "_extra_installed", lambda extra: False)
+    monkeypatch.setattr(addons, "_verify_install", lambda *args: None)
+    reaped, popen_kwargs = threading.Event(), {}
+
+    class Process:
+        stdout = ()
+        returncode = 0
+        pid = 1234
+
+        def wait(self):
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    proc = Process()
+
+    def popen(*args, **kwargs):
+        popen_kwargs.update(kwargs)
+        return proc
+
+    monkeypatch.setattr(addons.subprocess, "Popen", popen)
+    monkeypatch.setattr(addons, "_group_alive", lambda pid: True)
+    monkeypatch.setattr(addons, "terminate", lambda process: reaped.set())
+    subject = manager()
+    subject.install({"extra": "media", "confirmed": True})
+    job = subject.fleet.jobs.get(addons.ADDON_JOB)
+    job.thread.join(2)
+    assert not job.thread.is_alive()
+    assert popen_kwargs["stdin"] is addons.subprocess.DEVNULL
+    assert reaped.is_set()
+    assert not any(thread.name == "basal-ui-engine-addon-cancel" for thread in threading.enumerate())
 
 
 def test_fleet_blocks_model_mutation_and_inference_during_environment_write(tmp_path, monkeypatch):
@@ -403,7 +466,7 @@ def test_cancellation_during_installer_preparation_or_verification_is_not_succes
         if boundary == "verification":
             checkpoint()
 
-    process = SimpleNamespace(stdout=[], returncode=0, wait=lambda: 0, poll=lambda: 0)
+    process = SimpleNamespace(stdout=[], returncode=0, pid=1234, wait=lambda: 0, poll=lambda: 0)
     monkeypatch.setattr(addons, "_extra_installed", lambda extra: False)
     monkeypatch.setattr(addons, "_installed_constraints", constraints)
     monkeypatch.setattr(addons, "_verify_install", verify)
