@@ -37,6 +37,7 @@ class Fleet:
         self.retiring = {}
         self.leases = {}
         self.finetune_deleting = False
+        self.engine_addon_installing = False
         self._engine_addon_job_target = None
         self.jobs = Jobs({}, lambda *args: None, start_lock=self.lock, start_guard=self._guard_job_start)
 
