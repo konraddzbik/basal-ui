@@ -288,13 +288,29 @@ def test_element_box_selection_and_deletion_keep_focus_and_pressed_state(accessi
 def test_choice_editor_repeated_enter_keeps_moving_the_option(accessibility_page):
     page = accessibility_page
     page.evaluate("showView('playground')")
-    page.locator("#playgroundForm").evaluate("form => { form.disabled = false; }")
+    # the boot loads (settings, models, examples, status, serve) re-render the Playground: let them finish first
+    page.wait_for_function("() => typeof initialLoading !== 'undefined' && !initialLoading")
     page.evaluate(
-        "addQuestion('repeat-move', {type: 'choice', instructions: '', criteria: {first: 'First', second: 'Second', third: 'Third'}})"
+        """() => {
+          // No model is loaded in this harness: every status poll would disable the Playground form again.
+          refreshStatus = () => {};
+          statusCache = {...statusCache, models: [{id: 'm1', state: 'ready', kind: 'model', health: {reachable: true, running: 0, queued: 0}, entry: {}, options: {}, media: []}]};
+          renderStatus(statusCache);
+          addQuestion('repeat-move', {type: 'choice', instructions: '', criteria: {first: 'First', second: 'Second', third: 'Third'}});
+        }"""
     )
     editor = page.locator(".choice-editor").last
-    move_down = editor.locator(".choice-editor-row").first.locator('[data-direction="1"]')
-    move_down.focus()
+    # renderStatus re-renders the Playground cards on a later frame: settle, then focus the button that is in the
+    # document now (the locator's node may already be detached)
+    focused = page.evaluate(
+        """() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
+          const editor = [...document.querySelectorAll('.choice-editor')].pop();
+          const button = editor.querySelector('.choice-editor-row [data-direction="1"]');
+          button.focus();
+          resolve(document.activeElement === button);
+        })))"""
+    )
+    assert focused, "the move button must hold focus before the key presses"
     page.keyboard.press("Enter")
     assert page.evaluate("document.activeElement.matches('.choice-editor-move[data-direction=\"1\"]')")
     page.keyboard.press("Enter")
