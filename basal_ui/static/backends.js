@@ -1,6 +1,7 @@
 'use strict';
-let backendInventory=null, backendTimer=null, testingBackend=null;
-let addonInventory=null, addonLogGeneration=null, addonLogAfter=0, addonLogLines=[], addonLogFetching=false;
+let backendInventory=null, testingBackend=null;
+let addonInventory=null, addonLogGeneration=null, addonLogAfter=0, addonLogLines=[];
+let addonInventoryMarkup=null, addonLogRequest=null, addonLogTerminalIdentity=null, addonLogTerminalPending=null;
 function ensureAddonSection(){
   if($('#engineAddons'))return;
   $('#backendInventory').insertAdjacentHTML('beforebegin',`<section class="card" id="engineAddons"><div class="section-head"><h3>${t('Engine add-ons')}</h3><button type="button" id="refreshAddons" data-variant="outline">${t('Refresh add-ons')}</button></div><p class="muted">${t('Install supported extras into this app’s current Engine environment. All models and jobs must be stopped; restart basal-ui after installation.')}</p><div id="addonEnvironment" class="muted"></div><div id="addonInventory" aria-live="polite"></div><div id="addonJob" aria-live="polite"></div></section>`);
@@ -14,17 +15,18 @@ async function loadAddons(){
     addonInventory=await api('/api/addons');
     renderAddons();
     await renderAddonJob(statusCache);
-  }catch(e){$('#addonInventory').innerHTML=`<p class="error-box">${esc(e.message)}</p>`;}
+  }catch(e){addonInventoryMarkup=null;$('#addonInventory').innerHTML=`<p class="error-box">${esc(e.message)}</p>`;}
 }
 function renderAddons(){
   if(!addonInventory)return;
   const env=addonInventory.environment||{}, job=statusCache?.jobs?.['engine-addon'];
+  $('#addonEnvironment').textContent=`Python ${env.version||''}${env.python?` · ${env.python}`:''}`;
   const html=addonInventory.error?`<p class="error-box">${esc(ts(addonInventory.error,addonInventory.error_code,addonInventory.error_params))}</p>`:(addonInventory.extras||[]).map(x=>{
     const restartRequired=Boolean(x.installed&&!job?.running&&job?.result?.restart_required&&job.result.extra===x.id);
     const name=t(x.name),status=x.installed?(restartRequired?t('Installed; restart to use'):t('Installed')):x.compatible?t('Available to install'):t('Unavailable');
-    return `<article class="backend-card"><div class="section-head"><h4>${esc(name)}</h4><span class="badge ${x.installed?'fit-fits':x.compatible?'fit-tight':'fit-unknown'}">${esc(status)}</span></div><p>${esc(ts(x.reason,x.reason_code,x.reason_params)||'')}</p><p class="muted">${t('Engine {version} · source {source}',{version:x.version,source:x.source})}</p>${x.command?`<details><summary>${t('Install command')}</summary><pre>${esc(x.command)}</pre></details>`:''}${x.compatible&&!x.installed?`<button type="button" data-addon-install="${esc(x.id)}" ${job?.running?'disabled':''}>${t('Install {name}',{name})}</button>`:''}</article>`;
+    return `<article class="backend-card"><div class="section-head"><h4>${esc(name)}</h4><span class="badge ${x.installed?'fit-fits':x.compatible?'fit-tight':'fit-unknown'}">${esc(status)}</span></div><p>${esc(ts(x.reason,x.reason_code,x.reason_params)||'')}</p><p class="muted">${t('Engine {version} · source {source}',{version:x.version,source:x.source})}</p>${x.command?`<details data-addon-id="${esc(x.id)}"><summary>${t('Install command')}</summary><pre>${esc(x.command)}</pre></details>`:''}${x.compatible&&!x.installed?`<button type="button" data-addon-install="${esc(x.id)}" ${job?.running?'disabled':''}>${t('Install {name}',{name})}</button>`:''}</article>`;
   }).join('');
-  if($('#addonInventory').innerHTML!==html)$('#addonInventory').innerHTML=html;
+  if(addonInventoryMarkup!==html){const open=new Set([...$('#addonInventory').querySelectorAll('details[open][data-addon-id]')].map(node=>node.dataset.addonId));addonInventoryMarkup=html;$('#addonInventory').innerHTML=html;$('#addonInventory').querySelectorAll('details[data-addon-id]').forEach(node=>{node.open=open.has(node.dataset.addonId);});}
 }
 async function addonAction(e){
   const install=e.target.closest('[data-addon-install]');
@@ -34,7 +36,7 @@ async function addonAction(e){
     if(!await confirmDialog({title:t('Install {name}?',{name}),description:t('This changes packages in the current Engine environment. Stop all models and jobs first. Basal-ui will not restart automatically; restart it after installation.'),confirmLabel:t('Install and restart later')}))return;
     try{
       await api('/api/addons',{method:'POST',body:JSON.stringify({extra,confirmed:true})});
-      addonLogGeneration=null;addonLogAfter=0;addonLogLines=[];
+      addonLogGeneration=null;addonLogAfter=0;addonLogLines=[];addonLogTerminalIdentity=null;addonLogTerminalPending=null;
       await refreshStatus();await renderAddonJob(statusCache);
     }catch(error){$('#addonJob').innerHTML=`<p class="error-box">${esc(error.message)}</p>`;}
     return;
@@ -45,6 +47,18 @@ async function addonAction(e){
   }
 }
 let addonInventoryCheckedSignature=null;
+async function fetchAddonLogs(){
+  if(addonLogRequest){await addonLogRequest;return;}
+  addonLogRequest=(async()=>{
+    const logs=await api(`/api/logs?source=${encodeURIComponent('job:engine-addon')}&after=${addonLogAfter}${addonLogGeneration?`&generation=${encodeURIComponent(addonLogGeneration)}`:''}`);
+    if(addonLogGeneration!==logs.generation){addonLogGeneration=logs.generation;addonLogAfter=0;addonLogLines=[];}
+    const lines=logs.lines||[];
+    addonLogLines.push(...lines);
+    if(lines.length)addonLogAfter=lines[lines.length-1].seq;
+    if(addonLogLines.length>1000)addonLogLines=addonLogLines.slice(-1000);
+  })();
+  try{await addonLogRequest;}catch{}finally{addonLogRequest=null;}
+}
 async function renderAddonJob(state=statusCache){
   if($('#backends').hidden)return;
   ensureAddonSection();
@@ -55,17 +69,16 @@ async function renderAddonJob(state=statusCache){
     addonInventoryCheckedSignature=signature;
     try{addonInventory=await api('/api/addons');}catch{}
   }
-  if(job.running&&!addonLogFetching){
-    addonLogFetching=true;
-    try{
-      const logs=await api(`/api/logs?source=${encodeURIComponent('job:engine-addon')}&after=${addonLogAfter}${addonLogGeneration?`&generation=${encodeURIComponent(addonLogGeneration)}`:''}`);
-      if(addonLogGeneration!==logs.generation){addonLogGeneration=logs.generation;addonLogAfter=0;addonLogLines=[];}
-      const lines=logs.lines||[];
-      addonLogLines.push(...lines);
-      if(lines.length)addonLogAfter=lines[lines.length-1].seq;
-      if(addonLogLines.length>1000)addonLogLines=addonLogLines.slice(-1000);
-    }catch{}
-    finally{addonLogFetching=false;}
+  if(job.running)await fetchAddonLogs();
+  else{
+    const identity=String(job.started??`${job.phase}:${job.result?.extra||''}`);
+    if(addonLogTerminalIdentity!==identity&&addonLogTerminalPending!==identity){
+      addonLogTerminalPending=identity;
+      if(addonLogRequest)await addonLogRequest;
+      await fetchAddonLogs();
+      addonLogTerminalIdentity=identity;
+      addonLogTerminalPending=null;
+    }
   }
   renderAddons();
   const result=job.result?.restart_required?`<p class="fit-fits">${t('Installation complete. Restart basal-ui before using this add-on.')}</p>`:'';
@@ -82,7 +95,6 @@ async function loadBackends(refresh=false){
     $('#backendEnvironment').textContent=`${backendInventory.hardware.device_name} · Python ${env.version} · ${env.python}`;
     renderBackends();renderBackendTests(backendInventory.tests);
     await loadAddons();
-    scheduleBackendTests();
   }catch(e){$('#backendError').textContent=e.message;$('#backendError').hidden=false;}
   finally{$('#refreshBackends').disabled=false;}
 }
@@ -153,10 +165,21 @@ $('#backendTests').onclick=e=>{
   if(cancel)act(async()=>{await api(`/api/backends/tests/${encodeURIComponent(cancel.dataset.backendCancel)}`,{method:'DELETE'});await pollBackendTests();});
   if(restore)act(async()=>{await api(`/api/backends/tests/${encodeURIComponent(restore.dataset.backendRestore)}/restore`,{method:'POST'});await pollBackendTests();});
 };
-function scheduleBackendTests(){}
+let backendTestRequest=null, backendTestPending=false, backendWorkRunning=false;
 async function pollBackendTests(){
-  try{const data=await api('/api/backends/tests');renderBackendTests(data.tests);if(backendInventory)backendInventory.tests=data.tests;}catch(e){$('#backendError').textContent=e.message;$('#backendError').hidden=false;}
+  if(backendTestRequest){backendTestPending=true;await backendTestRequest;return;}
+  backendTestRequest=(async()=>{
+    do{
+      backendTestPending=false;
+      try{const data=await api('/api/backends/tests');renderBackendTests(data.tests);if(backendInventory)backendInventory.tests=data.tests;}catch(e){$('#backendError').textContent=e.message;$('#backendError').hidden=false;}
+    }while(backendTestPending);
+  })();
+  try{await backendTestRequest;}finally{backendTestRequest=null;}
 }
-document.addEventListener('app:status',()=>{if(!$('#backends').hidden&&backendInventory?.tests?.some(test=>test.status==='starting'||test.restoring))pollBackendTests();});
+document.addEventListener('app:status',event=>{
+  const jobs=event.detail?.jobs||{},running=Boolean(jobs['backend-test']?.running||jobs['backend-restore']?.running);
+  if(!$('#backends').hidden&&(running||backendWorkRunning))pollBackendTests();
+  backendWorkRunning=running;
+});
 window.addEventListener('backends:view',()=>backendInventory?Promise.all([pollBackendTests(),loadAddons()]):loadBackends());
 if(!$('#backends').hidden)loadBackends();

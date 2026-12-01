@@ -32,7 +32,7 @@ async function api(path, options={}) {
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
   if (!response.ok) {  // basal-ui: {"detail": msg}; basal-serve 422: {"error": msg, "detail": [{"msg"}]}
     const nested=data?.detail&&typeof data.detail==='object'&&!Array.isArray(data.detail)?data.detail:null;
-    const detail = typeof data?.detail === 'string' ? data.detail : typeof nested?.detail === 'string' ? nested.detail : typeof data?.error === 'string' ? data.error : Array.isArray(data?.detail) ? data.detail.map(d => d?.msg).filter(Boolean).join('; ') : null;
+    const detail = typeof data?.detail === 'string' ? data.detail : typeof nested?.detail === 'string' ? nested.detail : typeof nested?.message === 'string' ? nested.message : typeof nested?.error?.message === 'string' ? nested.error.message : typeof data?.error === 'string' ? data.error : Array.isArray(data?.detail) ? data.detail.map(d => d?.msg).filter(Boolean).join('; ') : null;
     const raw=detail||data?.error?.message||(typeof data==='string'?data:JSON.stringify(data,null,2))||response.statusText;
     const code=data?.code||nested?.code||nested?.error?.code||data?.error?.code;
     const params=data?.params??nested?.params??nested?.error?.params??data?.error?.params;
@@ -1924,6 +1924,8 @@ $('#copyMcpConnect').onclick=()=>copyText($('#connectMcp').textContent,t('Snippe
 let statsData={models:{},benchmarks:{}}, statsSignature='', benchSignature='', benchRunning=false;
 let historyAfter=null, historyBefore=null, historySource='', historyTimer=null, historyDebounce=null, historyRows=new Map(), historyBrowsingOlder=false;
 let logSource='basal-ui', logAfter=0, logGeneration=null, logTimer=null, logSequence=0, shownHash=null;
+const HISTORY_LIVE_MAX=500;
+const historyOpen=new Map();
 const readyModels=()=>(statusCache?.models||[]).filter(m=>m.state==='ready');
 const pct=v=>v==null?'—':`${(Number(v)*100).toFixed(1)}%`;
 const num=(v,digits=1)=>v==null?'—':Number(v).toFixed(digits);
@@ -2087,7 +2089,7 @@ function renderInference(s) {
 }
 function renderLoadedRows(models) {
   const active=document.activeElement, focused=active?.closest('#loadedModels [data-unload],#loadedModels [data-restart]');
-  const focusKey=focused?`${focused.hasAttribute('data-unload')?'unload':'restart'}:${focused.dataset.unload||focused.dataset.restart}`:null;
+  const focusAction=focused?.hasAttribute('data-unload')?'unload':focused?'restart':null, focusId=focused?.dataset[focusAction]??null;
   $('#loadedModels').innerHTML=models.length?models.map(m=>{
     const stats=statsAvailable?statsData.models?.[m.id]:null, p=m.progress;
     const progress=p?`<div class="progress-wrap"><div class="progress"><span style="width:${p.total_bytes?Math.min(100,p.done_bytes/p.total_bytes*100):0}%"></span></div><small>${gb(p.done_bytes)} / ${gb(p.total_bytes)}</small></div>`:'';
@@ -2099,7 +2101,7 @@ function renderLoadedRows(models) {
     return `<div class="model-row${m.kind==='comparison'?' comparison-model':''}"><div class="model-row-main"><span class="status-dot${m.state==='ready'?' ready':m.state==='error'?' error':''}${answering(m)?' active':''}"></span><span class="state-pill">${esc(t(m.state))}${answering(m)?` · ${esc(t("running"))}`:""}</span><strong>${esc(modelLabel(m))}</strong>${chips}${optionChips}${['comparison','cascade'].includes(m.kind)?'':`<button type="button" class="model-card-open" data-id="${esc(m.id)}" aria-label="${t('Model information')}">ⓘ</button>`}<span class="chip model-load">${esc(load)}</span></div><div class="muted model-row-meta">${m.kind==='comparison'?t('Reported server memory: {memory} (outside the basal budget)',{memory:m.reported_memory_bytes==null?t('Not reported'):gb(m.reported_memory_bytes)}):stats?t('{estimated} estimated → {resident} resident · {requests} · avg prob {prob}',{estimated:m.est_memory_bytes==null?t('unknown'):gb(m.est_memory_bytes),resident:m.rss_bytes==null?'—':gb(m.rss_bytes),requests:tp(stats.requests,'{n} request','{n} requests'),prob:pct(stats.avg_best_prob)}):t('{estimated} estimated → {resident} resident',{estimated:m.est_memory_bytes==null?t('unknown'):gb(m.est_memory_bytes),resident:m.rss_bytes==null?'—':gb(m.rss_bytes)})}</div>${progress}${warning}${m.error?`<div class="reason">${esc(m.error)}</div>`:''}<div class="model-row-actions">${actions}</div></div>`;
   }).join(''):`<div class="empty">${t('No model loaded · {link}',{link:`<a href="#manager/library">${t('Load a model')}</a>`})}</div>`;
   $('#loadedModels').querySelectorAll('[data-restart]').forEach(b=>b.onclick=()=>act(()=>restartOne(b.dataset.restart)));
-  if(focusKey){const [action,id]=focusKey.split(':');const replacement=[...$('#loadedModels').querySelectorAll(`[data-${action}]`)].find(b=>b.dataset[action]===id);if(replacement)replacement.focus();else{$('#loadedModels').tabIndex=-1;$('#loadedModels').focus();}}
+  if(focusAction){const replacement=[...$('#loadedModels').querySelectorAll(`[data-${focusAction}]`)].find(b=>b.dataset[focusAction]===focusId&&!b.disabled);if(replacement)replacement.focus();else{$('#loadedModels').tabIndex=-1;$('#loadedModels').focus();}}
   $('#loadedModels').querySelectorAll('[data-unload]').forEach(b=>b.onclick=()=>act(()=>unloadOne(b.dataset.unload)));
   if(statusCache?.router_available && Date.now()-cascadeRefreshAt>3000){cascadeRefreshAt=Date.now();renderCascadeDefinitions();}
 }
@@ -2276,8 +2278,8 @@ $('#runBenchmark').onclick=()=>act(async()=>{
 $('#cancelBenchmark').onclick=()=>act(async()=>{await api('/api/benchmark',{method:'DELETE'});await refreshStatus();});
 function renderBenchmarkState(bench, ready) {
   const kind=$('#benchmarkKind').value, select=$('#benchmarkModel'), current=select.value;
-  const ids=kind==='modes'?modelData.filter(m=>m.downloaded).map(m=>m.id):ready.filter(m=>m.kind!=='cascade').map(m=>m.id);
-  const checkSelect=$('#engineCheckModel'), checkCurrent=checkSelect.value, checkIds=modelData.filter(m=>m.downloaded).map(m=>m.id);
+  const ids=kind==='modes'?modelData.filter(m=>m.downloaded&&m.kind!=='cascade').map(m=>m.id):ready.filter(m=>m.kind!=='cascade').map(m=>m.id);
+  const checkSelect=$('#engineCheckModel'), checkCurrent=checkSelect.value, checkIds=modelData.filter(m=>m.downloaded&&m.kind!=='cascade').map(m=>m.id);
   if(JSON.stringify([...checkSelect.options].map(o=>o.value))!==JSON.stringify(checkIds)){
     checkSelect.innerHTML=checkIds.map(id=>`<option value="${esc(id)}">${esc(id)}</option>`).join('');
     if(checkIds.includes(checkCurrent))checkSelect.value=checkCurrent;
@@ -2287,8 +2289,8 @@ function renderBenchmarkState(bench, ready) {
   if(signature!==benchModelsSignature){
     benchModelsSignature=signature;
     const catalog=new Map(modelData.map(m=>[m.id,m]));
-    const options=ids.map(id=>catalog.get(id)||ready.find(m=>m.id===id)).filter(Boolean);
-    select.innerHTML=options.map(m=>`<option value="${esc(m.id)}">${esc(modelLabel(m))}${m.kind==='comparison'?` · ${t('Comparison')}`:''}</option>`).join('');
+    const options=ids.map(id=>kind==='modes'?catalog.get(id):ready.find(m=>m.id===id)).filter(Boolean);
+    select.innerHTML=options.map(model=>`<option value="${esc(model.id)}">${esc(modelLabel(model))}${model.kind==='comparison'?` · ${t('Comparison')}`:''}</option>`).join('');
     if(ids.includes(current))select.value=current;
     updateBenchmarkForm(); if(kind==='modes'){comparisonFor='';loadComparisonModes();}
   }
@@ -2788,6 +2790,8 @@ function renderHistory(items) {
 }
 async function toggleHistory(row) {
   const id=row.dataset.history, next=row.nextElementSibling, open=$('.history-open',row);
+  if(next?.classList.contains('history-detail')){next.remove();historyOpen.delete(id);open.setAttribute('aria-expanded','false');return;}
+  if(historyOpen.has(id)){row.after(historyDetailRow(historyOpen.get(id)));open.setAttribute('aria-expanded','true');return;}
   if(row.dataset.loading)return;
   row.dataset.loading='true';
   try{
@@ -3067,7 +3071,8 @@ function showView(hash, updateHash=false) {
   $('.nav-tools').open=false;
   $('.appearance-controls details').open=false;
   StudioShell.onView(name,arg);
-  if(name==='batch')window.dispatchEvent(new Event('batch:view'));
+  if(name==='manager')selectManagerTab(arg);
+  if(name==='batch')document.dispatchEvent(new Event('batch:view'));
   if(name!=='dashboard'){trafficGeneration++;trafficPending=false;if(changed)scheduleStatusPoll();}
   else if(!wasDashboard)refreshStatus();
   const target=`#${name}${arg?`/${arg}`:''}`;

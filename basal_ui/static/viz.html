@@ -369,10 +369,11 @@ function pushHistory(req, res, gold) {
 $("#clearh").onclick = () => { store.set("basal-viz-history", []); renderHistory(); };
 
 // ---- decide -----------------------------------------------------------------------------------------------------
-let currentGold = null, postedRequest = null, deciding = false;
+let currentGold = null, postedRequest = null, deciding = false, pendingHandoff = null;
 async function decide(gold, requestOverride) {
-  if(deciding)return;
-  currentGold = gold === undefined ? currentGold : gold;
+  if(deciding){if(requestOverride)pendingHandoff={gold,request:requestOverride};return;}
+  const runGold=gold===undefined?currentGold:gold;
+  currentGold=runGold;
   const out = $("#out");
   let req;
   try { req = requestOverride || readRequest(); }
@@ -392,14 +393,18 @@ async function decide(gold, requestOverride) {
     const r = await fetch("api/explain", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(req) });
     const text=await r.text();let res;try{res=text?JSON.parse(text):{};}catch{res={error:text||r.statusText};}
     if (!r.ok || res.error) throw new Error(res.error || r.statusText);
-    last = { res, req, gold: currentGold };
-    render(res, req, currentGold);
-    pushHistory(req, res, currentGold);
+    last = { res, req, gold: runGold };
+    render(res, req, runGold);
+    pushHistory(req, res, runGold);
   } catch (e) {
     ld.remove();
     out.prepend(h("div", { class: "err" }, tr("Error: ") + e.message));
     [...out.querySelectorAll(".result")].forEach(r => r.classList.remove("stale"));
-  } finally { deciding=false;btn.disabled = false; }
+  } finally {
+    deciding=false;btn.disabled=false;
+    const pending=pendingHandoff;pendingHandoff=null;
+    if(pending)decide(pending.gold,pending.request);
+  }
 }
 $("#go").onclick = () => decide(undefined, postedRequest);
 $("#addq").onclick = () => { postedRequest = null; $("#qs").append(questionEditor("q" + ($("#qs").children.length + 1), { type: "choice" })); };
@@ -670,8 +675,8 @@ function decisionView(q, v) {
 // ---- boot -------------------------------------------------------------------------------------------------------
 let booted = false, posted = null;  // a request posted by basal-ui before the page has booted waits for it
 function explainPosted(req) {
-  loadRequest(req); postedRequest = req; currentGold = null;
-  $("#go").click();
+  loadRequest(req); postedRequest = req;
+  decide(null,req);
 }
 (async function () {
   renderHistory();

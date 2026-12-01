@@ -35,7 +35,7 @@
     runTab.onclick = () => selectTab(false); scheduleTab.onclick = () => selectTab(true);
     tabs.onkeydown = event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); const next = event.target === runTab; selectTab(next); (next ? scheduleTab : runTab).focus(); } };
     const scheduleAct = async fn => { try { $('#scheduleError').hidden=true; await fn(); } catch(error) { $('#scheduleError').textContent=t('Schedule action failed. Details: {details}',{details:error.message}); $('#scheduleError').hidden=false; $('#scheduleError').focus(); } };
-    let editing = null, listSignature = '', loading = false, saving = false, latest = null, lastRefresh = -Infinity;
+    let editing = null, listSignature = '', loading = false, saving = false, deleting = false, latest = null, lastRefresh = -Infinity;
     const interval = $('#scheduleInterval');
     function intervalFields() { const daily=interval.value === 'daily'; $('#scheduleEveryLabel').hidden=daily; $('#scheduleEvery').disabled=daily; $('#scheduleDailyLabel').hidden=!daily; $('#scheduleDaily').disabled=!daily; }
     interval.onchange = intervalFields;
@@ -61,7 +61,7 @@
       return good;
     }
     $('#scheduleCheck').onclick = () => scheduleAct(checkFolders);
-    $('#scheduleForm').onsubmit = event => { event.preventDefault(); if(saving)return; saving=true; const submit=$('#scheduleForm button[type=submit]');submit.disabled=true; scheduleAct(async () => {
+    $('#scheduleForm').onsubmit = event => { event.preventDefault(); if(saving||deleting)return; saving=true; const submit=$('#scheduleForm button[type=submit]');submit.disabled=true; scheduleAct(async () => {
       try {
         if (!await checkFolders()) return;
         if ($('#scheduleModel').selectedOptions[0]?.disabled) throw new Error(t('Batch unavailable for this Cascade'));
@@ -90,8 +90,9 @@
       loading = true; lastRefresh = performance.now();
       try {
         const {schedules} = await api('/api/schedules');
+        if(view.hidden||panel.hidden)return;
         const data = await Promise.all(schedules.map(async spec => ({spec, runs:await api(`/api/schedules/${encodeURIComponent(spec.id)}/runs`)})));
-        for(const item of data){const previous=latest?.find(old=>old.spec.id===item.spec.id);if(previous && previous.runs.runs.length>100){const ids=new Set(item.runs.runs.map(row=>row.run_id));item.runs.runs.push(...previous.runs.runs.filter(row=>!ids.has(row.run_id)));item.runs.next_cursor=previous.runs.next_cursor===null?null:item.runs.runs.length;}}
+        if(view.hidden||panel.hidden)return;
         latest = data; if (force) listSignature = ''; draw(data);
       } catch (error) { $('#scheduleError').textContent = t('Unable to save or load schedules. Details: {details}',{details:error.message}); $('#scheduleError').hidden = false; }
       finally { loading = false; }
@@ -107,7 +108,7 @@
         interval.value=spec.interval.daily_at?'daily':'minutes'; $('#scheduleEvery').value=spec.interval.every_minutes||60; $('#scheduleDaily').value=spec.interval.daily_at||'09:00'; $('#scheduleOverwrite').checked=spec.overwrite; $('#scheduleCatchUp').checked=spec.catch_up; intervalFields(); $('#scheduleInputDir').focus(); return;
       }
       if (button.dataset.action === 'preview') {const preview=await api(url+'/preview');const node=button.closest('article').querySelector('[data-preview]');node.textContent=preview.file?(preview.inspection.ok?t('Preview of {file}: {preview}',{file:preview.file,preview:preview.inspection.first?.preview||''}):t('Unable to preview {file}. Details: {details}',{file:preview.file,details:preview.inspection.schema_error||preview.inspection.code})):t('No new files');return;}
-      if (button.dataset.action === 'delete') { if (!await confirmDialog({title:t('Delete schedule?'),description:t('The schedule and its settings will be removed. Existing input and output files remain.'),confirmLabel:t('Delete'),destructive:true})) return; if(editing===spec.id)resetForm(); await api(url,{method:'DELETE'}); }
+      if (button.dataset.action === 'delete') { if(saving||deleting)return; if (!await confirmDialog({title:t('Delete schedule?'),description:t('The schedule and its settings will be removed. Existing input and output files remain.'),confirmLabel:t('Delete'),destructive:true})) return; if(saving||deleting)return; deleting=true; try{await api(url,{method:'DELETE'});if(editing===spec.id)resetForm();}finally{deleting=false;} }
       if (button.dataset.action === 'pause') await api(url,{method:'PUT',body:JSON.stringify({paused:!spec.paused,paused_reason:null})});
       if (button.dataset.action === 'run') {const result=await api(url+'/run',{method:'POST'}); toast(t({started:'Batch started',queued:'Batch queued',skipped:'Batch skipped',failed:'Batch failed',no_new_files:'No new files'}[result.status] || 'Batch status {status}',{status:result.status}));}
       if (button.dataset.action === 'more') { const result=await api(url+'/runs?cursor='+encodeURIComponent(button.dataset.cursor)); const item=latest.find(row=>row.spec.id===spec.id); item.runs.runs.push(...result.runs); item.runs.next_cursor=result.next_cursor; listSignature=''; $('#schedulePanelTitle').focus(); draw(latest); $('#scheduleList').querySelector('[data-action=more]')?.focus(); return; }

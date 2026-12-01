@@ -27,17 +27,17 @@
     <p id="finetuneProgress" role="status" aria-live="polite"></p><p id="finetuneError" class="reason" role="alert"></p><p id="finetuneCleanup" class="reason" role="alert"></p><p id="finetuneValidation" class="muted"></p>
     <h4>${t('Fine-tune results')}</h4><div id="finetuneResults"></div>`;
   const select=$('#finetuneModel'), results=$('#finetuneResults'), progress=$('#finetuneProgress');
-  let known=[], available=false, loading=false, seq=0, signature='', wasRunning=false, pending=false;
+  let known=[], available=false, loading=false, seq=0, signature='', catalogReady=false, catalogInitialized=false, selectionToken=0, wasRunning=false, statusSeen=false, statusJobIdentity=null, pending=false;
   const eligible=m=>m?.downloaded&&m.port==='bf16'&&(m.family==='attached'||m.family?.startsWith('basal-'));
-  function renderModels() {
-    const current=select.value||localStorage.getItem('basal-ui.finetuneModel')||'';
-    const rows=modelData.filter(eligible), ids=[...new Set([...rows.map(m=>m.id),...known])];
+  function renderModels(loadOnSelectionChange=false) {
+    const previous=select.value, rows=modelData.filter(eligible), current=previous||localStorage.getItem('basal-ui.finetuneModel')||rows[0]?.id||known[0]||'';
+    const ids=[...new Set([...rows.map(m=>m.id),...known])];
     const next=JSON.stringify([ids,rows.map(m=>m.id)]);
     if(signature===next)return;
     signature=next;
     select.innerHTML=ids.map(id=>`<option value="${esc(id)}">${esc(id)}${rows.some(m=>m.id===id)?'':` (${t('unavailable for training')})`}</option>`).join('')||`<option value="">${t('No models or results')}</option>`;
     if(ids.includes(current))select.value=current;
-    load();
+    if(catalogReady&&loadOnSelectionChange&&select.value!==previous){selectionToken++;load();}
   }
   function controls() {
     const selected=modelData.find(m=>m.id===select.value), job=statusCache?.jobs?.finetune;
@@ -69,36 +69,45 @@
     }catch(error){if(ticket===seq&&id===select.value){available=false;$('#finetuneAvailability').textContent=error.message;}}
     finally{if(ticket===seq&&id===select.value){loading=false;controls();status(statusCache?.jobs?.finetune);}}
   }
-  select.onchange=()=>{localStorage.setItem('basal-ui.finetuneModel',select.value);$('#finetuneValidation').textContent='';$('#finetuneCleanup').textContent='';$('#finetuneError').textContent='';progress.textContent='';load();};
+  select.onchange=()=>{selectionToken++;localStorage.setItem('basal-ui.finetuneModel',select.value);$('#finetuneValidation').textContent='';$('#finetuneCleanup').textContent='';$('#finetuneError').textContent='';progress.textContent='';load();};
   $('#finetuneStart').onclick=async()=>{
-    const id=select.value, ticket=seq;if(!id)return;
+    const id=select.value, selection=selectionToken;if(!id)return;
     $('#finetuneError').textContent='';
     const data={id,input:$('#finetuneInput').value.trim(),out_name:$('#finetuneName').value.trim(),epochs:Number($('#finetuneEpochs').value),lr:Number($('#finetuneLr').value),rank:Number($('#finetuneRank').value),alpha:Number($('#finetuneAlpha').value),holdout:Number($('#finetuneHoldout').value),max_len:Number($('#finetuneMaxLen').value),grad_checkpointing:$('#finetuneCheckpointing').checked};
     if($('#finetuneMaxSteps').value!=='')data.max_steps=Number($('#finetuneMaxSteps').value);
     pending=true;controls();
-    try{const job=await api('/api/finetune',{method:'POST',body:JSON.stringify(data)});if(ticket===seq&&id===select.value){const v=job.validation||{};$('#finetuneValidation').textContent=t('Preflight: {train} training candidates, {held} held-out lines, skipped: {skipped}; task decisions skipped: {tasks}.',{train:v.training_candidates??'—',held:v.heldout_lines??'—',skipped:JSON.stringify(v.skipped_training??{}),tasks:v.skipped_task_decisions??'—'});}await refreshStatus();}
-    catch(error){if(ticket===seq&&id===select.value)$('#finetuneError').textContent=error.message;}
+    try{const job=await api('/api/finetune',{method:'POST',body:JSON.stringify(data)});if(selection===selectionToken&&id===select.value){const v=job.validation||{};$('#finetuneValidation').textContent=t('Preflight: {train} training candidates, {held} held-out lines, skipped: {skipped}; task decisions skipped: {tasks}.',{train:v.training_candidates??'—',held:v.heldout_lines??'—',skipped:JSON.stringify(v.skipped_training??{}),tasks:v.skipped_task_decisions??'—'});}await refreshStatus();}
+    catch(error){if(selection===selectionToken&&id===select.value)$('#finetuneError').textContent=error.message;}
     finally{pending=false;controls();}
   };
   $('#finetuneCancel').onclick=()=>act(async()=>{await api('/api/finetune',{method:'DELETE'});await refreshStatus();});
   results.onclick=async event=>{
     const button=event.target.closest('[data-finetune-delete]');if(!button)return;
-    const id=select.value,name=button.dataset.finetuneDelete,ticket=seq;
+    const id=select.value,name=button.dataset.finetuneDelete,selection=selectionToken;
     $('#finetuneError').textContent='';
     const yes=await confirmDialog({title:t('Delete fine-tune output?'),description:t('Delete {name} and its full merged model, adapter and held-out labels? Saved load options may still point to its adapter.',{name}),confirmLabel:t('Delete output'),destructive:true});
-    if(!yes||ticket!==seq||id!==select.value)return;
+    if(!yes||selection!==selectionToken||id!==select.value)return;
     button.disabled=true;
-    try{const result=await api('/api/finetune/delete',{method:'POST',body:JSON.stringify({id,name})});if(result.retained_path){const message=t('Cleanup was incomplete. Inspect the retained directory: {path}',{path:result.retained_path});toast(message,'error');if(ticket===seq&&id===select.value)$('#finetuneCleanup').textContent=message;}else toast(t('Removed {bytes} bytes of files.',{bytes:result.removed_bytes??0}));if(ticket===seq&&id===select.value)await load();}
-    catch(error){if(ticket===seq&&id===select.value)$('#finetuneError').textContent=error.message;}
+    try{const result=await api('/api/finetune/delete',{method:'POST',body:JSON.stringify({id,name})});if(result.retained_path){const message=t('Cleanup was incomplete. Inspect the retained directory: {path}',{path:result.retained_path});toast(message,'error');if(selection===selectionToken&&id===select.value)$('#finetuneCleanup').textContent=message;}else toast(t('Removed {bytes} bytes of files.',{bytes:result.removed_bytes??0}));if(selection===selectionToken&&id===select.value)await load();}
+    catch(error){if(selection===selectionToken&&id===select.value)$('#finetuneError').textContent=error.message;}
     finally{button.disabled=false;}
   };
-  document.addEventListener('app:models',()=>renderModels());
+  document.addEventListener('app:models',()=>{
+    catalogReady=true;
+    const initial=!catalogInitialized;catalogInitialized=true;
+    renderModels(!initial);
+    if(initial&&seq===0)load();
+  });
+  if(modelData.length&&!catalogInitialized){
+    catalogReady=true;catalogInitialized=true;
+    renderModels(false);load();
+  }
   document.addEventListener('app:status',event=>{
     const job=event.detail?.jobs?.finetune, addon=event.detail?.jobs?.['engine-addon'];
     status(job);
     const running=Boolean(job?.running||addon?.running);
-    if(wasRunning&&!running)load();
-    wasRunning=running;
+    const identity=JSON.stringify([job?.started??job?.phase??null,addon?.started??addon?.phase??null]);
+    if(!running&&((statusSeen&&wasRunning)||((job||addon)&&identity!==statusJobIdentity)))load();
+    statusSeen=true;statusJobIdentity=identity;wasRunning=running;
   });
-  renderModels();
 })();

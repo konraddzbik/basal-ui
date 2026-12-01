@@ -52,7 +52,7 @@ window.RequestCode = (() => {
       if (type === 'noul') { if (typeof criteria !== 'object' || criteria === null || Object.keys(criteria).length) refuse([`${name}.criteria`]); return result; }
       if(typeof criteria==='string')refuse([`${name}.criteria`]);
       const entries = Array.isArray(criteria)
-        ? criteria.map((item,index) => [type === 'score' ? String(index) : item,null])
+        ? criteria.map(item => [type === 'score' && ['string','number'].includes(typeof item) ? String(item) : item,null])
         : criteria&&typeof criteria==='object'?Object.entries(criteria):[];
       if (entries.some(([key]) => typeof key !== 'string')||entries.some(([,description])=>description!=null&&typeof description!=='string')) refuse([`${name}.criteria`]);
       const limit = type === 'choice' ? 255 : 10;
