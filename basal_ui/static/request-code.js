@@ -37,8 +37,10 @@ window.RequestCode = (() => {
     if (typeof body.state !== 'string') refuse([`state (${t('structured')})`]);
     if (body.detail && body.detail !== 'default') refuse([`detail (${t('other than default')})`]);
     const media = body.media || [];
-    if (!Array.isArray(media) || media.some(item => item?.type !== 'image')) refuse([`media (${t('audio or invalid')})`]);
-    const questions = Object.entries(body.questions || {}).map(([name,q]) => {
+    if (!Array.isArray(media) || media.some(item => !item || item.type !== 'image' || typeof item.data !== 'string')) refuse([`media (${t('audio or invalid')})`]);
+    if(!body.questions||typeof body.questions!=='object'||Array.isArray(body.questions))throw new Error(t('OpenAI Decisions needs between 1 and 200 questions.'));
+    const questions = Object.entries(body.questions).map(([name,q]) => {
+      if(!q||typeof q!=='object'||Array.isArray(q))throw new Error(t('OpenAI Decisions needs non-empty text instructions for every question.'));
       const type = q.type || 'choice';
       if (!['choice','noul','score'].includes(type)) refuse([`${name}: ${type}`]);
       const unknown = Object.keys(q).filter(key => !['type','instructions','criteria','levels','option_keys'].includes(key));
@@ -47,14 +49,15 @@ window.RequestCode = (() => {
       if (typeof q.instructions !== 'string' || !q.instructions.trim()) throw new Error(t('OpenAI Decisions needs non-empty text instructions for every question.'));
       const result = {name,type:type === 'noul' ? 'predicate' : type,instructions:q.instructions};
       const criteria = q.criteria ?? q.levels ?? [];
-      if (type === 'noul') { if (Object.keys(criteria).length) refuse([`${name}.criteria`]); return result; }
+      if (type === 'noul') { if (typeof criteria !== 'object' || criteria === null || Object.keys(criteria).length) refuse([`${name}.criteria`]); return result; }
+      if(typeof criteria==='string')refuse([`${name}.criteria`]);
       const entries = Array.isArray(criteria)
-        ? criteria.map((item,index) => [type === 'score' ? String(item) : item,null])
-        : Object.entries(criteria);
-      if (entries.some(([key]) => typeof key !== 'string')) refuse([`${name}.criteria`]);
+        ? criteria.map(item => [type === 'score' && ['string','number'].includes(typeof item) ? String(item) : item,null])
+        : criteria&&typeof criteria==='object'?Object.entries(criteria):[];
+      if (entries.some(([key]) => typeof key !== 'string')||entries.some(([,description])=>description!=null&&typeof description!=='string')) refuse([`${name}.criteria`]);
       const limit = type === 'choice' ? 255 : 10;
       if (entries.length < 2 || entries.length > limit) throw new Error(t('OpenAI Decisions needs between 2 and {limit} options for {question}.', {limit,question:name}));
-      result[type === 'choice' ? 'choices' : 'levels'] = entries.map(([key,description]) => ({[type === 'choice' ? 'value' : 'label']:key,...(description != null ? {description} : {})}));
+      result[type === 'choice' ? 'choices' : 'levels'] = entries.map(([key,description]) => ({[type === 'choice' ? 'value' : 'label']:key,...(typeof description==='string' ? {description} : {})}));
       return result;
     });
     if (!questions.length || questions.length > 200) throw new Error(t('OpenAI Decisions needs between 1 and 200 questions.'));
