@@ -391,22 +391,38 @@ def test_failed_restore_unloads_without_holding_fleet_lock(manager, monkeypatch)
     assert "restore failed" in manager.records()[0]["stopped_models"][0]["error"]
 
 
-def test_probe_accelerator_checks_survive_optimized_execution(monkeypatch, capsys):
+@pytest.mark.parametrize(
+    ("backend", "modules", "device", "expected_error"),
+    [
+        ("tpu", ("jax",), "cpu", "No TPU device accessible"),
+        ("vllm", ("torch",), "cuda", "No CUDA device accessible"),
+    ],
+)
+def test_probe_accelerator_checks_survive_optimized_execution(
+    monkeypatch, capsys, backend, modules, device, expected_error
+):
     import importlib.machinery
     import json
     import sys
     import types
 
-    jax = types.ModuleType("jax")
-    jax.__spec__ = importlib.machinery.ModuleSpec("jax", loader=None)
-    jax.devices = lambda: []
-    monkeypatch.setitem(sys.modules, "jax", jax)
-    monkeypatch.setattr(sys, "argv", ["probe", json.dumps(["tpu", ["jax"], "cpu"])])
+    allocations = []
+    if backend == "tpu":
+        fake = types.ModuleType("jax")
+        fake.devices = lambda: []
+    else:
+        fake = types.ModuleType("torch")
+        fake.cuda = types.SimpleNamespace(is_available=lambda: False)
+        fake.ones = lambda *args, **kwargs: allocations.append(args) or types.SimpleNamespace(cpu=lambda: None)
+    fake.__spec__ = importlib.machinery.ModuleSpec(modules[0], loader=None)
+    monkeypatch.setitem(sys.modules, modules[0], fake)
+    monkeypatch.setattr(sys, "argv", ["probe", json.dumps([backend, modules, device])])
     exec(compile(backends.PROBE, "<backend-probe>", "exec", optimize=1), {})
     payload = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("BASAL_PROBE="))
     result = json.loads(payload.partition("=")[2])
     assert result["missing"] == []
-    assert result["error"] == "No TPU device accessible"
+    assert result["error"] == expected_error
+    assert allocations == []
 
 
 def test_backend_test_records_are_bounded(manager):
@@ -568,3 +584,77 @@ def test_backend_api_contract(manager, tmp_path):
         assert response.status_code == 202
         finish(manager)
         assert client.get("/api/backends/tests").json()["tests"][0]["status"] == "passed"
+
+
+def test_backend_test_cap_evicts_record_when_snapshot_files_disappear(manager, monkeypatch, tmp_path):
+    monkeypatch.setattr(backends, "MAX_TEST_RECORDS", 1)
+    _, selected = loaded(manager, SMALL)
+    old_token = manager.start(request([selected]))["id"]
+    assert finish(manager).state()["phase"] == "done"
+
+    def downloaded(variant, _cache_dir, revision=None):
+        return None if variant.id == SMALL.id else tmp_path / ("a" * 40)
+
+    monkeypatch.setattr(catalog, "is_downloaded", downloaded)
+    new_token = manager.start(request())["id"]
+    assert old_token not in manager.tests
+    assert new_token in manager.tests
+    assert finish(manager).state()["phase"] == "done"
+
+
+def test_rejected_backend_test_keeps_eviction_candidate(manager, monkeypatch):
+    monkeypatch.setattr(backends, "MAX_TEST_RECORDS", 1)
+    manager.tests["previous"] = {
+        "id": "previous",
+        "backend": "torch",
+        "model": MINI.id,
+        "mode": "eager",
+        "revision": None,
+        "status": "passed",
+        "result": None,
+        "error": None,
+        "snapshots": [],
+        "restoring": False,
+    }
+    manager.fleet.engine_addon_installing = True
+    try:
+        with pytest.raises(RuntimeError, match="Engine add-on installation"):
+            manager.start(request())
+        assert list(manager.tests) == ["previous"]
+    finally:
+        manager.fleet.engine_addon_installing = False
+
+
+def test_slow_inventory_hardware_sample_does_not_block_record_reads(manager):
+    hw = manager.current_hardware()
+    entered, release, records_read = threading.Event(), threading.Event(), threading.Event()
+    calls, errors = [], []
+
+    def slow_hardware():
+        calls.append(True)
+        entered.set()
+        assert release.wait(5)
+        return hw
+
+    manager.hardware_fn = slow_hardware
+
+    def refresh():
+        try:
+            manager.inventory(refresh=True)
+        except Exception as exc:
+            errors.append(exc)
+
+    inventory_thread = threading.Thread(target=refresh)
+    reader_thread = threading.Thread(target=lambda: (manager.records(), records_read.set()))
+    try:
+        inventory_thread.start()
+        assert entered.wait(2)
+        reader_thread.start()
+        assert records_read.wait(2)
+    finally:
+        release.set()
+        inventory_thread.join(2)
+        if reader_thread.ident is not None:
+            reader_thread.join(2)
+    assert not inventory_thread.is_alive() and not reader_thread.is_alive()
+    assert calls == [True] and errors == []

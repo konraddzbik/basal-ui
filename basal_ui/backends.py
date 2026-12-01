@@ -218,8 +218,8 @@ class Manager:
 
     def inventory(self, refresh=False):
         with self.inventory_lock:
-            self._refresh_inventory(refresh)
-            return self._inventory()
+            hw = self._refresh_inventory(refresh)
+            return self._inventory(hw)
 
     def _refresh_inventory(self, refresh):
         with self.lock:
@@ -244,8 +244,8 @@ class Manager:
                 raise RuntimeError("Hardware refresh failed; previous results have not been replaced") from exc
             with self.lock:
                 self.detected_hw = detected_hw
+        hw = self.current_hardware()
         with self.lock:
-            hw = self.current_hardware()
             refresh_probes = self.cached is None or refresh
         if refresh_probes:
             compatible = [key for key in BACKENDS if machine_reason(key, hw) is None]
@@ -255,10 +255,10 @@ class Manager:
                 )
             with self.lock:
                 self.cached = results
+        return hw
 
-    def _inventory(self):
+    def _inventory(self, hw):
         with self.lock:
-            hw = self.current_hardware()
             variants = self.variants()
             entries = []
             for key, (name, _packages, modes, docs) in BACKENDS.items():
@@ -369,37 +369,38 @@ class Manager:
                 for record in self.tests.values()
             ]
 
+    def _evictable_test_ids(self):
+        missing_snapshots, no_snapshots = [], []
+        model_dir = self.settings.models_dir()
+        for token, record in self.tests.items():
+            if record["restoring"] or record["status"] in ("starting", "running"):
+                continue
+            snapshots = record["snapshots"]
+            if not snapshots:
+                no_snapshots.append(token)
+            elif all(
+                catalog.is_downloaded(snapshot["variant"], model_dir, revision=snapshot["options"].get("revision"))
+                is None
+                for snapshot in snapshots
+            ):
+                missing_snapshots.append(token)
+        return missing_snapshots + no_snapshots
+
     def _prune_tests(self):
         while len(self.tests) > MAX_TEST_RECORDS:
-            oldest = next(
-                (
-                    token
-                    for token, record in self.tests.items()
-                    if not record["snapshots"]
-                    and not record["restoring"]
-                    and record["status"] not in ("starting", "running")
-                ),
-                None,
-            )
-            if oldest is None:
+            evictable = self._evictable_test_ids()
+            if not evictable:
                 return
-            del self.tests[oldest]
+            del self.tests[evictable[0]]
 
     def _make_test_room(self):
-        while len(self.tests) >= MAX_TEST_RECORDS:
-            oldest = next(
-                (
-                    token
-                    for token, record in self.tests.items()
-                    if not record["snapshots"]
-                    and not record["restoring"]
-                    and record["status"] not in ("starting", "running")
-                ),
-                None,
-            )
-            if oldest is None:
-                raise RuntimeError("Restore stopped models from previous tests before starting another test")
-            del self.tests[oldest]
+        needed = len(self.tests) - MAX_TEST_RECORDS + 1
+        if needed <= 0:
+            return []
+        evictable = self._evictable_test_ids()
+        if len(evictable) < needed:
+            raise RuntimeError("Restore stopped models from previous tests before starting another test")
+        return evictable[:needed]
 
     def _lookup_revision(self, model_id):
         """The pinned cache commit of an active runner, else the saved load revision."""
@@ -492,7 +493,7 @@ class Manager:
                 )
             if hw.available_bytes is None or hw.available_bytes + freed < needed + memory["reserve_bytes"]:
                 raise RuntimeError("Available memory is unknown or insufficient for this test")
-            self._make_test_room()
+            evictions = self._make_test_room()
             token = secrets.token_hex(12)
             reservation = "backend-test:" + token
             fleet.draining.update(ids)
@@ -522,6 +523,8 @@ class Manager:
                     snapshots,
                     reservation,
                 )
+                for old_token in evictions:
+                    self.tests.pop(old_token)
             except BaseException:
                 fleet.draining.difference_update(ids)
                 fleet.reserved.pop(reservation, None)

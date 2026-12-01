@@ -623,6 +623,7 @@ def test_restart_holds_replacement_budget_while_old_runner_retires(tmp_path, mon
             errors.append(exc)
 
     monkeypatch.setattr(Runner, "_terminate", staticmethod(block_termination))
+    worker = None
     try:
         settings.update_memory({"budget_bytes": 10 * 1024**3, "reserve_bytes": 0})
         fleet.load(assessment("old", 4))
@@ -641,6 +642,8 @@ def test_restart_holds_replacement_budget_while_old_runner_retires(tmp_path, mon
         assert fleet._memory()["committed_bytes"] == 8 * 1024**3
     finally:
         release.set()
+        if worker is not None:
+            worker.join(2)
         fleet.shutdown()
         settings.update_memory(memory)
 

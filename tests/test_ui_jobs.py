@@ -88,7 +88,7 @@ def test_child_environment_never_inherits_admin_key(monkeypatch):
 def test_join_waits_for_worker_startup_and_execution_without_leaking_threads(monkeypatch):
     jobs = Jobs({})
     pending_start, allow_start, target_started, release_target = (threading.Event() for _ in range(4))
-    join_entered, join_done = threading.Event(), threading.Event()
+    startup_wait_entered, join_entered, join_done = (threading.Event() for _ in range(3))
     original_start = threading.Thread.start
     starter = threading.Thread(
         target=lambda: jobs.start(
@@ -111,6 +111,13 @@ def test_join_waits_for_worker_startup_and_execution_without_leaking_threads(mon
         assert pending_start.wait(2)
         job = jobs.get("join-race")
         assert job is not None and job.thread is not None
+        original_startup_wait = job.thread_started.wait
+
+        def observed_startup_wait(timeout=None):
+            startup_wait_entered.set()
+            return original_startup_wait(timeout)
+
+        monkeypatch.setattr(job.thread_started, "wait", observed_startup_wait)
         assert jobs.join(0) == ["join-race"]
 
         original_join = job.thread.join
@@ -127,6 +134,7 @@ def test_join_waits_for_worker_startup_and_execution_without_leaking_threads(mon
 
         joiner = threading.Thread(target=join_jobs, name="joiner")
         original_start(joiner)
+        assert startup_wait_entered.wait(2)
         allow_start.set()
         assert target_started.wait(2)
         assert join_entered.wait(2)
