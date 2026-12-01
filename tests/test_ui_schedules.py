@@ -1569,3 +1569,28 @@ def test_start_failure_keeps_failed_outcome_when_pending_queue_is_invalidated(cl
     assert scheduler.run_due(1000)["status"] == "failed"
     row = client.get("/api/schedules/nightly/runs").json()["runs"][0]
     assert row["error"] == "injected start failure"
+
+
+def test_third_stat_failure_returns_failed_after_auto_pause(tmp_path, monkeypatch):
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    inputs, outputs = tmp_path / "input", tmp_path / "output"
+    inputs.mkdir()
+    outputs.mkdir()
+    source = inputs / "a.jsonl"
+    source.write_text(item())
+    scheduler = schedules.Schedules(settings, object(), None)
+    spec = scheduler.create(definition(inputs, outputs))
+    settings.update_schedule_state(spec["id"], lambda state: state.update(failures=2))
+    original_stat = schedules.Path.stat
+
+    def fail_source_stat(path, *args, **kwargs):
+        if path == source:
+            raise OSError("injected third stat failure")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(schedules.Path, "stat", fail_source_stat)
+    assert scheduler.run_due(1000)["status"] == "failed"
+    assert scheduler.get(spec["id"])["paused"]
+    assert settings.schedule_state(spec["id"])["failures"] == 3
+    row = settings.schedule_runs(spec["id"])["runs"][0]
+    assert row["error"] == "injected third stat failure"

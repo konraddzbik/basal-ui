@@ -482,12 +482,10 @@ class Schedules:
                             "_matched": str(matched),
                         }
                         self._record(spec, row)
-                        if sid not in self.pending:
-                            break
-                        queue.pop(0)
                         outcome = "failed"
                         if sid not in self.pending:
                             break
+                        queue.pop(0)
                         continue
                     signature = [stat.st_size, stat.st_mtime_ns]
                     if self.settings.schedule_state(sid).get("processed", {}).get(str(path)) == signature:
@@ -512,20 +510,20 @@ class Schedules:
                     }
                     if not spec["overwrite"] and output.exists():
                         self._record(spec, {**row, "skipped": "output exists"})
+                        outcome = "skipped"
                         if sid not in self.pending:
                             break
                         queue.pop(0)
-                        outcome = "skipped"
                         continue
                     try:
                         runner = self.fleet.ready(spec["model"])
                     except (KeyError, RuntimeError) as exc:
                         reason = "model not loaded" if isinstance(exc, KeyError) else "model not ready"
                         self._record(spec, {**row, "skipped": reason})
+                        outcome = "skipped"
                         if sid not in self.pending:
                             break
                         queue.pop(0)
-                        outcome = "skipped"
                         continue
                     try:
                         # Keep other scans serialized while schedule edits remain available during snapshot I/O.
@@ -542,10 +540,10 @@ class Schedules:
                             self.pending.pop(sid, None)
                             break
                         self._record(spec, {**row, "skipped": "model not loaded"})
+                        outcome = "skipped"
                         if sid not in self.pending:
                             break
                         queue.pop(0)
-                        outcome = "skipped"
                         continue
                     except RuntimeError as exc:
                         if spec not in self.list():
@@ -557,10 +555,10 @@ class Schedules:
                             break
                         if "model changed during job preparation" in str(exc):
                             self._record(spec, {**row, "skipped": "model not ready"})
+                            outcome = "skipped"
                             if sid not in self.pending:
                                 break
                             queue.pop(0)
-                            outcome = "skipped"
                             continue
                         detail = exc.args[0] if exc.args and isinstance(exc.args[0], dict) else {"detail": str(exc)}
                         self._record(

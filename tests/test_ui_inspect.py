@@ -377,9 +377,33 @@ def test_stopping_during_explain_returns_promptly_and_keeps_reservation_until_ex
 
 
 def test_concurrent_explain_requests_are_serialized(client, monkeypatch):
-    first_entered, second_started, release_first = threading.Event(), threading.Event(), threading.Event()
+    first_entered, second_started, second_waiting, second_entered, release_first = (threading.Event() for _ in range(5))
     active_lock = threading.Lock()
-    active = maximum = 0
+    active = maximum = acquisitions = 0
+    real_asyncio = asyncio
+
+    class ObservedLock:
+        def __init__(self):
+            self.lock = real_asyncio.Lock()
+
+        async def __aenter__(self):
+            nonlocal acquisitions
+            acquisitions += 1
+            if acquisitions == 2:
+                second_waiting.set()
+            await self.lock.acquire()
+            return self
+
+        async def __aexit__(self, *_):
+            self.lock.release()
+
+    class AsyncioProxy:
+        def __getattr__(self, name):
+            return getattr(real_asyncio, name)
+
+        @staticmethod
+        def Lock():
+            return ObservedLock()
 
     class SerializedExplain(StubExplainer):
         def explain(self, body):
@@ -389,6 +413,8 @@ def test_concurrent_explain_requests_are_serialized(client, monkeypatch):
                 maximum = max(maximum, active)
             if body["state"] == "first":
                 first_entered.set()
+            else:
+                second_entered.set()
             try:
                 if body["state"] == "first":
                     release_first.wait(5)
@@ -397,6 +423,7 @@ def test_concurrent_explain_requests_are_serialized(client, monkeypatch):
                     active -= 1
             return super().explain(body)
 
+    monkeypatch.setattr(inspect, "asyncio", AsyncioProxy())
     monkeypatch.setattr(inspect, "Explainer", SerializedExplain)
     assert client.post("/api/inspect", json={"id": "mini"}).status_code == 202
     assert wait_ready(client)["state"] == "ready"
@@ -415,6 +442,8 @@ def test_concurrent_explain_requests_are_serialized(client, monkeypatch):
         assert first_entered.wait(3)
         second.start()
         assert second_started.wait(3)
+        assert second_waiting.wait(3)
+        assert not second_entered.is_set()
         release_first.set()
         first.join(5)
         second.join(5)
@@ -503,18 +532,55 @@ def test_stale_inspector_release_cannot_clear_replacement_reservation(client):
         fleet.release("inspect", replacement)
 
 
-def test_stopping_during_served_decision_interrupts_explain_request(client, monkeypatch):
-    entered, returned = threading.Event(), threading.Event()
-    responses = []
+def test_stopping_during_served_decision_drains_forward_before_release(client, monkeypatch):
+    (
+        forward_started,
+        forward_release,
+        forward_returned,
+        request_returned,
+        reservation_released,
+        worker_exited,
+        stop_finished,
+    ) = (threading.Event() for _ in range(7))
+    responses, released, timeline = [], [], []
+    original_release = client.fleet.release
+
+    def observed_release(kind, owner=None):
+        result = original_release(kind, owner)
+        if kind == "inspect" and owner is not None and result:
+            released.append(result)
+            timeline.append("release")
+            reservation_released.set()
+        return result
+
+    monkeypatch.setattr(client.fleet, "release", observed_release)
+
+    def forward():
+        forward_started.set()
+        if not forward_release.wait(10):
+            raise RuntimeError("forward was not released")
+        timeline.append("forward")
+        forward_returned.set()
 
     class SlowDecision(StubExplainer):
         def __init__(self, args):
             super().__init__(args)
             self.srv.decide = self.decide
+            self.srv.forward = self.forward
+            self.srv.worker = self.worker
+
+        async def forward(self):
+            await asyncio.to_thread(forward)
+
+        async def worker(self):
+            try:
+                asyncio.get_running_loop().create_task(self.srv.forward())
+                await asyncio.Event().wait()
+            finally:
+                worker_exited.set()
 
         async def decide(self, body):
-            entered.set()
-            await asyncio.Event().wait()
+            return {"answers": {}}
 
     monkeypatch.setattr(inspect, "Explainer", SlowDecision)
     assert client.post("/api/inspect", json={"id": "mini"}).status_code == 202
@@ -522,17 +588,85 @@ def test_stopping_during_served_decision_interrupts_explain_request(client, monk
 
     def request():
         responses.append(client.post("/viz/api/explain", json={"state": "s", "questions": {}}))
-        returned.set()
+        request_returned.set()
 
-    thread = threading.Thread(target=request)
-    thread.start()
-    try:
-        assert entered.wait(3)
-        assert client.delete("/api/inspect").json()["state"] == "idle"
-        assert returned.wait(3)
-    finally:
-        thread.join(5)
+    def stop():
         client.delete("/api/inspect")
-    assert not thread.is_alive()
-    assert responses[0].status_code == 409
-    assert responses[0].json()["error"] == "inspection session stopped"
+        stop_finished.set()
+
+    request_thread = threading.Thread(target=request)
+    stop_thread = threading.Thread(target=stop)
+    request_thread.start()
+    try:
+        assert forward_started.wait(3)
+        assert request_returned.wait(3)
+        stop_thread.start()
+        assert worker_exited.wait(3)
+        assert stop_finished.wait(6)
+        assert "inspect" in client.fleet.reserved
+        assert not reservation_released.is_set()
+        forward_release.set()
+        assert forward_returned.wait(3)
+        assert reservation_released.wait(3)
+    finally:
+        forward_release.set()
+        request_thread.join(5)
+        if stop_thread.ident is not None:
+            stop_thread.join(5)
+        client.delete("/api/inspect")
+    assert not request_thread.is_alive() and not stop_thread.is_alive()
+    assert responses[0].status_code == 200
+    assert reservation_released.is_set() and released == [True]
+    assert timeline == ["forward", "release"]
+    assert client.fleet.reserved == {}
+
+
+def test_inspector_cleanup_failure_still_releases_reservation_once(client, monkeypatch):
+    released = []
+    cleanup_should_fail = threading.Event()
+    original_release = client.fleet.release
+
+    def observed_release(kind, owner=None):
+        result = original_release(kind, owner)
+        if kind == "inspect" and owner is not None and result:
+            released.append(result)
+        return result
+
+    def free_memory():
+        if cleanup_should_fail.is_set():
+            raise RuntimeError("cleanup failed")
+
+    monkeypatch.setattr(client.fleet, "release", observed_release)
+    monkeypatch.setattr(inspect.Inspector, "_free_engine_memory", staticmethod(free_memory))
+    assert client.post("/api/inspect", json={"id": "mini"}).status_code == 202
+    assert wait_ready(client)["state"] == "ready"
+    cleanup_should_fail.set()
+
+    assert client.delete("/api/inspect").status_code == 200
+    assert released == [True]
+    assert client.fleet.reserved == {}
+
+
+def test_inspector_cancellation_during_progress_skips_construction(client, monkeypatch):
+    cancelled = threading.Event()
+    constructed = []
+    original_progress = Job.progress
+
+    def cancel_during_loading(job, phase, done=0, total=0):
+        original_progress(job, phase, done, total)
+        if phase == "loading model":
+            job.request_cancel()
+            cancelled.set()
+
+    monkeypatch.setattr(Job, "progress", cancel_during_loading)
+    monkeypatch.setattr(inspect, "Explainer", lambda args: constructed.append(args))
+    assert client.post("/api/inspect", json={"id": "mini"}).status_code == 202
+    job = client.fleet.jobs.get("inspect")
+    assert job.thread is not None
+    job.thread.join(3)
+
+    assert cancelled.is_set()
+    assert not job.thread.is_alive()
+    assert constructed == []
+    assert client.get("/api/inspect").json()["state"] == "idle"
+    assert client.fleet.reserved == {}

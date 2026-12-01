@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import gc
 import json
+import logging
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,7 +59,7 @@ def inspect_app(explainer_fn, examples_fn, lifespan=None):
         generation = ex._generation
         session = ex._session
         explanation = stop_waiter = decision = None
-        deferred = started = False
+        started = False
         try:
             body = await request.json()
             async with ex._explain_lock:
@@ -74,13 +76,9 @@ def inspect_app(explainer_fn, examples_fn, lifespan=None):
                 if stop_waiter in done:
                     return JSONResponse({"error": "inspection session stopped"}, status_code=409)
                 res = explanation.result()
-                with ex._inspector.lock:
-                    if session["stopped"].is_set() or generation != ex._inspector.gen:
-                        return JSONResponse({"error": "inspection session stopped"}, status_code=409)
                 decision = asyncio.create_task(ex.srv.decide(body))
                 done, _ = await asyncio.wait((decision, stop_waiter), return_when=asyncio.FIRST_COMPLETED)
                 if stop_waiter in done:
-                    decision.cancel()
                     return JSONResponse({"error": "inspection session stopped"}, status_code=409)
                 served = decision.result()
             if session["stopped"].is_set() or generation != ex._inspector.gen:
@@ -91,12 +89,25 @@ def inspect_app(explainer_fn, examples_fn, lifespan=None):
         finally:
             if stop_waiter is not None:
                 stop_waiter.cancel()
-            if decision is not None and not decision.done():
-                decision.cancel()
+            pending = []
             if explanation is not None and not explanation.done():
-                deferred = True
-                explanation.add_done_callback(lambda task: ex._inspector._explain_done(session, task))
-            if not deferred and started:
+                pending.append(explanation)
+            if decision is not None and not decision.done():
+                pending.append(decision)
+            if pending:
+                remaining = len(pending)
+
+                def drained(task):
+                    nonlocal remaining
+                    with contextlib.suppress(BaseException):
+                        task.result()
+                    remaining -= 1
+                    if remaining == 0:
+                        ex._inspector._finish_explain(session)
+
+                for task in pending:
+                    task.add_done_callback(drained)
+            elif started:
                 ex._inspector._finish_explain(session)
 
     return Starlette(
@@ -172,6 +183,7 @@ class Inspector:
         self.session = None
         self.explain_requests = 0
         self.workers_active = 0
+        self.forward_requests = 0
         self.free_after_explains = False
 
     def bind(self, loop):
@@ -195,6 +207,12 @@ class Inspector:
         job.progress("loading model")
         mlx = variant.port.startswith("MLX")  # basal-viz --mode mlx: the MLX engine's layers, on the Mac's GPU
         try:
+            with self.lock:
+                if gen != self.gen or job.cancel.is_set():
+                    if gen == self.gen:
+                        self.ex, self.worker, self.ex_generation, self.session = None, None, None, None
+                        self.model, self.state_name, self.error, self.calibration = None, "idle", None, None
+                    raise Cancelled()
             ex = Explainer(
                 SimpleNamespace(
                     model=str(local_dir),
@@ -205,6 +223,9 @@ class Inspector:
                     calibration=calibration,
                 )
             )
+        except Cancelled:
+            self._free_engine_memory_if_idle()
+            raise
         except BaseException as exc:
             with self.lock:
                 if gen == self.gen:
@@ -220,10 +241,36 @@ class Inspector:
                 ex.name = ex.info["model"] = variant.id
                 ex._explain_lock = asyncio.Lock()
                 ex._generation = gen
-                session = {"stopped": asyncio.Event(), "inflight": 0, "exited": False, "released": False}
+                session = {
+                    "stopped": asyncio.Event(),
+                    "inflight": 0,
+                    "forwards": 0,
+                    "forwards_done": threading.Event(),
+                    "exited": False,
+                    "released": False,
+                }
+                session["forwards_done"].set()
                 session["on_exit"] = on_exit
                 ex._session = session
                 ex._inspector = self
+                forward = getattr(ex.srv, "forward", None)
+                if forward is not None:
+
+                    def tracked_forward(*args, **kwargs):
+                        with self.lock:
+                            session["forwards"] += 1
+                            self.forward_requests += 1
+                            session["forwards_done"].clear()
+
+                        async def run_forward():
+                            try:
+                                return await forward(*args, **kwargs)
+                            finally:
+                                self._finish_forward(session)
+
+                        return run_forward()
+
+                    ex.srv.forward = tracked_forward
                 completion = threading.Event()
 
                 def finished(task):
@@ -281,50 +328,85 @@ class Inspector:
             raise
         return {"model": variant.id, "info": ex.info}
 
+    def _finish_forward(self, session):
+        with self.lock:
+            session["forwards"] -= 1
+            self.forward_requests -= 1
+            if session["forwards"] == 0:
+                session["forwards_done"].set()
+            should_release = (
+                session["exited"] and session["inflight"] == 0 and not session["forwards"] and not session["released"]
+            )
+            if should_release:
+                session["released"] = True
+            free_memory = (
+                self.explain_requests == 0
+                and self.forward_requests == 0
+                and self.workers_active == 0
+                and self.free_after_explains
+            )
+            if free_memory:
+                self.free_after_explains = False
+        self._cleanup_and_release(session, should_release, free_memory)
+
     def _finish_explain(self, session):
         with self.lock:
             session["inflight"] -= 1
             self.explain_requests -= 1
-            should_release = session["exited"] and session["inflight"] == 0 and not session["released"]
+            should_release = (
+                session["exited"] and session["inflight"] == 0 and session["forwards"] == 0 and not session["released"]
+            )
             if should_release:
                 session["released"] = True
-            free_memory = self.explain_requests == 0 and self.workers_active == 0 and self.free_after_explains
+            free_memory = (
+                self.explain_requests == 0
+                and self.forward_requests == 0
+                and self.workers_active == 0
+                and self.free_after_explains
+            )
             if free_memory:
                 self.free_after_explains = False
-        if free_memory:
-            gc.collect()
-            self._free_engine_memory()
-        if should_release and session["on_exit"] is not None:
-            session["on_exit"]()
+        self._cleanup_and_release(session, should_release, free_memory)
 
     def _free_engine_memory_if_idle(self):
         with self.lock:
-            if self.explain_requests or self.workers_active:
+            if self.explain_requests or self.forward_requests or self.workers_active:
                 self.free_after_explains = True
                 return
             self.free_after_explains = False
-        gc.collect()
-        self._free_engine_memory()
+        self._best_effort_free()
 
-    def _explain_done(self, session, task):
-        with contextlib.suppress(BaseException):
-            task.result()
-        self._finish_explain(session)
+    def _cleanup_and_release(self, session, should_release, free_memory):
+        try:
+            if free_memory:
+                self._best_effort_free()
+        finally:
+            if should_release and session["on_exit"] is not None:
+                session["on_exit"]()
+
+    @staticmethod
+    def _best_effort_free():
+        try:
+            gc.collect()
+            Inspector._free_engine_memory()
+        except Exception:
+            logging.getLogger(__name__).exception("inspection cache cleanup failed")
 
     def _retire_session(self, session):
         with self.lock:
             session["exited"] = True
-            should_release = session["inflight"] == 0 and not session["released"]
+            should_release = session["inflight"] == 0 and session["forwards"] == 0 and not session["released"]
             if should_release:
                 session["released"] = True
-            free_memory = self.explain_requests == 0 and self.workers_active == 0 and self.free_after_explains
+            free_memory = (
+                self.explain_requests == 0
+                and self.forward_requests == 0
+                and self.workers_active == 0
+                and self.free_after_explains
+            )
             if free_memory:
                 self.free_after_explains = False
-        if free_memory:
-            gc.collect()
-            self._free_engine_memory()
-        if should_release and session["on_exit"] is not None:
-            session["on_exit"]()
+        self._cleanup_and_release(session, should_release, free_memory)
 
     @staticmethod
     def _free_engine_memory():
@@ -336,6 +418,7 @@ class Inspector:
             pass
 
     def stop(self):
+        deadline = time.monotonic() + 5
         with self.lock:
             self.gen += 1
             was_loading = self.state_name == "loading"
@@ -351,7 +434,9 @@ class Inspector:
             self.ex_generation = None
             if worker is not None:
                 self.loop.call_soon_threadsafe(worker.cancel)
-        exited = worker is None or done.wait(timeout=5)
+        exited = worker is None or done.wait(timeout=max(0, deadline - time.monotonic()))
+        if session is not None:
+            session["forwards_done"].wait(timeout=max(0, deadline - time.monotonic()))
         if exited and not was_loading and session is None:
             self._free_engine_memory_if_idle()
 

@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import math
 import os
 import secrets
 import socket
@@ -28,7 +29,13 @@ def parse_json_line(line):
     def reject_constant(value):
         raise ValueError(f"invalid JSON constant {value}")
 
-    return json.loads(line, parse_constant=reject_constant)
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(f"number is outside the supported range: {value}")
+        return number
+
+    return json.loads(line, parse_constant=reject_constant, parse_float=finite_float)
 
 
 def default_output(input_path) -> Path:

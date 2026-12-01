@@ -808,7 +808,10 @@ def test_rank_passes_through_and_records_history_and_stats(client, child):
     }
 
 
-@pytest.mark.parametrize("malformed", ["not-json", "NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize(
+    "malformed",
+    ["not-json", '{"answer": NaN}', '{"answer": Infinity}', '{"answer": -Infinity}', '{"answer": 1e309}'],
+)
 def test_batch_output_pagination_rejects_malformed_rows(client, child, tmp_path, malformed):
     source = tmp_path / "items.jsonl"
     source.write_text(json.dumps({"state": "s", "question": "q", "options": ["a", "b"]}) + "\n")
