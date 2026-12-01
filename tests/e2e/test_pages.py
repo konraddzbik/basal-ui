@@ -1355,7 +1355,7 @@ def test_the_load_options_dialog_lists_the_modes(page, text_model):
     page.click(f'#loadedModels .options-model[data-id="{text_model["id"]}"]')
     dialog = page.locator("#loadOptions")
     sync_api.expect(dialog).to_be_visible()
-    sync_api.expect(page.locator("#optionsApply")).to_have_text("Restart")
+    sync_api.expect(page.locator("#optionsApply")).to_have_text("Restart model")
     sync_api.expect(page.locator("#optionsSetupNote")).to_be_hidden()
     sync_api.expect(dialog.locator(f'input[name="optMode"][value="{text_model["mode"]}"]')).to_be_checked()
     assert dialog.locator('input[name="optMode"]').count() == len(MODE_ORDER)  # every basal-serve mode, int8 included

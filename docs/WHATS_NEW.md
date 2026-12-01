@@ -10,7 +10,7 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 - Require OpenTelemetry API 1.45.2 or newer to address CVE-2026-126360.
 - Cancel Attach while it waits for a base download, recover History through Clear when rows are malformed, and
   keep Comparison model labels out of gateway metrics. Scheduled Batch retains interrupted inputs for restart.
-- Remove colliding Polish translations and use singular English labels in counters.
+- Remove colliding Polish translations and enforce duplicate-key, message-code, HTML-safety and plural-copy checks.
 
 ## Models and inference
 

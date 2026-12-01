@@ -141,3 +141,39 @@ def test_stale_options_error_is_suppressed_but_current_error_is_shown(options_pa
     )
     page.locator('#modelsTable .options-model[data-id="mini"][data-action="save"]').first.click()
     sync_api.expect(page.locator("#toastStack .error")).to_contain_text("current options failure")
+
+
+def test_translation_plural_counts_in_browser(options_page):
+    page = options_page
+    counts = [0, 1, 2, 5, 12, 22]
+    pairs = [
+        ["{n} request", "{n} requests"],
+        ["{n} error", "{n} errors"],
+        ["{n} item", "{n} items"],
+        ["{n} decision", "{n} decisions"],
+    ]
+    expected = {
+        "en": [
+            ["0 requests", "1 request", "2 requests", "5 requests", "12 requests", "22 requests"],
+            ["0 errors", "1 error", "2 errors", "5 errors", "12 errors", "22 errors"],
+            ["0 items", "1 item", "2 items", "5 items", "12 items", "22 items"],
+            ["0 decisions", "1 decision", "2 decisions", "5 decisions", "12 decisions", "22 decisions"],
+        ],
+        "pl": [
+            ["0 żądań", "1 żądanie", "2 żądania", "5 żądań", "12 żądań", "22 żądania"],
+            ["0 błędów", "1 błąd", "2 błędy", "5 błędów", "12 błędów", "22 błędy"],
+            ["0 elementów", "1 element", "2 elementy", "5 elementów", "12 elementów", "22 elementy"],
+            ["0 decyzji", "1 decyzja", "2 decyzje", "5 decyzji", "12 decyzji", "22 decyzje"],
+        ],
+    }
+
+    for language in ("en", "pl"):
+        page.evaluate("(language) => localStorage.setItem('basal-ui.lang', language)", language)
+        page.reload()
+        page.wait_for_function("(language) => document.documentElement.lang === language", arg=language)
+        rendered = page.evaluate(
+            """({pairs, counts}) => pairs.map(([one, other]) =>
+                counts.map(n => tp(n, one, other)))""",
+            {"pairs": pairs, "counts": counts},
+        )
+        assert rendered == expected[language]
