@@ -33,16 +33,18 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import backends, catalog, engine, hardware, history_audio, memory, settings
+from . import backends as backend_module
+from . import catalog, engine, hardware, history_audio, memory, settings
 from . import options as load_options
 from .addons import AddonManager
-from .fetch import FetchError, FetchManager, explicit_loopback
+from .errors import CodedError
+from .fetch import FetchError, FetchManager
 from .fleet import CascadeMemberNotLoaded, Fleet
 from .gateway import Gateway
 from .history import History
 from .history_audio import BUDGET as HISTORY_AUDIO_BUDGET
-from .mcp_import import shortlist
 from .memory_sampler import MemorySampler
+from .routes.server_tools import create_router as create_server_tools_router
 from .stats import Stats
 
 STATIC = Path(__file__).parent / "static"
@@ -160,6 +162,8 @@ def create_app(
     schedules=None,
     memory_providers=None,
     memory_sampler=None,
+    inspector=None,
+    backends=None,
 ) -> FastAPI:
     stats = stats or Stats(settings_mod.stats_path())
     sampler = (
@@ -202,15 +206,16 @@ def create_app(
     allowed_hosts = tuple(allowed_hosts)
     from .inspect import Inspector, inspect_app, inspectable
 
-    inspector = Inspector()
+    inspector = inspector if inspector is not None else Inspector()
     active_inspect_reservation = None
     inspect_generation = 0
 
     def hw():
         return hardware_fn()
 
-    class AttachedCalibrationMetadataError(ValueError):
-        pass
+    class AttachedCalibrationMetadataError(CodedError, ValueError):
+        def __init__(self, detail):
+            super().__init__(400, "attached_calibration_metadata", detail)
 
     def check_attached_calibration(variant, path, options):
         if variant.family != "attached":
@@ -378,9 +383,12 @@ def create_app(
 
     app = FastAPI(title="basal-ui", lifespan=lifespan)
 
-    @app.exception_handler(AttachedCalibrationMetadataError)
-    async def attached_calibration_metadata_error(_request: Request, exc: AttachedCalibrationMetadataError):
-        return JSONResponse({"detail": str(exc), "code": "attached_calibration_metadata"}, status_code=400)
+    @app.exception_handler(CodedError)
+    async def coded_error_handler(_request: Request, exc: CodedError):
+        return JSONResponse(
+            {"detail": exc.detail, "code": exc.code, **exc.params},
+            status_code=exc.status,
+        )
 
     app.state.addons = addon_manager
     app.state.finetune = finetune_manager
@@ -390,22 +398,7 @@ def create_app(
             {"detail": message, "code": code, "params": {"message": message, **params}}, status_code=status
         )
 
-    @app.post("/api/mcp/tools")
-    def import_mcp_tools(request: Request, body: dict = Body(...)):
-        peer = request.client
-        body = {**body, "allow_loopback": peer is not None and explicit_loopback(peer.host)}
-        try:
-            return anyio.from_thread.run(mcp_importer.run, body, request)
-        except FetchError as exc:
-            code = f"mcp_{exc.code}" if exc.code.startswith("fetch_") else exc.code
-            return JSONResponse(status_code=exc.status, content={"detail": str(exc), "code": code})
-
-    @app.post("/api/tools/shortlist")
-    def shortlist_tools(body: dict = Body(...)):
-        try:
-            return {"tools": shortlist(body.get("tools"), body.get("query"), body.get("k", 40))}
-        except ValueError as exc:
-            return JSONResponse(status_code=400, content={"detail": str(exc), "code": "mcp_invalid_request"})
+    app.include_router(create_server_tools_router(mcp_importer))
 
     app.state.schedules = schedules
 
@@ -999,7 +992,11 @@ def create_app(
 
     from .backends import Manager as BackendManager
 
-    backend_manager = BackendManager(fleet, lambda: all_variants()[0], hardware_fn, settings_mod)
+    backend_manager = (
+        backends
+        if backends is not None
+        else BackendManager(fleet, lambda: all_variants()[0], hardware_fn, settings_mod)
+    )
     app.state.backends = backend_manager
 
     @app.get("/api/addons")
@@ -1131,7 +1128,7 @@ def create_app(
 
         def mode_assessment(variant, mode, baseline_assessment):
             try:
-                estimate = backends.estimate(variant, current_hw, mode)
+                estimate = backend_module.estimate(variant, current_hw, mode)
             except (TypeError, ValueError):
                 return dataclasses.replace(
                     baseline_assessment, mode=mode, est_memory_bytes=None, fit="unknown", fit_now="unknown"
@@ -1161,8 +1158,9 @@ def create_app(
             {"id": "automatic", "name": "Automatic"},
             *[
                 {"id": key, "name": value[0]}
-                for key, value in backends.BACKENDS.items()
-                if (key == "torch" or key in current_hw.engines) and backends.machine_reason(key, current_hw) is None
+                for key, value in backend_module.BACKENDS.items()
+                if (key == "torch" or key in current_hw.engines)
+                and backend_module.machine_reason(key, current_hw) is None
             ],
         ]
         available = {item["id"] for item in installed}
@@ -1187,7 +1185,7 @@ def create_app(
         if backend != "automatic":
             recommended = []
             for item in baseline:
-                modes = backends.matching_modes(backend, item.variant, current_hw)
+                modes = backend_module.matching_modes(backend, item.variant, current_hw)
                 if not modes:
                     continue
                 chosen = mode_assessment(item.variant, modes[0], item)
@@ -1271,8 +1269,9 @@ def create_app(
         on_disk = {a.variant.id: catalog.downloaded_bytes(a.variant, cache_dir) for a in baseline}
         compatible = {
             a.variant.id: any(
-                backends.machine_reason(key, current_hw) is None and backends.matching_modes(key, a.variant, current_hw)
-                for key in backends.BACKENDS
+                backend_module.machine_reason(key, current_hw) is None
+                and backend_module.matching_modes(key, a.variant, current_hw)
+                for key in backend_module.BACKENDS
             )
             for a in baseline
         }

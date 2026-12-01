@@ -107,6 +107,35 @@ def states(client):
     return {m["id"]: m["state"] for m in client.get("/api/status").json()["models"]}
 
 
+def test_create_app_uses_injected_inspector(tmp_path):
+    class FakeInspector:
+        def bind(self, _loop):
+            pass
+
+        def stop(self):
+            pass
+
+        def explainer(self):
+            raise RuntimeError("injected inspector")
+
+    app = create_app(inspector=FakeInspector())
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.get("/viz/api/info")
+    assert response.status_code == 503
+    assert response.json() == {"error": "injected inspector"}
+
+
+def test_create_app_uses_injected_backends(tmp_path):
+    class FakeBackends:
+        def inventory(self, refresh=False):
+            return {"source": "injected"}
+
+    app = create_app(backends=FakeBackends())
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.get("/api/backends")
+    assert response.json() == {"source": "injected"}
+
+
 def test_examples_include_a_full_request_of_every_advanced_type(tmp_path):
     app, _ = app_for(tmp_path, [])
     with TestClient(app, base_url="http://127.0.0.1") as client:
