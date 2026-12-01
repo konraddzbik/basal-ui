@@ -13,6 +13,7 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 - Keep wildcard-bound UI requests same-origin for mutations; validate hosts before guards and gateway credentials, and
   escape untrusted UI metadata and usage values.
 - Remove colliding Polish translations and enforce duplicate-key, message-code, HTML-safety and plural-copy checks.
+- Harden Inspection, Benchmark, Calibration and Scheduled Batch lifecycles; preserve retries and stream validated Batch output.
 
 ## Models and inference
 

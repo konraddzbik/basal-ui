@@ -142,24 +142,25 @@ def _removed_bytes(fd, name):
 
 
 def _remove_contents(fd):
-    for entry in os.scandir(fd):
-        info = entry.stat(follow_symlinks=False)
-        if stat.S_ISDIR(info.st_mode):
-            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-            child = os.open(entry.name, flags, dir_fd=fd)
-            try:
-                opened = os.fstat(child)
-                if (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
-                    raise FineTuneInputError("fine-tune directory changed during deletion", "finetune_ownership")
-                _remove_contents(child)
-                current = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
-                if (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino):
-                    raise FineTuneInputError("fine-tune directory changed during deletion", "finetune_ownership")
-                os.rmdir(entry.name, dir_fd=fd)
-            finally:
-                os.close(child)
-        else:
-            os.unlink(entry.name, dir_fd=fd)
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            info = entry.stat(follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                child = os.open(entry.name, flags, dir_fd=fd)
+                try:
+                    opened = os.fstat(child)
+                    if (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
+                        raise FineTuneInputError("fine-tune directory changed during deletion", "finetune_ownership")
+                    _remove_contents(child)
+                    current = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
+                    if (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino):
+                        raise FineTuneInputError("fine-tune directory changed during deletion", "finetune_ownership")
+                    os.rmdir(entry.name, dir_fd=fd)
+                finally:
+                    os.close(child)
+            else:
+                os.unlink(entry.name, dir_fd=fd)
 
 
 def _report(path):

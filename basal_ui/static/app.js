@@ -2936,7 +2936,9 @@ async function batchStarted() {
 }
 async function loadBatchRows() {
   const generation=batchRowsGeneration, offset=batchRowsLoaded;
-  const d=await api(`/api/batch/rows?offset=${offset}&limit=100`);
+  let d;
+  try { d=await api(`/api/batch/rows?offset=${offset}&limit=100`); }
+  catch(e) { if(generation!==batchRowsGeneration||offset!==batchRowsLoaded)return; toast(e.message,'error'); return; }
   if(generation!==batchRowsGeneration||offset!==batchRowsLoaded)return;
   const rows=d.rows.map(x=>`<tr><td>${esc(x.id)}</td><td>${x.option!=null?`<span class="chip">${esc(x.prediction)}: ${esc(x.option)} (${pct(x.confidence)})</span>`:Object.entries(x.answers||{}).map(([n,a])=>`<span class="chip">${esc(n)}: ${esc(answerBest(a)??'—')}${a?.confidence!=null?` (${pct(a.confidence)})`:''}</span>`).join(' ')}${x.correct===true?` <span class="badge fit-fits">${t('correct')}</span>`:x.correct===false?` <span class="badge fit-too_large">${t('wrong')}</span>`:''}</td><td>${num(x.latency_ms,1)} ms</td><td>${x.error?`<span class="reason">${esc(httpFailure(x.status,textOf(x.error)))}${x.request_id?` [${t('request')} ${esc(x.request_id)}]`:""}</span>`:''}</td></tr>`).join('');
   if(!batchRowsLoaded)$('#batchRows').innerHTML=`<table><thead><tr><th>${t('Id')}</th><th>${t('Answer')}</th><th>${t('Latency')}</th><th>${t('Error')}</th></tr></thead><tbody></tbody></table>`;
@@ -2993,7 +2995,7 @@ $('#startInspect').onclick=()=>act(async()=>{const orders=$('#inspectOrders').va
 $('#stopInspect').onclick=()=>act(async()=>{await api('/api/inspect',{method:'DELETE'});await refreshStatus();});
 function renderInspectState(state, job) {
   const loading=Boolean(job?.running), ready=state?.state==='ready', frame=$('#vizFrame');
-  $('#inspectState').textContent=loading?t('loading {model}…',{model:shortName(job.model)}):ready?t('{status}: {model} · {mode} on {device} · {orders}',{status:t('ready'),model:state.model,mode:state.mode,device:state.device,orders:tp(state.orders,'{n} option order','{n} option orders')}):job?.phase==='error'?t('Failed: {message}',{message:job.error}):t('idle');
+  $('#inspectState').textContent=loading?t('loading {model}…',{model:shortName(job.model)}):ready?t('{status}: {model} · {mode} on {device} · {orders}',{status:t('ready'),model:state.model,mode:state.mode,device:state.device,orders:tp(state.orders,'{n} option order','{n} option orders')}):state?.state==='error'?t('Failed: {message}',{message:state.error}):job?.phase==='error'?t('Failed: {message}',{message:job.error}):t('idle');
   $('#stopInspect').hidden=!(ready||loading); $('#startInspect').disabled=loading||!$('#inspectModel').value;
   if(ready&&!inspectReady){frame.dataset.loaded='';frame.onload=()=>{frame.dataset.loaded='1';};frame.src='/viz/';}
   if(!ready&&inspectReady){frame.src='about:blank';$('#inspectNotice').hidden=true;}
