@@ -1,22 +1,19 @@
 """Preset, benchmark, calibration, fine-tuning, and batch API routes."""
 
-import anyio
-import dataclasses
-import httpx
 import json
-from functools import partial
 import os
-from pathlib import Path
 import tempfile
 import time
+from pathlib import Path
 
+import anyio
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import FileResponse
 
-from .. import batch, bench, calibration, catalog, engine, options as load_options, paths
+from .. import catalog, engine
+from .. import options as load_options
 from ..errors import CodedError
 from ..fetch import FetchError
-from ..jobs import Cancelled
 from .context import AppContext
 
 

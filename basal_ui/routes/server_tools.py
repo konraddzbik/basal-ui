@@ -3,9 +3,9 @@
 import anyio
 from fastapi import APIRouter, Body, Request
 
+from ..errors import CodedError
 from ..fetch import FetchError, explicit_loopback
 from ..mcp_import import shortlist
-from ..errors import CodedError
 
 
 def create_router(mcp_importer):

@@ -21,12 +21,12 @@ from fastapi.testclient import TestClient
 from basal_ui import calibration, catalog, settings
 from basal_ui.app import create_app
 from basal_ui.catalog import Variant
+from basal_ui.errors import CodedError
 from basal_ui.fleet import Fleet, Runner, rss_by_pgid
 from basal_ui.hardware import Hardware
 from basal_ui.history import History
 from basal_ui.jobs import LogBuffer
 from basal_ui.stats import Stats
-from basal_ui.errors import CodedError
 
 HW = Hardware("cpu", "cpu", 1024**4, None, None, frozenset())
 MINI = Variant("mini", "Remek/basal-2.0-mini", "basal-2.0", "mini", "bf16", "bf16", None, 100, False)

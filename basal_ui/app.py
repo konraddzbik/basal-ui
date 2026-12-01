@@ -14,47 +14,42 @@ import base64
 import dataclasses
 import ipaddress
 import json
-import os
 import sys
-import tempfile
 import threading
-import time
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import anyio
-from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import catalog, engine, hardware, history_audio, memory, settings
+from . import catalog, engine, hardware, memory, settings
 from . import options as load_options
 from .addons import AddonManager
 from .errors import CodedError
-from .fetch import FetchError, FetchManager
+from .fetch import FetchManager
 from .fleet import Fleet
 from .gateway import Gateway
 from .history import History
-from .history_audio import BUDGET as HISTORY_AUDIO_BUDGET
 from .memory_sampler import MemorySampler
-from .routes.context import AppContext
-from .routes.models import create_router as create_models_router
-from .routes.server_tools import create_router as create_server_tools_router
-from .routes.servers import create_router as create_servers_router
-from .routes.system import create_router as create_system_router
-from .routes.workflows import create_router as create_workflows_router
-from .routes.schedules import create_router as create_schedules_router
-from .routes.inspection import create_router as create_inspection_router
-from .routes.history import create_router as create_history_router
 from .routes._shared import adapter_calibration_summary as shared_adapter_calibration_summary
 from .routes._shared import calibration_fit_settings as shared_calibration_fit_settings
 from .routes._shared import calibration_settings as shared_calibration_settings
 from .routes._shared import calibrations_response as shared_calibrations_response
 from .routes._shared import downloaded as shared_downloaded
 from .routes._shared import resolve_shipped_calibration as shared_resolve_shipped_calibration
+from .routes.context import AppContext
+from .routes.history import create_router as create_history_router
+from .routes.inspection import create_router as create_inspection_router
+from .routes.models import create_router as create_models_router
+from .routes.schedules import create_router as create_schedules_router
+from .routes.server_tools import create_router as create_server_tools_router
+from .routes.servers import create_router as create_servers_router
+from .routes.system import create_router as create_system_router
+from .routes.workflows import create_router as create_workflows_router
 from .stats import Stats
 
 STATIC = Path(__file__).parent / "static"
@@ -205,8 +200,8 @@ def create_app(
     finetune_manager = finetune or FineTune(fleet, settings_mod, hardware_fn, addon_manager)
     preset_fetch_manager = preset_fetch_manager or FetchManager(presets=True)
     mcp_importer = mcp_importer or FetchManager("basal_ui.mcp_import", timeout=30)
-    from . import batch, paths
-    from .schedules import SchedulerBusy, Schedules, validate
+    from . import batch
+    from .schedules import Schedules, validate
 
     schedule_stop = threading.Event()
     schedules = schedules or Schedules(

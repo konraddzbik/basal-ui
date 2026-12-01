@@ -17,13 +17,13 @@ from .. import catalog, engine
 from .. import options as load_options
 from ..inspect import inspectable
 from ._shared import FAMILY_ORDER
+from ._shared import adapter_calibration_summary as shared_adapter_calibration_summary
 from ._shared import all_variants as shared_all_variants
 from ._shared import attached_uncalibrated as shared_attached_uncalibrated
+from ._shared import calibration_settings as shared_calibration_settings
 from ._shared import find_variant as shared_find_variant
 from ._shared import full_status as shared_full_status
 from ._shared import prepare as shared_prepare
-from ._shared import calibration_settings as shared_calibration_settings
-from ._shared import adapter_calibration_summary as shared_adapter_calibration_summary
 from ._shared import resolve_shipped_calibration as shared_resolve_shipped_calibration
 from .context import AppContext
 

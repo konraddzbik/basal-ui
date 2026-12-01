@@ -5,10 +5,10 @@ import threading
 import anyio
 from fastapi import APIRouter, Body, HTTPException, Request
 
-from .. import calibration, catalog, engine, paths
+from .. import catalog, engine
 from .. import options as load_options
-from ..fetch import FetchError
 from ..errors import CodedError
+from ..fetch import FetchError
 from .context import AppContext
 
 
