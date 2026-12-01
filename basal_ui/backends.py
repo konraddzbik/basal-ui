@@ -211,36 +211,54 @@ class Manager:
     def __init__(self, fleet, variants, hardware_fn, settings_mod):
         self.fleet, self.variants, self.hardware_fn, self.settings = fleet, variants, hardware_fn, settings_mod
         self.lock = threading.RLock()
+        self.inventory_lock = threading.Lock()
         self.cached = None
         self.detected_hw = None
         self.tests = {}  # session-local restoration records survive later test jobs
 
     def inventory(self, refresh=False):
+        with self.inventory_lock:
+            self._refresh_inventory(refresh)
+            return self._inventory()
+
+    def _refresh_inventory(self, refresh):
         with self.lock:
-            if (self.detected_hw is None or refresh) and self.hardware_fn is hardware.detect:
-                command = 'import json; from basal_ui.hardware import detect; print("BASAL_HW="+json.dumps(detect().to_dict()))'
-                try:
-                    process = subprocess.run(
-                        [sys.executable, "-c", command], capture_output=True, text=True, timeout=PROBE_TIMEOUT
-                    )
-                    payload = next(
-                        line[len("BASAL_HW=") :] for line in process.stdout.splitlines() if line.startswith("BASAL_HW=")
-                    )
-                    values = json.loads(payload)
-                    values["engines"] = frozenset(values["engines"])
-                    if values["cuda_capability"] is not None:
-                        values["cuda_capability"] = tuple(values["cuda_capability"])
-                    self.detected_hw = hardware.Hardware(**values)
-                except (StopIteration, ValueError, OSError, subprocess.TimeoutExpired) as exc:
-                    raise RuntimeError("Hardware refresh failed; previous results have not been replaced") from exc
+            refresh_hardware = (self.detected_hw is None or refresh) and self.hardware_fn is hardware.detect
+        if refresh_hardware:
+            command = (
+                'import json; from basal_ui.hardware import detect; print("BASAL_HW="+json.dumps(detect().to_dict()))'
+            )
+            try:
+                process = subprocess.run(
+                    [sys.executable, "-c", command], capture_output=True, text=True, timeout=PROBE_TIMEOUT
+                )
+                payload = next(
+                    line[len("BASAL_HW=") :] for line in process.stdout.splitlines() if line.startswith("BASAL_HW=")
+                )
+                values = json.loads(payload)
+                values["engines"] = frozenset(values["engines"])
+                if values["cuda_capability"] is not None:
+                    values["cuda_capability"] = tuple(values["cuda_capability"])
+                detected_hw = hardware.Hardware(**values)
+            except (StopIteration, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                raise RuntimeError("Hardware refresh failed; previous results have not been replaced") from exc
+            with self.lock:
+                self.detected_hw = detected_hw
+        with self.lock:
             hw = self.current_hardware()
-            if self.cached is None or refresh:
-                compatible = [key for key in BACKENDS if machine_reason(key, hw) is None]
-                with ThreadPoolExecutor(max_workers=3) as pool:
-                    results = dict(
-                        zip(compatible, pool.map(lambda key: probe(key, BACKENDS[key][1], hw), compatible), strict=True)
-                    )
+            refresh_probes = self.cached is None or refresh
+        if refresh_probes:
+            compatible = [key for key in BACKENDS if machine_reason(key, hw) is None]
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                results = dict(
+                    zip(compatible, pool.map(lambda key: probe(key, BACKENDS[key][1], hw), compatible), strict=True)
+                )
+            with self.lock:
                 self.cached = results
+
+    def _inventory(self):
+        with self.lock:
+            hw = self.current_hardware()
             variants = self.variants()
             entries = []
             for key, (name, _packages, modes, docs) in BACKENDS.items():
@@ -357,12 +375,30 @@ class Manager:
                 (
                     token
                     for token, record in self.tests.items()
-                    if not record["restoring"] and record["status"] not in ("starting", "running")
+                    if not record["snapshots"]
+                    and not record["restoring"]
+                    and record["status"] not in ("starting", "running")
                 ),
                 None,
             )
             if oldest is None:
                 return
+            del self.tests[oldest]
+
+    def _make_test_room(self):
+        while len(self.tests) >= MAX_TEST_RECORDS:
+            oldest = next(
+                (
+                    token
+                    for token, record in self.tests.items()
+                    if not record["snapshots"]
+                    and not record["restoring"]
+                    and record["status"] not in ("starting", "running")
+                ),
+                None,
+            )
+            if oldest is None:
+                raise RuntimeError("Restore stopped models from previous tests before starting another test")
             del self.tests[oldest]
 
     def _lookup_revision(self, model_id):
@@ -456,6 +492,7 @@ class Manager:
                 )
             if hw.available_bytes is None or hw.available_bytes + freed < needed + memory["reserve_bytes"]:
                 raise RuntimeError("Available memory is unknown or insufficient for this test")
+            self._make_test_room()
             token = secrets.token_hex(12)
             reservation = "backend-test:" + token
             fleet.draining.update(ids)

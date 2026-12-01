@@ -453,6 +453,9 @@ class AddonManager:
                         if job.cancel.is_set():
                             terminate(proc)
                             return
+                        if os.name == "posix" and proc.poll() is not None and _group_alive(proc.pid):
+                            terminate(proc)
+                            return
 
                 watcher = threading.Thread(target=stop_on_cancel, name="basal-ui-engine-addon-cancel", daemon=True)
                 watcher.start()
@@ -463,6 +466,9 @@ class AddonManager:
                 finally:
                     finished.set()
                     watcher.join()
+                    close_stdout = getattr(proc.stdout, "close", None)
+                    if close_stdout is not None:
+                        close_stdout()
                     if proc.poll() is None or (os.name == "posix" and _group_alive(proc.pid)):
                         terminate(proc)
                 if job.cancel.is_set():

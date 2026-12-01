@@ -13,6 +13,12 @@ from basal_ui.jobs import Jobs
 SOURCE = "git+https://github.com/example/basal.git@" + "a" * 40
 
 
+@pytest.fixture(autouse=True)
+def isolate_fake_process_groups(monkeypatch):
+    monkeypatch.setattr(addons, "_group_alive", lambda _pid: False)
+    monkeypatch.setattr(addons, "terminate", lambda _process: None)
+
+
 class Downloads:
     def any_alive(self):
         return False
@@ -367,14 +373,48 @@ def test_comparison_runner_does_not_block_addon_install(monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX-only")
-def test_addon_reaps_live_group_and_joins_cancel_watcher(monkeypatch):
+def test_fake_installer_pid_never_reaches_real_group_signals(monkeypatch):
     monkeypatch.setattr(addons, "_installed_constraints", lambda: "")
     monkeypatch.setattr(addons, "_extra_installed", lambda extra: False)
     monkeypatch.setattr(addons, "_verify_install", lambda *args: None)
-    reaped, popen_kwargs = threading.Event(), {}
 
     class Process:
         stdout = ()
+        returncode = 0
+        pid = 100
+
+        def wait(self):
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(addons.subprocess, "Popen", lambda *args, **kwargs: Process())
+    monkeypatch.setattr(addons.os, "killpg", lambda *_args: pytest.fail("fake process reached os.killpg"))
+    subject = manager()
+    subject.install({"extra": "media", "confirmed": True})
+    job = subject.fleet.jobs.get(addons.ADDON_JOB)
+    job.thread.join(2)
+    assert not job.thread.is_alive()
+    assert job.state()["phase"] == "done"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX-only")
+def test_addon_reaps_live_group_and_joins_cancel_watcher(monkeypatch):
+    monkeypatch.setattr(addons, "_installed_constraints", lambda: "")
+    monkeypatch.setattr(addons, "_extra_installed", lambda extra: False)
+    reaped, closed, popen_kwargs = threading.Event(), threading.Event(), {}
+
+    class Stdout:
+        def __iter__(self):
+            assert reaped.wait(2)
+            yield "descendant output"
+
+        def close(self):
+            closed.set()
+
+    class Process:
+        stdout = Stdout()
         returncode = 0
         pid = 1234
 
@@ -390,16 +430,21 @@ def test_addon_reaps_live_group_and_joins_cancel_watcher(monkeypatch):
         popen_kwargs.update(kwargs)
         return proc
 
+    def verify(*args):
+        assert reaped.is_set() and closed.is_set()
+
     monkeypatch.setattr(addons.subprocess, "Popen", popen)
-    monkeypatch.setattr(addons, "_group_alive", lambda pid: True)
-    monkeypatch.setattr(addons, "terminate", lambda process: reaped.set())
+    monkeypatch.setattr(addons, "_group_alive", lambda _pid: not reaped.is_set())
+    monkeypatch.setattr(addons, "terminate", lambda _process: reaped.set())
+    monkeypatch.setattr(addons, "_verify_install", verify)
     subject = manager()
     subject.install({"extra": "media", "confirmed": True})
     job = subject.fleet.jobs.get(addons.ADDON_JOB)
     job.thread.join(2)
     assert not job.thread.is_alive()
+    assert job.state()["phase"] == "done"
     assert popen_kwargs["stdin"] is addons.subprocess.DEVNULL
-    assert reaped.is_set()
+    assert reaped.is_set() and closed.is_set()
     assert not any(thread.name == "basal-ui-engine-addon-cancel" for thread in threading.enumerate())
 
 

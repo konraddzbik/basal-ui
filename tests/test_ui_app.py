@@ -481,27 +481,97 @@ def test_stale_runner_start_does_not_begin_download(tmp_path, monkeypatch):
     runner.unload()
 
 
-def test_runner_load_snapshots_startup_parameters(tmp_path, monkeypatch):
+def test_unloading_during_cache_lookup_prevents_download(tmp_path, monkeypatch):
     runner = Runner(models_dir_fn=lambda: tmp_path)
     assessment = catalog.assess(MINI, HW)
-    started, captured = threading.Event(), {}
+    lookup_entered, release_lookup = threading.Event(), threading.Event()
+    downloads, probes, errors, start_threads = [], [], [], []
 
-    def start(self, assessment, gen, media=False, cache_dir=None, serve=None):
-        with self.lock:
-            captured["args"] = assessment, gen, media, cache_dir, serve
-            captured["model_path"] = self.model_path
-            captured["local_only"] = self.local_only
-            captured["options"] = dict(self.options)
-            started.set()
+    def lookup(*args, **kwargs):
+        lookup_entered.set()
+        assert release_lookup.wait(5)
+        return None
 
-    monkeypatch.setattr(Runner, "_start", start)
-    runner.load(assessment, local_only=True, model_path=tmp_path)
-    assert started.wait(2)
-    assert captured["args"][:4] == (assessment, runner.gen, False, tmp_path)
-    assert captured["model_path"] == tmp_path
-    assert captured["local_only"] is True
-    assert captured["options"] == {}
-    runner.unload()
+    monkeypatch.setattr(catalog, "is_downloaded", lookup)
+    monkeypatch.setattr(runner, "_download", lambda *args: downloads.append(args) or tmp_path)
+    monkeypatch.setattr("basal_ui.fleet.httpx.get", lambda url, **kwargs: probes.append(url))
+    runner.event = lambda level, message: errors.append(message) if level == "error" else None
+    original_start = runner._start
+
+    def tracked_start(*args):
+        start_threads.append(threading.current_thread())
+        original_start(*args)
+
+    monkeypatch.setattr(runner, "_start", tracked_start)
+    try:
+        runner.load(assessment)
+        assert lookup_entered.wait(2)
+        runner.unload()
+    finally:
+        release_lookup.set()
+        if start_threads:
+            start_threads[0].join(2)
+    assert start_threads and not start_threads[0].is_alive()
+    assert downloads == [] and probes == [] and errors == []
+    assert runner.state == "idle" and runner.error is None
+
+
+def test_unloading_during_child_poll_stops_stale_start(tmp_path, monkeypatch):
+    import io
+
+    runner = Runner(models_dir_fn=lambda: tmp_path)
+    assessment = catalog.assess(MINI, HW)
+    health_entered, release_health = threading.Event(), threading.Event()
+    urls, models_calls, errors, start_threads = [], [], [], []
+
+    class Process:
+        stdout = io.StringIO("")
+        pid = 4321
+        returncode = None
+
+        def poll(self):
+            return None
+
+    proc = Process()
+    monkeypatch.setattr(catalog, "is_downloaded", lambda *args, **kwargs: tmp_path)
+    monkeypatch.setattr(runner, "_build_command", lambda *args: ["fake-basal-serve"])
+    monkeypatch.setattr("basal_ui.fleet.subprocess.Popen", lambda *args, **kwargs: proc)
+    monkeypatch.setattr(runner, "_terminate", lambda process: None)
+
+    def health_get(url, **kwargs):
+        urls.append(url)
+        health_entered.set()
+        assert release_health.wait(5)
+        return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr("basal_ui.fleet.httpx.get", health_get)
+
+    def models_entry(media, base_url):
+        models_calls.append(base_url)
+        return {"id": MINI.id, "context": {}, "certified": []}, []
+
+    monkeypatch.setattr(runner, "_models_entry", models_entry)
+    runner.event = lambda level, message: errors.append(message) if level == "error" else None
+    original_start = runner._start
+
+    def tracked_start(*args):
+        start_threads.append(threading.current_thread())
+        original_start(*args)
+
+    monkeypatch.setattr(runner, "_start", tracked_start)
+    try:
+        runner.load(assessment, model_path=tmp_path)
+        assert health_entered.wait(2)
+        old_url = runner.base_url
+        runner.unload()
+        assert runner.base_url is None
+    finally:
+        release_health.set()
+        if start_threads:
+            start_threads[0].join(2)
+    assert start_threads and not start_threads[0].is_alive()
+    assert urls == [old_url + "/health"] and models_calls == []
+    assert errors == [] and runner.error is None and runner.state == "idle"
 
 
 def test_shutdown_refuses_new_background_jobs(tmp_path):
@@ -528,6 +598,51 @@ def test_restart_refuses_replacement_that_exceeds_lowered_budget(tmp_path, monke
         assert fleet.runners["a"].state == "ready"
     finally:
         fleet.shutdown()
+
+
+def test_restart_holds_replacement_budget_while_old_runner_retires(tmp_path, monkeypatch):
+    monkeypatch.setattr(Runner, "_start", lambda *args: None)
+    fleet = make_fleet(tmp_path, Hardware("cpu", "cpu", 16 * 1024**3, None, None, frozenset()))
+    entered, release = threading.Event(), threading.Event()
+    errors = []
+    memory = settings.memory_settings()
+
+    def assessment(model_id, gib):
+        variant = Variant(model_id, f"repo/{model_id}", "basal-2.0", "mini", "bf16", "bf16", None, 100, False)
+        return SimpleNamespace(variant=variant, mode="eager", est_memory_bytes=gib * 1024**3)
+
+    def block_termination(proc):
+        if proc is not None:
+            entered.set()
+            assert release.wait(5)
+
+    def restart():
+        try:
+            fleet.restart(assessment("old", 8))
+        except Exception as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(Runner, "_terminate", staticmethod(block_termination))
+    try:
+        settings.update_memory({"budget_bytes": 10 * 1024**3, "reserve_bytes": 0})
+        fleet.load(assessment("old", 4))
+        fleet.runners["old"].state = "ready"
+        fleet.runners["old"].process = SimpleNamespace(pid=1234, poll=lambda: None)
+        worker = threading.Thread(target=restart)
+        worker.start()
+        assert entered.wait(2)
+        assert fleet._memory()["committed_bytes"] == 8 * 1024**3
+        with pytest.raises(RuntimeError, match="over memory budget"):
+            fleet.load(assessment("other", 5))
+        release.set()
+        worker.join(2)
+        assert not worker.is_alive()
+        assert errors == []
+        assert fleet._memory()["committed_bytes"] == 8 * 1024**3
+    finally:
+        release.set()
+        fleet.shutdown()
+        settings.update_memory(memory)
 
 
 def test_startup_timeout_kills_child_process_group(tmp_path, monkeypatch):

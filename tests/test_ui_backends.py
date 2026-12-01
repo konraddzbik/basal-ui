@@ -391,10 +391,22 @@ def test_failed_restore_unloads_without_holding_fleet_lock(manager, monkeypatch)
     assert "restore failed" in manager.records()[0]["stopped_models"][0]["error"]
 
 
-def test_probe_accelerator_checks_are_not_assertions():
-    assert "assert " not in backends.PROBE
-    assert "RuntimeError('No TPU device accessible')" in backends.PROBE
-    assert "RuntimeError('No CUDA device accessible')" in backends.PROBE
+def test_probe_accelerator_checks_survive_optimized_execution(monkeypatch, capsys):
+    import importlib.machinery
+    import json
+    import sys
+    import types
+
+    jax = types.ModuleType("jax")
+    jax.__spec__ = importlib.machinery.ModuleSpec("jax", loader=None)
+    jax.devices = lambda: []
+    monkeypatch.setitem(sys.modules, "jax", jax)
+    monkeypatch.setattr(sys, "argv", ["probe", json.dumps(["tpu", ["jax"], "cpu"])])
+    exec(compile(backends.PROBE, "<backend-probe>", "exec", optimize=1), {})
+    payload = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("BASAL_PROBE="))
+    result = json.loads(payload.partition("=")[2])
+    assert result["missing"] == []
+    assert result["error"] == "No TPU device accessible"
 
 
 def test_backend_test_records_are_bounded(manager):
@@ -411,6 +423,77 @@ def test_backend_test_records_are_bounded(manager):
         )
         manager._prune_tests()
     assert len(manager.records()) == backends.MAX_TEST_RECORDS
+
+
+def test_backend_test_cap_preserves_records_with_stopped_models(manager, monkeypatch):
+    monkeypatch.setattr(backends, "MAX_TEST_RECORDS", 1)
+    _, selected = loaded(manager, SMALL)
+    token = manager.start(request([selected]))["id"]
+    assert finish(manager).state()["phase"] == "done"
+    record = manager.tests[token]
+    assert [snapshot["variant"].id for snapshot in record["snapshots"]] == [SMALL.id]
+    with pytest.raises(RuntimeError, match="Restore stopped models"):
+        manager.start(request())
+    assert manager.records()[0]["id"] == token
+
+
+def test_inventory_probe_does_not_block_cancel_cleanup(manager, monkeypatch):
+    import json
+
+    hw = manager.current_hardware()
+    probe_entered, release_probe, cleanup_done = (threading.Event() for _ in range(3))
+
+    def detect():
+        return hw
+
+    monkeypatch.setattr(backends.hardware, "detect", detect)
+    manager.hardware_fn = detect
+
+    def run(*args, **kwargs):
+        probe_entered.set()
+        assert release_probe.wait(5)
+        return backends.subprocess.CompletedProcess(args[0], 0, stdout="BASAL_HW=" + json.dumps(hw.to_dict()))
+
+    monkeypatch.setattr(backends.subprocess, "run", run)
+    inventory_errors = []
+
+    def refresh():
+        try:
+            manager.inventory(refresh=True)
+        except Exception as exc:
+            inventory_errors.append(exc)
+
+    def cancel_cleanup():
+        with manager.lock:
+            manager.tests["cancelled"] = {
+                "id": "cancelled",
+                "backend": "torch",
+                "model": MINI.id,
+                "mode": "eager",
+                "revision": None,
+                "status": "cancelled",
+                "result": None,
+                "error": None,
+                "snapshots": [],
+                "restoring": False,
+            }
+        manager.fleet.stop_temporary("backend-test")
+        cleanup_done.set()
+
+    inventory_thread = threading.Thread(target=refresh)
+    cleanup_thread = threading.Thread(target=cancel_cleanup)
+    try:
+        inventory_thread.start()
+        assert probe_entered.wait(2)
+        cleanup_thread.start()
+        assert cleanup_done.wait(2)
+    finally:
+        release_probe.set()
+        inventory_thread.join(2)
+        if cleanup_thread.ident is not None:
+            cleanup_thread.join(2)
+    assert not inventory_thread.is_alive() and not cleanup_thread.is_alive()
+    assert inventory_errors == []
 
 
 def test_backend_records_wait_for_atomic_record_mutations(manager):

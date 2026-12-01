@@ -31,6 +31,9 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 - Keep download failures visible without disrupting status, refuse new jobs after shutdown begins, enforce memory limits
   during restarts, and reap Backend and Engine add-on test processes reliably.
 
+- Keep restart memory reserved through child termination, preserve Backend restore snapshots, and let cancellation and add-on
+  cleanup finish while inventory probes or descendant processes are still active.
+
 - Explain each Suggested card's compatibility, memory-fit and slot-ranking reasons. Keep **Browse all models** available
   when no suggestion qualifies; memory estimates are labeled advisory. [Model suggestions](USAGE.md#browser-app-pick-a-model-for-your-hardware-and-try-it)
 

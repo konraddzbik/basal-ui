@@ -507,6 +507,9 @@ class Runner:
                     raise RuntimeError(self._exit_error(proc, log_thread))
                 try:
                     if httpx.get(base_url + "/health", timeout=1, trust_env=False).status_code == 200:
+                        with self.lock:
+                            if gen != self.gen:
+                                return
                         entry, media_kinds = self._models_entry(media, base_url)
                         if entry is not None and "certified" not in entry:  # basal-serve 2.4.1 does not report them
                             # (2.5.0 does, from the calibration it applies; absent on a calibration mismatch: {})
@@ -1626,7 +1629,7 @@ class Fleet:
             stopped = self._detach_cascades(model_id, "restarted")
             proc, est = current.detach()
             self.runners.pop(model_id)
-            self.retiring[current] = est
+            self.retiring[current] = max(est or 0, assessment.est_memory_bytes or 0)
             self.draining.add(model_id)
             # The existing remembered model remains available for auto-load after the restart.
         self.event("info", f"restart: {model_id}")
