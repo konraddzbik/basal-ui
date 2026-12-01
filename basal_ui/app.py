@@ -1940,14 +1940,21 @@ def create_app(
                         local_dir = Path(runner.loaded_path)
                         active = {key: runner.options.get(key) for key in ("adapter", "mlx_forward")}
         selected = settings_mod.load_options(variant.id)
-        if active is not None:
-            selected = {**selected, **active} if isinstance(selected, dict) else active
+        validate_selected = selected
+        if active is not None and isinstance(selected, dict):
+            validate_selected = {key: value for key, value in selected.items() if key not in active}
         try:
-            options = load_options.validate(selected, assessment.mode)
+            options = load_options.validate(validate_selected, assessment.mode)
         except ValueError as exc:
             if not tolerate_invalid_settings:
                 raise HTTPException(400, str(exc)) from exc
-            options = load_options.validate(active, assessment.mode)
+            options = load_options.validate(None, assessment.mode)
+        if active is not None:
+            options.update(active)
+        else:
+            for key in ("adapter", "mlx_forward"):
+                if not isinstance(selected, dict) or key not in selected:
+                    options[key] = None
         if local_dir is None:
             local_dir = downloaded(variant, revision=options.get("revision"))
         return (
