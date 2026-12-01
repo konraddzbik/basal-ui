@@ -40,6 +40,7 @@ def test_stalled_lanes_and_overload_explanation(page, text_model):
       status:'stalled', engine_call_s:42, running:3, queued:2, long:{running:1, queued:1}}}]}})""",
         text_model["id"],
     )
+    page.evaluate("() => { renderStatus=()=>{}; }")  # a poll already in flight cannot replace it either
     model = page.locator("#trafficModels .traffic-model")
     sync_api.expect(model).to_contain_text("stalled")
     assert not model.locator(".status-dot").evaluate("node => node.classList.contains('ready')")

@@ -1796,6 +1796,7 @@ function connectionEndpoint(useActive=true) {
   return `http://${host}:${settings.port}`;
 }
 function renderConnect() {
+  if(!serveData)return;  // rendered once /api/serve answered; a tab key press before that only moves the focus
   const settings=serveData.settings, serving=statusCache?.serving;
   const endpoint=connectionEndpoint(), name=selectedModel||readyModels()[0]?.id||'model-id';
   const requireKey=serving?serving.require_key:settings.require_key, mcp=serving?serving.mcp:settings.mcp;
