@@ -452,6 +452,43 @@ def test_hosted_image_and_visible_keys_preserved(app_client, child):
     assert len(child.seen) == count
 
 
+def test_hosted_comparison_reply_does_not_decode_media(monkeypatch):
+    import httpx
+
+    from basal_ui import compat
+
+    runner = ComparisonRunner(
+        {"id": "server", "base_url": "https://example.test", "decisions_url": "https://example.test/v1/decisions"},
+        {"id": "provider/model", "modalities": ["image"]},
+        None,
+    )
+    body = {
+        **BODY,
+        "media": [{"type": "image", "data": "aGk="}],
+    }
+    response = httpx.Response(
+        200,
+        json={
+            "model": "provider/model",
+            "answers": [
+                {
+                    "type": "choice",
+                    "name": "q",
+                    "choice": "0",
+                    "confidence": 0.8,
+                    "probabilities": [{"value": "0", "probability": 0.8}, {"value": "1", "probability": 0.2}],
+                }
+            ],
+            "usage": {},
+        },
+    )
+    calls = []
+    monkeypatch.setattr(compat.base64, "b64decode", lambda *args, **kwargs: calls.append((args, kwargs)))
+    result = runner._reply(response, body)
+    assert result.status_code == 200 and result.json()["answers"]["q"]["choice"] == "0"
+    assert calls == []
+
+
 def test_upstream_echo_of_key_is_redacted(app_client, child):
     client, fleet = app_client
     child.models[0]["note"] = "secret-for-test"

@@ -307,7 +307,7 @@ def test_base64_media_limit_accepts_exact_decoded_boundary(size):
     assert _decoded_size(encoded, 422, "media data") == size
 
 
-@pytest.mark.parametrize("media", [7, True, "aGk="])
+@pytest.mark.parametrize("media", [7, True, "aGk=", 0, False, "", {}])
 def test_non_list_media_is_a_typed_request_error(make, media):
     c, child = make()
     request = {"state": "x", "questions": {"q": {"type": "noul"}}, "media": media}
@@ -318,19 +318,53 @@ def test_non_list_media_is_a_typed_request_error(make, media):
     assert child.requests == []
 
 
-def test_data_url_mime_must_match_declared_media_type(make):
+@pytest.mark.parametrize("media", [None, []])
+def test_null_and_empty_list_media_are_accepted(make, media):
     c, child = make()
-    request = {"state": "x", "questions": {"q": {"type": "noul"}}}
+    request = {"state": "x", "questions": {"q": {"type": "noul"}}, "media": media}
     with c:
-        image = post(c, "/v1/systemone", {**request, "images": ["data:text/plain;base64,aGk="]})
-        audio = post(
-            c, "/v1/systemone", {**request, "media": [{"type": "image", "data": "data:audio/wav;base64,aGk="}]}
+        response = post(c, "/v1/systemone", request)
+    assert response.status_code == 200
+    assert child.requests[0]["media"] == media
+
+
+@pytest.mark.parametrize("mime", ["audio/wav", "video/mp4", "text/plain"])
+def test_data_url_mime_must_match_declared_media_type(make, mime):
+    c, child = make()
+    request = {
+        "input": [{"role": "user", "content": [{"type": "input_image", "image_url": f"data:{mime};base64,aGk="}]}]
+    }
+    with c:
+        response = post(c, "/v1/decisions", {**request, "questions": [{"type": "predicate", "instructions": "q"}]})
+        systemone = post(
+            c,
+            "/v1/systemone",
+            {
+                "state": "x",
+                "questions": {"q": {"type": "noul"}},
+                "media": [{"type": "image", "data": f"data:{mime};base64,aGk="}],
+            },
         )
-    assert [(response.status_code, response.json()["code"]) for response in (image, audio)] == [
-        (422, "INVALID_REQUEST"),
-        (422, "INVALID_REQUEST"),
-    ]
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "INVALID_REQUEST"
+    assert systemone.status_code == 422 and systemone.json()["code"] == "INVALID_REQUEST"
     assert child.requests == []
+
+
+def test_uppercase_image_mime_is_accepted_on_both_api_shapes(make):
+    c, child = make()
+    data_url = "data:IMAGE/PNG;base64,aGk="
+    systemone = {"state": "x", "questions": {"q": {"type": "noul"}}, "media": [{"type": "image", "data": data_url}]}
+    decisions = {
+        "input": [{"role": "user", "content": [{"type": "input_image", "image_url": data_url}]}],
+        "questions": [{"type": "predicate", "instructions": "q"}],
+    }
+    with c:
+        one = post(c, "/v1/systemone", systemone)
+        decision = post(c, "/v1/decisions", decisions)
+    assert one.status_code == decision.status_code == 200
+    assert child.requests[0]["media"] == [{"type": "image", "data": data_url}]
+    assert child.requests[1]["media"] == [{"type": "image", "data": "aGk="}]
 
 
 def test_empty_decisions_question_name_is_rejected_at_request_boundary(make):

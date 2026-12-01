@@ -126,7 +126,7 @@ def test_gateway_rejects_untrusted_host_on_forwarding_routes(fleet):
 
 
 def test_deeply_nested_json_has_a_typed_invalid_json_response(fleet):
-    nested = "[" * 1200 + "0" + "]" * 1200
+    nested = "[" * 10_000 + "0" + "]" * 10_000
     with TestClient(build_app(fleet, fleet.stats), base_url="http://127.0.0.1") as client:
         response = client.post(
             "/v1/systemone",
@@ -134,7 +134,7 @@ def test_deeply_nested_json_has_a_typed_invalid_json_response(fleet):
             headers={"content-type": "application/json"},
         )
     assert response.status_code == 400
-    assert response.json()["code"] == "INVALID_JSON"
+    assert response.json() == {"error": "malformed JSON", "code": "INVALID_JSON"}
 
 
 def test_ipv6_gateway_probe_uses_ipv6_socket_family(fleet, monkeypatch):

@@ -364,12 +364,29 @@ class FetchManager:
                 raise FetchError("URL fetch worker failed.")
             try:
                 result = json.loads(stdout)
+                if not isinstance(result, dict):
+                    raise ValueError("invalid worker response envelope")
                 if "error" in result:
-                    raise FetchError(result["error"], result["code"], result["status"])
-                return result["result"]
+                    message, code, status = result["error"], result.get("code"), result.get("status")
+                    if (
+                        not isinstance(message, str)
+                        or not message
+                        or not isinstance(code, str)
+                        or not code
+                        or type(status) is not int
+                        or not 400 <= status <= 599
+                    ):
+                        raise ValueError("invalid worker error envelope")
+                    raise FetchError(message, code, status)
+                worker_result = result["result"]
+                if self.worker_module in {"basal_ui.fetch", "basal_ui.preset_fetch"} and (
+                    not isinstance(worker_result, dict) or "state" not in worker_result
+                ):
+                    raise ValueError("invalid worker result")
+                return worker_result
             except FetchError:
                 raise
-            except (ValueError, KeyError, TypeError) as exc:
+            except (ValueError, KeyError, TypeError, UnicodeError, RecursionError) as exc:
                 raise FetchError("URL fetch worker returned an invalid response.") from exc
         finally:
             try:
@@ -377,17 +394,28 @@ class FetchManager:
                     spawn.cancel()
                     with suppress(asyncio.CancelledError, Exception):
                         process = await spawn
-                if process is not None and process.returncode is None:
-                    with suppress(ProcessLookupError):
-                        process.kill()
-                if exchange is not None:
-                    if not exchange.done():
-                        exchange.cancel()
-                    await asyncio.gather(exchange, return_exceptions=True)
-                if process is not None and process.returncode is None:
-                    with suppress(ProcessLookupError):
-                        process.kill()
-                    await process.wait()
+                if process is not None:
+                    if process.returncode is None:
+                        with suppress(ProcessLookupError):
+                            process.kill()
+                    if exchange is not None:
+                        if not exchange.done():
+                            exchange.cancel()
+                        await asyncio.gather(exchange, return_exceptions=True)
+                    stdin = getattr(process, "stdin", None)
+                    if stdin is not None:
+                        stdin.close()
+                        with suppress(BrokenPipeError, ConnectionResetError):
+                            await stdin.wait_closed()
+                    stdout = getattr(process, "stdout", None)
+                    if stdout is not None:
+                        await stdout.read()
+                    stderr = getattr(process, "stderr", None)
+                    if stderr is not None:
+                        await stderr.read()
+                    wait = getattr(process, "wait", None)
+                    if wait is not None:
+                        await wait()
             finally:
                 self.tasks.discard(task)
 

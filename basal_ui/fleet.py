@@ -882,7 +882,7 @@ class ComparisonRunner:
         return None, payload, headers
 
     def _reply(self, response, body):
-        from .compat import comparison_response, decisions_to_systemone, systemone_media
+        from .compat import comparison_response, decisions_to_systemone
 
         if response.status_code != 200:
             status = response.status_code if response.status_code >= 400 else 502
@@ -894,7 +894,7 @@ class ComparisonRunner:
             try:
                 data = response.json()
                 if self.server.get("decisions_url"):
-                    data = decisions_to_systemone(data, {**systemone_media(body), "model": self.model_name})
+                    data = decisions_to_systemone(data, {**body, "model": self.model_name})
                 data = comparison_response(data, body, self.model_name)
                 response = httpx.Response(200, json=data)
             except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError):

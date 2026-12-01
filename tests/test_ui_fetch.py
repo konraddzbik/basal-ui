@@ -1,5 +1,6 @@
 import asyncio
 import io
+import json
 import socket
 import sys
 
@@ -9,6 +10,24 @@ from fastapi.testclient import TestClient
 from basal_ui import fetch
 from basal_ui.app import create_app
 from tests.test_ui_app import HW, make_fleet
+
+
+def manager_with_worker_stdout(monkeypatch, stdout, worker_module="basal_ui.fetch"):
+    class Process:
+        returncode = 0
+        stdin = stdout = stderr = None
+
+        async def communicate(self, *_args):
+            return stdout, b""
+
+        async def wait(self):
+            return self.returncode
+
+    async def spawn(*_args, **_kwargs):
+        return Process()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    return fetch.FetchManager(worker_module)
 
 
 @pytest.mark.parametrize(
@@ -441,29 +460,81 @@ def test_worker_capacity_refuses_before_starting_another_worker(monkeypatch):
             await manager.close()
         assert all(task.done() for task in tasks)
 
-    asyncio.run(exercise())
-
 
 def test_malformed_worker_json_is_a_structured_fetch_error(monkeypatch):
-    class Process:
-        returncode = 0
-
-        async def communicate(self, *_args):
-            return b'{"result":', b""
-
     async def exercise():
-        async def spawn(*_args, **_kwargs):
-            return Process()
+        manager = manager_with_worker_stdout(monkeypatch, b'{"result":')
 
         class Request:
             async def is_disconnected(self):
                 return False
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-        manager = fetch.FetchManager()
         with pytest.raises(fetch.FetchError) as error:
             await manager.run("https://example.com", Request())
-        assert error.value.code == "fetch_failed"
+        assert (error.value.code, error.value.status) == ("fetch_failed", 502)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("stdout", [b"{}", b'{"result":null}', b'{"result":{}}'])
+def test_fetch_worker_result_shape_errors_are_typed(monkeypatch, stdout):
+    async def exercise():
+        manager = manager_with_worker_stdout(monkeypatch, stdout)
+
+        class Request:
+            async def is_disconnected(self):
+                return False
+
+        with pytest.raises(fetch.FetchError) as error:
+            await manager.run("https://example.com", Request())
+        assert (error.value.code, error.value.status) == ("fetch_failed", 502)
+
+    asyncio.run(exercise())
+
+
+def test_preset_import_worker_result_without_state_is_typed(monkeypatch):
+    async def exercise():
+        manager = manager_with_worker_stdout(monkeypatch, b'{"result":{}}', "basal_ui.preset_fetch")
+
+        class Request:
+            async def is_disconnected(self):
+                return False
+
+        with pytest.raises(fetch.FetchError) as error:
+            await manager.run("https://example.com", Request())
+        assert (error.value.code, error.value.status) == ("fetch_failed", 502)
+
+    asyncio.run(exercise())
+
+
+def test_worker_error_envelope_requires_typed_status(monkeypatch):
+    async def exercise():
+        output = json.dumps({"error": "invalid", "code": "fetch_failed", "status": "502"}).encode()
+        manager = manager_with_worker_stdout(monkeypatch, output)
+
+        class Request:
+            async def is_disconnected(self):
+                return False
+
+        with pytest.raises(fetch.FetchError) as error:
+            await manager.run("https://example.com", Request())
+        assert (error.value.code, error.value.status) == ("fetch_failed", 502)
+
+    asyncio.run(exercise())
+
+
+def test_deeply_nested_worker_json_is_a_typed_fetch_error(monkeypatch):
+    async def exercise():
+        stdout = b"[" * 10_000 + b"0" + b"]" * 10_000
+        manager = manager_with_worker_stdout(monkeypatch, stdout)
+
+        class Request:
+            async def is_disconnected(self):
+                return False
+
+        with pytest.raises(fetch.FetchError) as error:
+            await manager.run("https://example.com", Request())
+        assert (error.value.code, error.value.status) == ("fetch_failed", 502)
 
     asyncio.run(exercise())
 
@@ -474,6 +545,10 @@ def test_pending_worker_exchange_is_cancelled_after_early_exit(monkeypatch):
 
         class Process:
             returncode = 1
+            stdin = stdout = stderr = None
+
+            async def wait(self):
+                return self.returncode
 
             async def communicate(self, *_args):
                 exchange_started.set()
@@ -498,3 +573,88 @@ def test_pending_worker_exchange_is_cancelled_after_early_exit(monkeypatch):
         assert exchange_cancelled.is_set()
 
     asyncio.run(exercise())
+
+
+def test_cancelled_worker_with_backpressured_stdout_is_reaped(monkeypatch, tmp_path):
+    async def exercise():
+        original_spawn = asyncio.create_subprocess_exec
+        ready = tmp_path / "stdout-backpressured"
+        script = (
+            "import os, signal, sys\n"
+            "os.set_blocking(1, False)\n"
+            "while True:\n"
+            "    try:\n"
+            "        os.write(1, b'x' * 65536)\n"
+            "    except BlockingIOError:\n"
+            "        open(sys.argv[1], 'w').close()\n"
+            "        signal.pause()\n"
+        )
+        children = []
+
+        class Process:
+            def __init__(self, process):
+                self.process = process
+                self.stdin, self.stdout, self.stderr = process.stdin, process.stdout, process.stderr
+
+            @property
+            def returncode(self):
+                return self.process.returncode
+
+            async def communicate(self, data):
+                self.stdin.write(data)
+                await self.stdin.drain()
+                self.stdin.close()
+                await self.stdout.read(1)
+                await asyncio.Future()
+
+            def kill(self):
+                self.process.kill()
+
+            async def wait(self):
+                return await self.process.wait()
+
+        async def spawn(*_args, **kwargs):
+            process = await original_spawn(sys.executable, "-c", script, str(ready), **kwargs)
+            wrapped = Process(process)
+            children.append(wrapped)
+            return wrapped
+
+        class Request:
+            async def is_disconnected(self):
+                return ready.exists()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        manager = fetch.FetchManager(timeout=8)
+        task = asyncio.create_task(manager.run("https://example.com", Request()))
+        done, _ = await asyncio.wait({task}, timeout=5)
+        cleaned_in_time = bool(done)
+        if not done:
+            process = children[0]
+            process.kill()
+            await process.stdout.read()
+            await process.wait()
+            await asyncio.gather(task, return_exceptions=True)
+        assert cleaned_in_time
+        with pytest.raises(fetch.FetchError) as error:
+            await task
+        assert error.value.code == "fetch_cancelled"
+
+    asyncio.run(exercise())
+
+
+def test_preset_import_route_returns_typed_error_for_missing_worker_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    manager = manager_with_worker_stdout(monkeypatch, b'{"result":{}}', "basal_ui.preset_fetch")
+    fleet = make_fleet(tmp_path)
+    app = create_app(
+        catalog_fn=lambda **_: ([], "hub"),
+        hardware_fn=lambda: HW,
+        fleet=fleet,
+        stats=fleet.stats,
+        history=fleet.history,
+        preset_fetch_manager=manager,
+    )
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.post("/api/presets/import-url", json={"url": "https://example.com/presets.json"})
+    assert response.status_code == 502
+    assert response.json()["code"] == "fetch_failed"

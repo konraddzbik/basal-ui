@@ -108,8 +108,8 @@ def _decoded_size(encoded, status, what):
     return size
 
 
-def _data_url(value, status=400, expected_type=None):
-    """(mime, base64 payload, decoded size) of a data URL; remote URLs are refused."""
+def _data_url(value, expected_type, status=400):
+    """(mime, base64 payload, decoded size) of a data URL with the expected MIME type; remote URLs are refused."""
     if not isinstance(value, str):
         raise ValueError((status, "media URL must be a data URL", "INVALID_REQUEST"))
     if value.startswith(("http://", "https://")):
@@ -118,8 +118,8 @@ def _data_url(value, status=400, expected_type=None):
     if not match:
         raise ValueError((status, "media must be a base64 data URL", "INVALID_REQUEST"))
     mime, data = match.group(1), match.group(2)
-    if expected_type is not None and not mime.startswith(f"{expected_type}/"):
-        raise ValueError((status, f"media data URL must have {expected_type} MIME type", "INVALID_REQUEST"))
+    if not mime.lower().startswith(f"{expected_type}/"):
+        raise ValueError((422, f"media data URL must have {expected_type} MIME type", "INVALID_REQUEST"))
     return mime, data, _decoded_size(data, status, "media data URL")
 
 
@@ -146,13 +146,13 @@ def systemone_media(body):
             raise ValueError((422, "invalid media item", "INVALID_REQUEST"))
         value = item["data"]
         if value.startswith("data:"):
-            _data_url(value, 422, item["type"])
+            _data_url(value, item["type"], 422)
         else:
             _decoded_size(value, 422, "media data")
     for field, kind, values in (("images", "image", image_values), ("audio", "audio", audio_values)):
         out.pop(field, None)
         for value in values:
-            _, data, _ = _data_url(value, 422, kind)
+            _, data, _ = _data_url(value, kind, 422)
             media.append({"type": kind, "data": data})
     if media:
         out["media"] = media
@@ -214,7 +214,7 @@ def decision_body(body):
                 if part.get("type") == "input_text" and isinstance(part.get("text"), str):
                     texts.append(part["text"])
                 elif part.get("type") == "input_image":
-                    _, data, size = _data_url(part.get("image_url"), 400)
+                    _, data, size = _data_url(part.get("image_url"), "image")
                     if size > 20 * 1024 * 1024:
                         raise ValueError((400, "media item exceeds 20 MiB", "INVALID_REQUEST"))
                     media.append({"type": "image", "data": data})
