@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from basal_ui import settings
+from basal_ui import settings, storage
 from tests.e2e import test_pages
 
 browser = test_pages.browser  # pytest fixture shared with test_pages
@@ -517,7 +517,7 @@ def test_calibration_tracks_real_saved_and_active_layout(page, ui, text_model):
             # Preserve the session's original auto-load ordering and entries for other models.
             with patch.dict(os.environ, {"BASAL_UI_CONFIG": str(ui.settings)}):
 
-                @settings._locked
+                @storage.locked
                 def restore_remembered():
                     current = settings.load()
                     if "last_models" in original:
@@ -647,7 +647,7 @@ def test_refit_button_works_when_saved_snapshot_is_unavailable(page, ui, text_mo
             finally:
                 with patch.dict(os.environ, {"BASAL_UI_CONFIG": str(ui.settings)}):
 
-                    @settings._locked
+                    @storage.locked
                     def restore_remembered():
                         current = settings.load()
                         if "last_models" in original:
@@ -701,7 +701,7 @@ def test_calibration_transition_restores_session_on_failure(page, ui, text_model
         ui.unload(model)
         with patch.dict(os.environ, {"BASAL_UI_CONFIG": str(ui.settings)}):
 
-            @settings._locked
+            @storage.locked
             def restore_remembered():
                 current = settings.load()
                 if "last_models" in before:

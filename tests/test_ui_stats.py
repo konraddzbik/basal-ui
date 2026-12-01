@@ -168,9 +168,9 @@ def test_collection_started_moves_back_to_earlier_flushed_decision(tmp_path, mon
 
 
 def test_record_during_reset_remains_in_delta_and_is_not_lost(stats, monkeypatch):
-    from basal_ui import settings
+    from basal_ui import storage
 
-    write = settings._write_private
+    write = storage.write_private
     started = threading.Event()
     workers = []
 
@@ -187,7 +187,7 @@ def test_record_during_reset_remains_in_delta_and_is_not_lost(stats, monkeypatch
             assert started.wait(1)
         write(path, text)
 
-    monkeypatch.setattr(settings, "_write_private", record_before_persist)
+    monkeypatch.setattr(storage, "write_private", record_before_persist)
     stats.reset()
     workers[0].join(timeout=1)
     assert not workers[0].is_alive()
@@ -436,7 +436,7 @@ def test_history_reads_apply_aging_without_a_new_decision(stats, monkeypatch):
 
 
 def test_failed_flush_rolls_up_traffic_backlog(stats, monkeypatch):
-    from basal_ui import settings
+    from basal_ui import storage
 
     now = [1000.0]
     monkeypatch.setattr("basal_ui.stats.time.time", lambda: now[0])
@@ -446,7 +446,7 @@ def test_failed_flush_rolls_up_traffic_backlog(stats, monkeypatch):
         raise OSError("disk full")
 
     with monkeypatch.context() as patch:
-        patch.setattr(settings, "_write_private", fail_write)
+        patch.setattr(storage, "write_private", fail_write)
         for _ in range(8):
             stats.record("m", {"usage": {"input_tokens": 1}}, 1)
             with pytest.raises(OSError, match="disk full"):
@@ -469,19 +469,19 @@ def test_traffic_history_reuses_its_decoded_snapshot(stats, monkeypatch):
 
 
 def test_close_waits_for_its_final_flusher_write(tmp_path, monkeypatch):
-    from basal_ui import settings
+    from basal_ui import storage
 
     monkeypatch.setattr("basal_ui.stats.FLUSH_S", 100)
     monkeypatch.setattr("basal_ui.stats.CLOSE_TIMEOUT_S", 2)
     started, release, closed = (threading.Event() for _ in range(3))
-    write = settings._write_private
+    write = storage.write_private
 
     def blocked_write(path, text):
         started.set()
         assert release.wait(3)
         write(path, text)
 
-    monkeypatch.setattr(settings, "_write_private", blocked_write)
+    monkeypatch.setattr(storage, "write_private", blocked_write)
     stats = Stats(tmp_path / "stats.json")
     stats.record("m", {"usage": {"input_tokens": 1}}, 1)
     closer = threading.Thread(target=lambda: (stats.close(), closed.set()))
@@ -499,19 +499,19 @@ def test_close_waits_for_its_final_flusher_write(tmp_path, monkeypatch):
 
 
 def test_close_reports_a_timed_out_flusher_and_can_be_retried(tmp_path, monkeypatch):
-    from basal_ui import settings
+    from basal_ui import storage
 
     monkeypatch.setattr("basal_ui.stats.FLUSH_S", 100)
     monkeypatch.setattr("basal_ui.stats.CLOSE_TIMEOUT_S", 0.01)
     started, release = threading.Event(), threading.Event()
-    write = settings._write_private
+    write = storage.write_private
 
     def blocked_write(path, text):
         started.set()
         assert release.wait(3)
         write(path, text)
 
-    monkeypatch.setattr(settings, "_write_private", blocked_write)
+    monkeypatch.setattr(storage, "write_private", blocked_write)
     stats = Stats(tmp_path / "stats.json")
     stats.record("m", {"answers": {}}, 1)
     try:
@@ -639,14 +639,14 @@ def test_directory_fsync_failure_does_not_replay_published_stats(tmp_path, monke
 
 
 def test_failed_flush_compaction_preserves_traffic_generation(stats, monkeypatch):
-    from basal_ui import settings
+    from basal_ui import storage
 
     now = [1.0]
     monkeypatch.setattr("basal_ui.stats.time.time", lambda: now[0])
     stats.record("m", {"answers": {}}, 1, endpoint="/decide")
     now[0] = 100000.0
     with monkeypatch.context() as patch:
-        patch.setattr(settings, "_write_private", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
+        patch.setattr(storage, "write_private", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
         with pytest.raises(OSError, match="disk full"):
             stats.flush()
 
