@@ -2909,8 +2909,8 @@ def test_attached_removal_waits_for_jobs_and_retains_corrupt_directory(tmp_path,
 
 
 def test_attached_directory_cleanup_does_not_block_status_requests(tmp_path, monkeypatch):
-    from basal_ui import app as app_module
     from basal_ui import engine
+    from basal_ui.routes import models as models_routes
 
     models = tmp_path / "models"
     settings.set_models_dir(str(models))
@@ -2934,7 +2934,7 @@ def test_attached_directory_cleanup_does_not_block_status_requests(tmp_path, mon
     monkeypatch.setattr(engine, "feature", lambda name: name == "attach")
     app, fleet = app_for(tmp_path, [MINI])
     entered, release, status_done = threading.Event(), threading.Event(), threading.Event()
-    real_rmtree = app_module.shutil.rmtree
+    real_rmtree = models_routes.shutil.rmtree
     responses = []
 
     def held_rmtree(path):
@@ -2942,7 +2942,7 @@ def test_attached_directory_cleanup_does_not_block_status_requests(tmp_path, mon
         assert release.wait(5)
         return real_rmtree(path)
 
-    monkeypatch.setattr(app_module.shutil, "rmtree", held_rmtree)
+    monkeypatch.setattr(models_routes.shutil, "rmtree", held_rmtree)
     deleting = status = None
     try:
         with TestClient(app, base_url="http://127.0.0.1") as client:
@@ -3327,8 +3327,8 @@ def test_attached_certification_requires_active_matching_thresholds(tmp_path, mo
 
 
 def test_attached_partial_cleanup_reports_retained_staging(tmp_path, monkeypatch):
-    from basal_ui import app as app_module
     from basal_ui import engine
+    from basal_ui.routes import models as models_routes
 
     settings.set_models_dir(str(tmp_path / "models"))
     model = "attached/qwen-qwen3-4b"
@@ -3353,7 +3353,7 @@ def test_attached_partial_cleanup_reports_retained_staging(tmp_path, monkeypatch
         }
     )
     monkeypatch.setattr(engine, "feature", lambda name: name == "attach")
-    real_rmtree = app_module.shutil.rmtree
+    real_rmtree = models_routes.shutil.rmtree
 
     def fail_after_partial(path, *args, **kwargs):
         path = Path(path)
@@ -3363,7 +3363,7 @@ def test_attached_partial_cleanup_reports_retained_staging(tmp_path, monkeypatch
             raise OSError("cleanup failed")
         return real_rmtree(path, *args, **kwargs)
 
-    monkeypatch.setattr(app_module.shutil, "rmtree", fail_after_partial)
+    monkeypatch.setattr(models_routes.shutil, "rmtree", fail_after_partial)
     app, fleet = app_for(tmp_path, [MINI])
     with TestClient(app, base_url="http://127.0.0.1") as client:
         response = client.delete(f"/api/attach/{model}")
