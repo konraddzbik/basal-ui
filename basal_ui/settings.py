@@ -1128,7 +1128,13 @@ def append_schedule_run(row: dict, spec: dict, checkpoint: bool = False) -> None
         states = data.setdefault("schedule_state", {})
         state = states.setdefault(spec["id"], {})
         scan = state.get("scan")
-        if live == spec and isinstance(scan, dict) and scan.get("spec") == spec and matched in scan.get("items", []):
+        if (
+            live == spec
+            and isinstance(scan, dict)
+            and scan.get("spec") == spec
+            and matched in scan.get("items", [])
+            and not row.get("cancelled")
+        ):
             scan["items"].remove(matched)
         if checkpoint:
             state.setdefault("processed", {})[row["file"]] = [row["size"], row["mtime"]]

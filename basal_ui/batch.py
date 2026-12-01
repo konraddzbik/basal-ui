@@ -24,6 +24,13 @@ PREFLIGHT_TIMEOUT_S = 5
 DELIVERY_TIMEOUT_S = 5
 
 
+def parse_json_line(line):
+    def reject_constant(value):
+        raise ValueError(f"invalid JSON constant {value}")
+
+    return json.loads(line, parse_constant=reject_constant)
+
+
 def default_output(input_path) -> Path:
     path = Path(input_path)
     return path.with_name(f"{path.stem}.answers.jsonl")
@@ -595,8 +602,8 @@ def rows(output_path, offset=0, limit=100) -> dict:
                 if not line.strip():
                     continue
                 try:
-                    value = json.loads(line)
-                except json.JSONDecodeError as exc:
+                    value = parse_json_line(line)
+                except ValueError as exc:
                     raise ValueError(f"invalid Batch output at line {number}: {exc}") from exc
                 if not isinstance(value, dict):
                     raise ValueError(f"invalid Batch output at line {number}: expected an object")

@@ -988,6 +988,7 @@ class Fleet:
         self.inflight: dict[object, tuple[str, str, float]] = {}  # each request being answered: (model, source, start)
         self.stopping = False
         self.temporary: dict[str, Runner] = {}  # private children of jobs (basal-calibrate's uncalibrated server)
+        self.reservation_tokens: dict[str, object] = {}
         self.reserved: dict[str, int] = {}  # memory of models a job loads into basal-ui's own process
         self._lan_ip = None
         self.retiring: dict[Runner, int | None] = {}  # unloaded runners whose child is still being terminated
@@ -1241,9 +1242,9 @@ class Fleet:
             with self.lock:
                 self.retiring.pop(runner, None)
 
-    def reserve(self, kind, needed):
+    def reserve(self, kind, needed, owner=None):
         """Count `needed` bytes for a job that loads a model into basal-ui's own process (RuntimeError over the
-        budget); release(kind) frees them."""
+        budget); release(kind) frees them. An optional owner makes release conditional on the same reservation."""
         with self.lock:
             self._check_addon_maintenance()
             self._check_finetune_delete()
@@ -1251,10 +1252,16 @@ class Fleet:
                 raise RuntimeError(f"a {kind} job already holds memory")
             self.check_budget(needed)
             self.reserved[kind] = needed or 0
+            if owner is not None:
+                self.reservation_tokens[kind] = owner
 
-    def release(self, kind):
+    def release(self, kind, owner=None):
         with self.lock:
+            if owner is not None and self.reservation_tokens.get(kind) is not owner:
+                return False
             self.reserved.pop(kind, None)
+            self.reservation_tokens.pop(kind, None)
+            return True
 
     def load(self, assessment, media=False, options=None, _reservation=None, **runner_options):
         """_reservation: the memory restart() reserved; that restart also holds the model in maintenance."""

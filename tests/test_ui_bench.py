@@ -595,8 +595,8 @@ def test_cancelled_benchmark_drains_concurrent_requests_before_client_close(tmp_
             )
         )
         await fleet.started.wait()
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
+        job.request_cancel()
+        with pytest.raises(Cancelled):
             await task
         assert fleet.closed_on_cancel == [False, False]
 

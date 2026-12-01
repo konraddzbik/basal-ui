@@ -210,7 +210,7 @@ class Schedules:
             latest_slot = datetime.combine(current.date() - timedelta(days=1), slot_time).timestamp()
         if spec["catch_up"]:
             return (last is None and current.timestamp() >= today_slot) or (last is not None and last < latest_slot)
-        return today_slot <= current.timestamp() < today_slot + 5 * 60 and (last is None or last < today_slot)
+        return latest_slot <= current.timestamp() < latest_slot + 5 * 60 and (last is None or last < latest_slot)
 
     def _record(self, spec, row, checkpoint=False):
         try:
@@ -262,14 +262,16 @@ class Schedules:
             errors=result.get("errors", 0),
         )
         interrupted = state["phase"] == "cancelled"
-        if state["phase"] == "cancelled":
+        retry = row.get("_matched")
+        if interrupted:
             row["cancelled"] = "cancelled during shutdown" if job.cancel_reason == "shutdown" else "cancelled by user"
-            row.pop("_matched", None)
         elif state["phase"] not in ("done", "done_with_warnings"):
             row.update(error=state.get("error") or state["phase"], errors=1)
         elif row["errors"]:
             row["error"] = "one or more requests failed"
         self._record(spec, row, checkpoint=not interrupted)
+        if interrupted and retry and spec["id"] in self.pending:
+            self.pending[spec["id"]]["items"].insert(0, Path(retry))
         self.active = None
         return False
 
@@ -312,6 +314,10 @@ class Schedules:
                 return {"status": "queued"}
             self.settings.recover_schedule_publications()
             running = self._finish_active()
+            jobs = getattr(self.fleet, "jobs", None)
+            batch_job = jobs.get("batch") if jobs is not None else None
+            if batch_job is not None and batch_job.running and (self.active is None or self.active[2] is not batch_job):
+                running = True
             started = None
             outcome = "no_new_files"
             for spec in self.list():
@@ -546,6 +552,7 @@ class Schedules:
                             self.pending.pop(sid, None)
                             break
                         if "already running" in str(exc):
+                            running = True
                             outcome = "queued"
                             break
                         if "model changed during job preparation" in str(exc):
@@ -561,12 +568,10 @@ class Schedules:
                             {**row, "error": detail["detail"], "code": detail.get("code"), "errors": 1},
                             checkpoint=True,
                         )
-                        if sid not in self.pending:
-                            break
-                        queue.pop(0)
                         outcome = "failed"
                         if sid not in self.pending:
                             break
+                        queue.pop(0)
                         continue
                     queue.pop(0)
                     row["at"] = job.state()["started"]
@@ -578,11 +583,21 @@ class Schedules:
                     input_root = Path(spec["input_dir"]).resolve()
 
                     def prune_processed(state, input_root=input_root):
-                        state["processed"] = {
-                            path: signature
-                            for path, signature in state.get("processed", {}).items()
-                            if Path(path).parent == input_root and Path(path).is_file() and not Path(path).is_symlink()
-                        }
+                        processed = {}
+                        for path, signature in state.get("processed", {}).items():
+                            source = Path(path)
+                            if source.parent != input_root:
+                                processed[path] = signature
+                                continue
+                            try:
+                                source.lstat()
+                            except FileNotFoundError:
+                                continue
+                            except OSError:
+                                processed[path] = signature
+                            else:
+                                processed[path] = signature
+                        state["processed"] = processed
 
                     if not self.settings.update_schedule_state(sid, prune_processed, expected_spec=spec):
                         self.pending.pop(sid, None)

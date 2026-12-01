@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import threading
@@ -1222,7 +1223,7 @@ def test_refit_failed_or_cancelled_after_engine_write_does_not_publish(tmp_path,
     written, release = threading.Event(), threading.Event()
 
     def fit(argv):
-        Path(argv[argv.index("--out") + 1]).write_text(json.dumps(FITTED))
+        Path(argv[argv.index("--out") + 1]).write_text("partial JSON" if failure == "cancel" else json.dumps(FITTED))
         written.set()
         if failure == "strict":
             assert "--strict" in argv and "--reference" in argv
@@ -1326,6 +1327,67 @@ def test_calibration_capture_excludes_output_from_other_threads():
     writer.write("calibration output\n")
     assert writer.lines == ["calibration output"]
     assert logged == ["calibration output"]
+
+
+def test_calibration_stdout_and_stderr_forward_to_their_own_streams(monkeypatch):
+    stdout, stderr, logged = io.StringIO(), io.StringIO(), []
+    monkeypatch.setattr(calibration.sys, "stdout", stdout)
+    monkeypatch.setattr(calibration.sys, "stderr", stderr)
+    log = SimpleNamespace(append=logged.append)
+    writer = calibration._Lines(log)
+
+    def fit(_argv):
+        print("captured stdout")
+        print("captured stderr", file=calibration.sys.stderr)
+        out_thread = threading.Thread(target=lambda: print("server stdout", file=calibration.sys.stdout))
+        err_thread = threading.Thread(target=lambda: print("server stderr", file=calibration.sys.stderr))
+        out_thread.start()
+        err_thread.start()
+        out_thread.join()
+        err_thread.join()
+
+    monkeypatch.setattr(calibrate, "main", fit)
+    calibration._basal_calibrate(SimpleNamespace(log=log, check=lambda: None), [], writer)
+    assert writer.lines == ["captured stdout", "captured stderr"]
+    assert logged == writer.lines
+    assert stdout.getvalue() == "server stdout\n"
+    assert stderr.getvalue() == "server stderr\n"
+
+
+def test_import_oserror_cleans_only_its_reserved_report(tmp_path, monkeypatch):
+    source = tmp_path / "source.json"
+    source.write_text(json.dumps(FITTED))
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+
+    class Settings:
+        @staticmethod
+        def calibrations_dir(_model):
+            return model_dir
+
+    original_open = os.open
+
+    def fail_json_reservation(path, flags, mode=0o777):
+        if Path(path).suffix == ".json":
+            raise OSError(28, "disk full")
+        return original_open(path, flags, mode)
+
+    monkeypatch.setattr(calibration.os, "open", fail_json_reservation)
+    with pytest.raises(OSError, match="disk full"):
+        calibration.import_file("mini", Settings, source)
+    assert list(model_dir.iterdir()) == []
+
+
+def test_report_endpoint_rejects_non_regular_sidecar(tmp_path, monkeypatch):
+    _, app = make_app(tmp_path)
+    directory = settings.calibrations_dir("mini")
+    directory.mkdir(parents=True, exist_ok=True)
+    fitted = directory / "fit.json"
+    fitted.write_text(json.dumps(FITTED))
+    os.mkfifo(fitted.with_suffix(".report.txt"))
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.get("/api/calibrations/report", params={"id": "mini", "file": str(fitted)})
+    assert response.status_code == 404
 
 
 def test_calibration_summary_ignores_non_file_report_path(tmp_path):

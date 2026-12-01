@@ -24,39 +24,62 @@ READY_POLL_S = 0.5
 TARGETS = ("0.01", "0.05")
 
 
-class _Lines(io.TextIOBase):
-    """Capture calibration-thread output while forwarding unrelated server output."""
-
+class _Capture:
     def __init__(self, log):
         self.log, self.lines, self.buffer = log, [], ""
         self.thread = threading.get_ident()
         self.lock = threading.Lock()
+
+
+class _Lines(io.TextIOBase):
+    """Capture calibration-thread output while forwarding unrelated server output."""
+
+    def __init__(self, log, original=None, capture=None):
+        self.capture = capture or _Capture(log)
         self.original_stdout, self.original_stderr = sys.stdout, sys.stderr
+        self.original = original or self.original_stdout
+
+    @property
+    def lines(self):
+        return self.capture.lines
+
+    @lines.setter
+    def lines(self, value):
+        self.capture.lines = value
+
+    def for_stream(self, original):
+        return _Lines(self.capture.log, original, self.capture)
 
     def writable(self):
         return True
 
     def write(self, text):
-        if threading.get_ident() != self.thread:
-            self.original_stdout.write(text)
+        if threading.get_ident() != self.capture.thread:
+            self.original.write(text)
             return len(text)
-        with self.lock:
-            self.buffer += text
-            *done, self.buffer = self.buffer.split("\n")
+        with self.capture.lock:
+            self.capture.buffer += text
+            *done, self.capture.buffer = self.capture.buffer.split("\n")
             for line in done:
-                self.log.append(line)
-                self.lines.append(line)
+                self.capture.log.append(line)
+                self.capture.lines.append(line)
         return len(text)
 
     def flush(self):
-        if threading.get_ident() != self.thread:
-            self.original_stdout.flush()
+        if threading.get_ident() != self.capture.thread:
+            self.original.flush()
             return
-        with self.lock:
-            if self.buffer:
-                self.log.append(self.buffer)
-                self.lines.append(self.buffer)
-                self.buffer = ""
+        with self.capture.lock:
+            if self.capture.buffer:
+                self.capture.log.append(self.capture.buffer)
+                self.capture.lines.append(self.capture.buffer)
+                self.capture.buffer = ""
+
+
+def regular_report(path):
+    """Whether a calibration report path is a regular, non-symlink file."""
+    path = Path(path)
+    return path.is_file() and not path.is_symlink()
 
 
 def load(path) -> dict:
@@ -131,7 +154,7 @@ def summary(path, local_dir=None) -> dict:
     basal-serve warns at start-up)."""
     cal = json.loads(Path(path).read_text(encoding="utf-8"))
     report_path = Path(path).with_suffix(".report.txt")
-    has_report = report_path.is_file() and not report_path.is_symlink()
+    has_report = regular_report(report_path)
     warnings = report_warnings(report_path.read_text(encoding="utf-8")) if has_report else []
     out = {
         "warnings": warnings,
@@ -273,11 +296,11 @@ def import_file(model_id, settings_mod, source) -> Path:
         report_reserved = target_reserved = False
         try:
             report_fd = os.open(report_target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(report_fd)
             report_reserved = True
+            os.close(report_fd)
             fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(fd)
             target_reserved = True
+            os.close(fd)
             break
         except FileExistsError:
             if target_reserved:
@@ -285,10 +308,16 @@ def import_file(model_id, settings_mod, source) -> Path:
             if report_reserved:
                 report_target.unlink(missing_ok=True)
             target = unique_path(directory, target.stem)
+        except BaseException:
+            if target_reserved:
+                target.unlink(missing_ok=True)
+            if report_reserved:
+                report_target.unlink(missing_ok=True)
+            raise
     try:
         shutil.copyfile(source, target)
         report = source.with_suffix(".report.txt")
-        if report.is_file():
+        if regular_report(report):
             shutil.copyfile(report, report_target)
         else:
             report_target.unlink(missing_ok=True)
@@ -411,7 +440,10 @@ def _basal_calibrate(job, argv, writer):
     from basal import calibrate
 
     try:
-        with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
+        with (
+            contextlib.redirect_stdout(writer.for_stream(writer.original_stdout)),
+            contextlib.redirect_stderr(writer.for_stream(writer.original_stderr)),
+        ):
             calibrate.main(argv)
     except SystemExit as exc:
         if exc.code not in (None, 0):
@@ -562,6 +594,7 @@ def run_calibration(
                 output_file = Path(out_path)
                 previous = output_file.stat().st_mtime_ns if output_file.exists() else None
                 _basal_calibrate(job, row_argv, writer)
+                job.check()
                 if (
                     not advanced.get("report_only")
                     and output_file.exists()

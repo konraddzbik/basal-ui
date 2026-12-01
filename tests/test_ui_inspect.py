@@ -329,9 +329,19 @@ def test_unexpected_inspection_worker_failure_clears_state_and_reservation(clien
     assert client.fleet.reserved == {}
 
 
-def test_stopping_during_explain_returns_an_error_and_releases_inspection(client, monkeypatch):
-    entered, release = threading.Event(), threading.Event()
+def test_stopping_during_explain_returns_promptly_and_keeps_reservation_until_explain_drains(client, monkeypatch):
+    entered, release, response_returned, reservation_released, memory_freed = (threading.Event() for _ in range(5))
     responses = []
+    original_release = client.fleet.release
+
+    def observed_release(kind, owner=None):
+        result = original_release(kind, owner)
+        if kind == "inspect" and owner is not None and result:
+            reservation_released.set()
+        return result
+
+    monkeypatch.setattr(client.fleet, "release", observed_release)
+    monkeypatch.setattr(inspect.Inspector, "_free_engine_memory", staticmethod(memory_freed.set))
 
     class SlowExplain(StubExplainer):
         def explain(self, body):
@@ -342,17 +352,187 @@ def test_stopping_during_explain_returns_an_error_and_releases_inspection(client
     monkeypatch.setattr(inspect, "Explainer", SlowExplain)
     assert client.post("/api/inspect", json={"id": "mini"}).status_code == 202
     assert wait_ready(client)["state"] == "ready"
-    request = threading.Thread(
-        target=lambda: responses.append(client.post("/viz/api/explain", json={"state": "s", "questions": {}}))
-    )
-    request.start()
+    memory_freed.clear()
+
+    def request():
+        responses.append(client.post("/viz/api/explain", json={"state": "s", "questions": {}}))
+        response_returned.set()
+
+    request_thread = threading.Thread(target=request)
+    request_thread.start()
     try:
         assert entered.wait(3)
         assert client.delete("/api/inspect").json()["state"] == "idle"
+        assert response_returned.wait(3)
+        assert not memory_freed.is_set()
     finally:
         release.set()
-        request.join(5)
-    assert not request.is_alive()
-    assert responses[0].status_code >= 400
+        request_thread.join(5)
+    assert not request_thread.is_alive()
+    assert responses[0].status_code == 409
     assert "inspection session stopped" in responses[0].json()["error"]
+    assert memory_freed.wait(3)
+    assert reservation_released.wait(3)
     assert client.fleet.reserved == {}
+
+
+def test_concurrent_explain_requests_are_serialized(client, monkeypatch):
+    first_entered, second_started, release_first = threading.Event(), threading.Event(), threading.Event()
+    active_lock = threading.Lock()
+    active = maximum = 0
+
+    class SerializedExplain(StubExplainer):
+        def explain(self, body):
+            nonlocal active, maximum
+            with active_lock:
+                active += 1
+                maximum = max(maximum, active)
+            if body["state"] == "first":
+                first_entered.set()
+            try:
+                if body["state"] == "first":
+                    release_first.wait(5)
+            finally:
+                with active_lock:
+                    active -= 1
+            return super().explain(body)
+
+    monkeypatch.setattr(inspect, "Explainer", SerializedExplain)
+    assert client.post("/api/inspect", json={"id": "mini"}).status_code == 202
+    assert wait_ready(client)["state"] == "ready"
+    responses = []
+    first = threading.Thread(
+        target=lambda: responses.append(client.post("/viz/api/explain", json={"state": "first", "questions": {}}))
+    )
+
+    def second_request():
+        second_started.set()
+        responses.append(client.post("/viz/api/explain", json={"state": "second", "questions": {}}))
+
+    second = threading.Thread(target=second_request)
+    first.start()
+    try:
+        assert first_entered.wait(3)
+        second.start()
+        assert second_started.wait(3)
+        release_first.set()
+        first.join(5)
+        second.join(5)
+    finally:
+        release_first.set()
+        client.delete("/api/inspect")
+    assert not first.is_alive() and not second.is_alive()
+    assert len(responses) == 2 and all(response.status_code == 200 for response in responses)
+    assert maximum == 1
+
+
+def test_inspector_preserves_selected_calibration_in_ready_state(client, tmp_path):
+    directory = settings.calibrations_dir("mini")
+    directory.mkdir(parents=True)
+    selected = directory / "custom.json"
+    selected.write_text('{"thresholds": {}}')
+    assert client.post("/api/inspect", json={"id": "mini", "calibration": str(selected)}).status_code == 202
+    state = wait_ready(client)
+    assert state["calibration"] == str(selected)
+    client.delete("/api/inspect")
+
+
+def test_inspector_start_rejects_pre_submit_cancellation(monkeypatch):
+    monkeypatch.setattr(inspect, "Explainer", lambda *_: pytest.fail("must not construct a cancelled model"))
+    monkeypatch.setattr(inspect.Inspector, "_free_engine_memory", staticmethod(lambda: None))
+
+    async def scenario():
+        inspector = inspect.Inspector()
+        inspector.bind(asyncio.get_running_loop())
+        job = Job("inspect", BF16.id, BF16.id, LogBuffer())
+        job.request_cancel()
+        with pytest.raises(Cancelled):
+            inspector.start(job, BF16, "/unused", HW)
+        assert inspector.state()["state"] == "idle"
+
+    asyncio.run(scenario())
+
+
+def test_inspector_closes_startup_coroutine_when_loop_submission_fails(monkeypatch):
+    monkeypatch.setattr(inspect, "Explainer", StubExplainer)
+    monkeypatch.setattr(inspect.Inspector, "_free_engine_memory", staticmethod(lambda: None))
+    submitted = []
+
+    def fail_submission(coroutine, _loop):
+        submitted.append(coroutine)
+        raise RuntimeError("loop stopped")
+
+    monkeypatch.setattr(inspect.asyncio, "run_coroutine_threadsafe", fail_submission)
+
+    async def scenario():
+        inspector = inspect.Inspector()
+        inspector.bind(asyncio.get_running_loop())
+        job = Job("inspect", BF16.id, BF16.id, LogBuffer())
+        with pytest.raises(RuntimeError, match="loop stopped"):
+            inspector.start(job, BF16, "/unused", HW)
+        assert inspector.state()["state"] == "idle"
+
+    asyncio.run(scenario())
+    assert len(submitted) == 1 and submitted[0].cr_frame is None
+
+
+def test_stale_inspector_release_cannot_clear_replacement_reservation(client):
+    old_owner, replacement = object(), object()
+    entered, finish = threading.Event(), threading.Event()
+    fleet = client.fleet
+    fleet.reserve("inspect", 1, old_owner)
+
+    def stale_exit():
+        entered.set()
+        finish.wait(3)
+        fleet.release("inspect", old_owner)
+
+    callback = threading.Thread(target=stale_exit)
+    callback.start()
+    try:
+        assert entered.wait(3)
+        fleet.release("inspect", old_owner)
+        fleet.reserve("inspect", 2, replacement)
+        finish.set()
+        callback.join(3)
+        assert not callback.is_alive()
+        assert fleet.reserved["inspect"] == 2
+    finally:
+        finish.set()
+        callback.join(3)
+        fleet.release("inspect", replacement)
+
+
+def test_stopping_during_served_decision_interrupts_explain_request(client, monkeypatch):
+    entered, returned = threading.Event(), threading.Event()
+    responses = []
+
+    class SlowDecision(StubExplainer):
+        def __init__(self, args):
+            super().__init__(args)
+            self.srv.decide = self.decide
+
+        async def decide(self, body):
+            entered.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(inspect, "Explainer", SlowDecision)
+    assert client.post("/api/inspect", json={"id": "mini"}).status_code == 202
+    assert wait_ready(client)["state"] == "ready"
+
+    def request():
+        responses.append(client.post("/viz/api/explain", json={"state": "s", "questions": {}}))
+        returned.set()
+
+    thread = threading.Thread(target=request)
+    thread.start()
+    try:
+        assert entered.wait(3)
+        assert client.delete("/api/inspect").json()["state"] == "idle"
+        assert returned.wait(3)
+    finally:
+        thread.join(5)
+        client.delete("/api/inspect")
+    assert not thread.is_alive()
+    assert responses[0].status_code == 409
+    assert responses[0].json()["error"] == "inspection session stopped"

@@ -2420,8 +2420,11 @@ def create_app(
         variant = find_variant(id)
         if file not in {f["file"] for f in calibration.listing(variant.id, settings_mod)}:
             raise HTTPException(404, f"{file!r} is not one of the calibrations of {variant.id} in basal-ui")
+        report_path = Path(file).with_suffix(".report.txt")
+        if not calibration.regular_report(report_path):
+            raise HTTPException(404, f"no report for {file}")
         try:
-            report = Path(file).with_suffix(".report.txt").read_text(encoding="utf-8")
+            report = report_path.read_text(encoding="utf-8")
             try:
                 cal = calibration.load(file)
             except ValueError:
@@ -2475,25 +2478,31 @@ def create_app(
         if job is not None and job.running:
             raise HTTPException(409, "the inspector is loading a model")
         inspector.stop()
-        fleet.release("inspect")
+        reservation = object()
         try:
-            fleet.reserve("inspect", catalog.assess(variant, current).est_memory_bytes)
+            fleet.reserve("inspect", catalog.assess(variant, current).est_memory_bytes, reservation)
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
 
         def start(job):
             try:
                 return inspector.start(
-                    job, variant, local_dir, current, cal, orders, on_exit=lambda: fleet.release("inspect")
+                    job,
+                    variant,
+                    local_dir,
+                    current,
+                    cal,
+                    orders,
+                    on_exit=lambda: fleet.release("inspect", reservation),
                 )
             except BaseException:
-                fleet.release("inspect")
+                fleet.release("inspect", reservation)
                 raise
 
         try:
             return fleet.jobs.start("inspect", variant.id, variant.id, start)
         except RuntimeError as exc:
-            fleet.release("inspect")
+            fleet.release("inspect", reservation)
             raise HTTPException(409, str(exc)) from exc
 
     @app.delete("/api/inspect")
@@ -2501,7 +2510,6 @@ def create_app(
         fleet.jobs.cancel("inspect")
         inspector.stop()
         fleet.event("info", "inspector stopped")
-        fleet.release("inspect")
         return inspector.state()
 
     @app.get("/api/inspect")
