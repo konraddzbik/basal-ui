@@ -102,6 +102,31 @@ def test_connect_tabs_follow_roving_tab_keyboard_pattern(accessibility_page):
     assert page.evaluate("document.activeElement.dataset.connect") == "curl"
 
 
+def test_manager_layout_and_outline_actions_keep_shared_styles(accessibility_page):
+    styles = accessibility_page.evaluate("""() => {
+      const fixture = document.createElement('div');
+      fixture.innerHTML = '<div class="manager-fields"><label class="manager-field">Field <input type="text"></label><label><input id="calStrict" type="checkbox"></label></div><button class="outline-action" type="button">Action</button>';
+      document.body.append(fixture);
+      const read = selector => getComputedStyle(fixture.querySelector(selector));
+      const checkbox = read('#calStrict'), action = read('.outline-action');
+      const expected = ['--line', '--white', '--ink'].map(token => {
+        const swatch = document.createElement('span'); swatch.style.color = `var(${token})`; document.body.append(swatch);
+        const value = getComputedStyle(swatch).color; swatch.remove(); return value;
+      });
+      return {
+        managerFields: read('.manager-fields').display,
+        managerField: read('.manager-field').display,
+        checkbox: [checkbox.width, checkbox.height],
+        action: [action.display, action.gap, action.borderTopColor, action.backgroundColor, action.color],
+        expected
+      };
+    }""")
+    assert styles["managerFields"] == "grid"
+    assert styles["managerField"] == "grid"
+    assert styles["checkbox"] == ["16px", "16px"]
+    assert styles["action"] == ["inline-flex", "7px", *styles["expected"]]
+
+
 def test_theme_focus_ring_and_password_time_control_borders(accessibility_page):
     page = accessibility_page
     for theme, skin in (("light", "green"), ("dark", "green"), ("dark", "orange")):
@@ -132,11 +157,19 @@ def test_theme_focus_ring_and_password_time_control_borders(accessibility_page):
         }""")
         assert focus["visible"] and min(focus["ratios"]) >= 3
         borders = page.evaluate("""() => {
+          const color = value => { const node = document.createElement('span'); node.style.color = value; document.body.append(node); const resolved = getComputedStyle(node).color; node.remove(); return resolved.match(/[\\d.]+/g).slice(0, 3).map(Number); };
+          const lum = value => color(value).map(x => { x /= 255; return x <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4; }).reduce((sum, x, i) => sum + x * [.2126, .7152, .0722][i], 0);
+          const root = getComputedStyle(document.documentElement);
           const swatch = document.createElement('span'); swatch.style.color = 'var(--control-border)'; document.body.append(swatch);
           const border = getComputedStyle(swatch).color; swatch.remove();
-          return ['#mcp-token', '#scheduleDaily'].map(selector => getComputedStyle(document.querySelector(selector)).borderTopColor === border);
+          const surfaces = ['--paper', '--white'].map(token => root.getPropertyValue(token));
+          return ['#servePort', '#historySearch', '#mcp-url', '#mcp-token', '#scheduleDaily'].map(selector => {
+            const actual = getComputedStyle(document.querySelector(selector)).borderTopColor;
+            const ratio = (first, second) => { const a = lum(first), b = lum(second); return (Math.max(a, b) + .05) / (Math.min(a, b) + .05); };
+            return { selector, actual, border, ratios: surfaces.map(surface => ratio(actual, surface)) };
+          });
         }""")
-        assert all(borders)
+        assert all(result["actual"] == result["border"] and min(result["ratios"]) >= 3 for result in borders), borders
         page.emulate_media(forced_colors="active")
         page.locator("#mcp-url").focus()
         assert page.evaluate("getComputedStyle(document.activeElement).outlineColor !== 'rgba(0, 0, 0, 0)'")
@@ -250,3 +283,118 @@ def test_element_box_selection_and_deletion_keep_focus_and_pressed_state(accessi
     assert select.get_attribute("aria-pressed") == "true"
     page.locator(".element-label-row [data-delete]").click()
     assert page.evaluate("document.activeElement.matches('.elements-add')")
+
+
+def test_choice_editor_repeated_enter_keeps_moving_the_option(accessibility_page):
+    page = accessibility_page
+    page.evaluate("showView('playground')")
+    page.locator("#playgroundForm").evaluate("form => { form.disabled = false; }")
+    page.evaluate(
+        "addQuestion('repeat-move', {type: 'choice', instructions: '', criteria: {first: 'First', second: 'Second', third: 'Third'}})"
+    )
+    editor = page.locator(".choice-editor").last
+    move_down = editor.locator(".choice-editor-row").first.locator('[data-direction="1"]')
+    move_down.focus()
+    page.keyboard.press("Enter")
+    assert page.evaluate("document.activeElement.matches('.choice-editor-move[data-direction=\"1\"]')")
+    page.keyboard.press("Enter")
+    keys = editor.locator(".choice-editor-key").evaluate_all("(inputs) => inputs.map(input => input.value)")
+    assert keys == ["second", "third", "first"]
+    assert page.evaluate(
+        "document.activeElement.matches('.choice-editor-key') && document.activeElement.value === 'first'"
+    )
+
+
+def test_elements_canvas_selection_synchronizes_pressed_state_before_delete(accessibility_page):
+    page = accessibility_page
+    page.evaluate("showView('playground')")
+    page.evaluate("""() => {
+      const source = document.createElement('canvas');
+      source.width = source.height = 100;
+      const data = source.toDataURL('image/png');
+      selectedMedia = [{kind: 'image', file: new File([], 'test.png', {type: 'image/png'}), data}];
+      openElementsEditor(0);
+    }""")
+    page.locator(".elements-dialog canvas:not([hidden])").wait_for()
+    page.evaluate("""() => {
+      const canvas = document.querySelector('.elements-dialog canvas');
+      canvas.setPointerCapture = () => {};
+      const rect = canvas.getBoundingClientRect();
+      const event = (x, y, pointerId) => ({clientX: rect.left + x * rect.width, clientY: rect.top + y * rect.height, pointerId});
+      const draw = (x1, y1, x2, y2, pointerId) => {
+        canvas.onpointerdown(event(x1, y1, pointerId));
+        canvas.onpointermove(event(x2, y2, pointerId));
+        canvas.onpointerup(event(x2, y2, pointerId));
+      };
+      draw(.1, .1, .3, .3, 1);
+      draw(.6, .6, .8, .8, 2);
+    }""")
+    page.locator('[data-label="0"]').fill("box one")
+    page.locator('[data-label="1"]').fill("box two")
+    page.locator('[data-select="1"]').click()
+    page.evaluate("""() => {
+      const canvas = document.querySelector('.elements-dialog canvas'), rect = canvas.getBoundingClientRect();
+      canvas.setPointerCapture = () => {};
+      const event = {clientX: rect.left + .2 * rect.width, clientY: rect.top + .2 * rect.height, pointerId: 3};
+      canvas.onpointerdown(event);
+      canvas.onpointerup(event);
+    }""")
+    assert page.locator('[data-select="0"]').get_attribute("aria-pressed") == "true"
+    assert page.locator('[data-select="1"]').get_attribute("aria-pressed") == "false"
+    page.evaluate("""() => {
+      const dialog = document.querySelector('.elements-dialog');
+      dialog.dispatchEvent(new KeyboardEvent('keydown', {key: 'Delete', bubbles: true, cancelable: true}));
+    }""")
+    assert page.locator(".element-label-row [data-label]").count() == 1
+    assert page.locator('[data-label="0"]').input_value() == "box two"
+
+
+def test_backend_disclosure_follows_identity_when_filtering_and_reordering(accessibility_page):
+    page = accessibility_page
+    page.evaluate("""() => {
+      document.querySelector('#backends').hidden = false;
+      const backend = (id, name, compatible) => ({
+        id, name, compatible, status: 'not_installed', setup: {note: 'Install the backend', command: 'install'},
+        versions: {}, modes: [], models: [], documentation: 'https://example.test/docs'
+      });
+      backendInventory = {backends: [backend('mlx', 'MLX', false), backend('llama-cpp', 'llama.cpp', true)], tests: []};
+      renderBackends();
+      const cards = [...document.querySelectorAll('#backendInventory .backend-card')];
+      cards.find(card => card.querySelector('h3').textContent === 'llama.cpp').querySelector('details').open = true;
+    }""")
+    page.locator("#showUnavailableBackends").check()
+    states = page.evaluate("""() => {
+      const cards = [...document.querySelectorAll('#backendInventory .backend-card')];
+      const details = name => cards.find(card => card.querySelector('h3').textContent === name).querySelector('details');
+      return [details('llama.cpp').open, details('MLX').open];
+    }""")
+    assert states == [True, False]
+    page.evaluate("backendInventory.backends.reverse(); renderBackends()")
+    reordered = page.evaluate("""() => {
+      const cards = [...document.querySelectorAll('#backendInventory .backend-card')];
+      const details = name => cards.find(card => card.querySelector('h3').textContent === name).querySelector('details');
+      return [details('llama.cpp').open, details('MLX').open];
+    }""")
+    assert reordered == [True, False]
+
+
+def test_backend_same_shape_reorder_matches_setup_disclosures_by_id(accessibility_page):
+    page = accessibility_page
+    page.evaluate("""() => {
+      document.querySelector('#backends').hidden = false;
+      const backend = (id, name) => ({
+        id, name, compatible: true, status: 'not_installed', setup: {note: 'Install the backend', command: 'install'},
+        versions: {}, modes: [], models: [], documentation: 'https://example.test/docs'
+      });
+      backendInventory = {backends: [backend('llama-cpp', 'llama.cpp'), backend('mlx', 'MLX')], tests: []};
+      renderBackends();
+      document.querySelector('#backendInventory .backend-card details').open = true;
+      backendInventory.backends.reverse();
+      renderBackends();
+    }""")
+    states = page.evaluate("""() => {
+      const cards = [...document.querySelectorAll('#backendInventory .backend-card')];
+      const details = name => cards.find(card => card.querySelector('h3').textContent === name).querySelector('details');
+      return [details('llama.cpp').open, details('MLX').open];
+    }""")
+    assert states == [True, False]

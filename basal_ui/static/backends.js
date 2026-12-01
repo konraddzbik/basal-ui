@@ -2,9 +2,13 @@
 let backendInventory=null, testingBackend=null;
 let addonInventory=null, addonLogGeneration=null, addonLogAfter=0, addonLogLines=[];
 let addonInventoryMarkup=null, addonLogRequest=null, addonLogTerminalIdentity=null, addonLogTerminalPending=null;
+const disclosureKey=details=>details.getAttribute('data-backend-id')??details.getAttribute('data-addon-id');
 function sameBackendShape(current, next){
   if(current.nodeType!==next.nodeType)return false;
-  if(current.nodeType===Node.ELEMENT_NODE&&current.tagName!==next.tagName)return false;
+  if(current.nodeType===Node.ELEMENT_NODE){
+    if(current.tagName!==next.tagName)return false;
+    if(current.tagName==='DETAILS'&&disclosureKey(current)!==disclosureKey(next))return false;
+  }
   const left=current.childNodes,right=next.childNodes;
   return left.length===right.length&&[...left].every((node,index)=>sameBackendShape(node,right[index]));
 }
@@ -28,9 +32,9 @@ function replaceBackendMarkup(container, html){
   const active=container.contains(document.activeElement)?document.activeElement:null;
   const action=['data-addon-cancel','data-addon-install','data-backend-cancel','data-backend-restore'].find(name=>active?.hasAttribute(name));
   const value=action?active.getAttribute(action):null;
-  const openDetails=[...container.querySelectorAll('details')].map((details,index)=>details.open?index:-1).filter(index=>index>=0);
+  const openDetails=new Set([...container.querySelectorAll('details')].filter(details=>details.open).map(disclosureKey).filter(Boolean));
   container.innerHTML=html;
-  [...container.querySelectorAll('details')].forEach((details,index)=>{details.open=openDetails.includes(index);});
+  [...container.querySelectorAll('details')].forEach(details=>{const key=disclosureKey(details);if(key)details.open=openDetails.has(key);});
   if(active){
     const target=action&&value!==null?container.querySelector(`[${action}="${CSS.escape(value)}"]`):null;
     if(target)target.focus();
@@ -142,7 +146,7 @@ async function loadBackends(refresh=false){
 function renderBackends(){
   if(!backendInventory)return;
   const entries=backendInventory.backends.filter(b=>b.compatible||$('#showUnavailableBackends').checked);
-  replaceBackendMarkup($('#backendInventory'),entries.map(b=>{const reason=ts(b.reason,b.reason_code,b.reason_params),note=ts(b.setup.note,b.setup.note_code,b.setup.note_params),status=ts(backendStatus[b.status],b.status_code,b.status_params);return `<article class="backend-card"><div class="section-head"><h3>${esc(b.name)}</h3><span class="badge ${b.status==='installed'?'fit-fits':b.status==='needs_attention'?'fit-tight':'fit-unknown'}">${esc(status)}</span></div><p>${esc(reason)}</p><p class="muted">${Object.entries(b.versions).map(([p,v])=>`${esc(p)}: ${esc(v||t('not installed'))}`).join(' · ')}</p><div class="muted">${t('Engine modes (availability depends on model and machine)')}</div><div class="chips">${b.modes.map(m=>`<span class="chip">${esc(m)}</span>`).join('')}</div><details><summary>${t('Setup guidance')}</summary><p>${esc(note)}</p>${b.setup.command?`<pre>${esc(b.setup.command)}</pre><button type="button" data-backend-copy="${esc(b.id)}">${t('Copy setup command')}</button>`:''}<p><a href="${esc(b.documentation)}" target="_blank" rel="noopener">${t('Backend documentation')}</a></p></details><div class="controls"><button type="button" data-backend-models="${esc(b.id)}" ${b.models.length?'':'disabled'}>${tp(b.models.length,'View matching model ({n})','View matching models ({n})')}</button><button type="button" data-backend-test="${esc(b.id)}" ${b.status==='installed'&&b.models.some(m=>m.downloaded)?'':'disabled'}>${t('Test inference…')}</button></div>${b.compatible&&!b.models.some(m=>m.downloaded)?`<p class="muted">${t('Download a compatible model from Models before testing.')}</p>`:''}</article>`}).join(''));
+  replaceBackendMarkup($('#backendInventory'),entries.map(b=>{const reason=ts(b.reason,b.reason_code,b.reason_params),note=ts(b.setup.note,b.setup.note_code,b.setup.note_params),status=ts(backendStatus[b.status],b.status_code,b.status_params);return `<article class="backend-card"><div class="section-head"><h3>${esc(b.name)}</h3><span class="badge ${b.status==='installed'?'fit-fits':b.status==='needs_attention'?'fit-tight':'fit-unknown'}">${esc(status)}</span></div><p>${esc(reason)}</p><p class="muted">${Object.entries(b.versions).map(([p,v])=>`${esc(p)}: ${esc(v||t('not installed'))}`).join(' · ')}</p><div class="muted">${t('Engine modes (availability depends on model and machine)')}</div><div class="chips">${b.modes.map(m=>`<span class="chip">${esc(m)}</span>`).join('')}</div><details data-backend-id="${esc(b.id)}"><summary>${t('Setup guidance')}</summary><p>${esc(note)}</p>${b.setup.command?`<pre>${esc(b.setup.command)}</pre><button type="button" data-backend-copy="${esc(b.id)}">${t('Copy setup command')}</button>`:''}<p><a href="${esc(b.documentation)}" target="_blank" rel="noopener">${t('Backend documentation')}</a></p></details><div class="controls"><button type="button" data-backend-models="${esc(b.id)}" ${b.models.length?'':'disabled'}>${tp(b.models.length,'View matching model ({n})','View matching models ({n})')}</button><button type="button" data-backend-test="${esc(b.id)}" ${b.status==='installed'&&b.models.some(m=>m.downloaded)?'':'disabled'}>${t('Test inference…')}</button></div>${b.compatible&&!b.models.some(m=>m.downloaded)?`<p class="muted">${t('Download a compatible model from Models before testing.')}</p>`:''}</article>`}).join(''));
 }
 $('#refreshBackends').onclick=()=>loadBackends(true);
 $('#showUnavailableBackends').onchange=renderBackends;

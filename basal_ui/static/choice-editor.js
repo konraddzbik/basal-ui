@@ -152,8 +152,14 @@
       } else if (event.target.closest('.choice-editor-remove') && rowEl) {
         rows.splice(Number(rowEl.dataset.row), 1); render(Math.min(Number(rowEl.dataset.row), rows.length - 1)); syncSource();
       } else if (event.target.matches('.choice-editor-move') && rowEl) {
-        const index = Number(rowEl.dataset.row), next = index + Number(event.target.dataset.direction);
-        if (next >= 0 && next < rows.length) { [rows[index], rows[next]] = [rows[next], rows[index]]; render(next); syncSource(); }
+        const direction = Number(event.target.dataset.direction), index = Number(rowEl.dataset.row), next = index + direction;
+        if (next >= 0 && next < rows.length) {
+          [rows[index], rows[next]] = [rows[next], rows[index]];
+          render(next);
+          syncSource();
+          const moveButton = host.querySelectorAll('.choice-editor-row')[next]?.querySelector(`[data-direction="${direction}"]`);
+          (moveButton && !moveButton.disabled ? moveButton : host.querySelectorAll('.choice-editor-key')[next])?.focus();
+        }
       }
     });
     source.addEventListener('input', () => { if (!writingSource) syncFromSource(); });
