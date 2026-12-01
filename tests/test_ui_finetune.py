@@ -388,10 +388,11 @@ def test_http_returns_owned_report_and_rejects_wrong_base(tmp_path, monkeypatch)
 
 
 def test_attached_registry_discovery_preserves_missing_files_and_certification(tmp_path, monkeypatch):
+    import huggingface_hub
     from fastapi.testclient import TestClient
 
     from basal_ui import catalog
-    from tests.test_ui_app import app_for
+    from basal_ui.app import create_app
 
     monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
     models = settings.set_models_dir(str(tmp_path / "models"))
@@ -436,14 +437,32 @@ def test_attached_registry_discovery_preserves_missing_files_and_certification(t
         }
     ]
     settings.save(data)
-    app, _ = app_for(tmp_path, [MINI])
+    fleet = make_fleet(tmp_path)
+    app = create_app(
+        catalog_fn=lambda **kwargs: (catalog._cache_variants(kwargs["cache_dir"]), "cache"),
+        hardware_fn=lambda: HW,
+        fleet=fleet,
+        stats=fleet.stats,
+        history=fleet.history,
+    )
+    scan_cache_dir = huggingface_hub.scan_cache_dir
+    scan_calls = []
+
+    def scan_once(cache_dir):
+        scan_calls.append(cache_dir)
+        return scan_cache_dir(cache_dir)
+
+    monkeypatch.setattr(huggingface_hub, "scan_cache_dir", scan_once)
     with TestClient(app, base_url="http://127.0.0.1") as client:
         row = next(m for m in client.get("/api/models").json()["models"] if m["id"] == model_id)
+        assert len(scan_calls) == 1
         assert row["downloaded"] and row["uncalibrated"]
         if not engine.feature("attach"):
             assert not row["runnable"] and row["reason_code"] == "attach_unavailable"
         (output / names[0]).unlink()
+        scan_calls.clear()
         row = next(m for m in client.get("/api/models").json()["models"] if m["id"] == model_id)
+        assert len(scan_calls) == 1
         assert not row["downloaded"] and row["uncalibrated"]
         response = client.post("/api/load", json={"id": model_id})
         assert response.status_code in (400, 409)

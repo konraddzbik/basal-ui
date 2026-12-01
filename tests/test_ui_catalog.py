@@ -857,7 +857,7 @@ def test_weight_map_paths_cannot_escape_snapshot_even_when_target_exists(tmp_pat
     outside.write_bytes(b"external")
     name = "../outside.safetensors" if escape == "parent" else str(outside)
     (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": name}}))
-    assert catalog._cached_weight_paths(snapshot, "bf16") is None
+    assert catalog._cached_weight_paths(snapshot, "bf16", cache_root=tmp_path) is None
 
 
 def test_weight_map_allows_huggingface_blob_symlinks(tmp_path):
@@ -871,7 +871,7 @@ def test_weight_map_allows_huggingface_blob_symlinks(tmp_path):
     (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "model.safetensors"}}))
     (snapshot / "model.safetensors").symlink_to(blob)
 
-    assert catalog._cached_weight_paths(snapshot, "bf16") == [snapshot / "model.safetensors"]
+    assert catalog._cached_weight_paths(snapshot, "bf16", cache_root=tmp_path) == [snapshot / "model.safetensors"]
 
 
 def test_weight_map_allows_huggingface_shared_xet_blob_symlinks(tmp_path):
@@ -885,7 +885,7 @@ def test_weight_map_allows_huggingface_shared_xet_blob_symlinks(tmp_path):
     (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "model.safetensors"}}))
     (snapshot / "model.safetensors").symlink_to(shared_blob)
 
-    assert catalog._cached_weight_paths(snapshot, "bf16") == [snapshot / "model.safetensors"]
+    assert catalog._cached_weight_paths(snapshot, "bf16", cache_root=cache) == [snapshot / "model.safetensors"]
 
 
 def test_weight_map_rejects_external_symlink_targets(tmp_path):
@@ -897,7 +897,7 @@ def test_weight_map_rejects_external_symlink_targets(tmp_path):
     (snapshot / "weights.safetensors").symlink_to(outside)
     (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "weights.safetensors"}}))
 
-    assert catalog._cached_weight_paths(snapshot, "bf16") is None
+    assert catalog._cached_weight_paths(snapshot, "bf16", cache_root=cache) is None
 
 
 def test_weight_map_rejects_symlink_loops(tmp_path):
@@ -907,7 +907,79 @@ def test_weight_map_rejects_symlink_loops(tmp_path):
     loop.symlink_to(loop)
     (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": loop.name}}))
 
-    assert catalog._cached_weight_paths(snapshot, "bf16") is None
+    assert catalog._cached_weight_paths(snapshot, "bf16", cache_root=snapshot.parents[2]) is None
+
+
+def test_weight_map_rejects_refs_sidecar_blob(tmp_path):
+    cache = tmp_path / "cache"
+    snapshot = cache / "models--Remek--model" / "snapshots" / ("a" * 40)
+    blobs = snapshot.parents[1] / "blobs"
+    snapshot.mkdir(parents=True)
+    blobs.mkdir()
+    sidecar = blobs / (("b" * 64) + ".refs")
+    sidecar.write_bytes(b"not weights")
+    (snapshot / "model.safetensors").symlink_to(sidecar)
+    (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "model.safetensors"}}))
+
+    assert catalog._cached_weight_paths(snapshot, "bf16", cache_root=cache) is None
+
+
+def test_weight_map_rejects_symlinked_repo_blob_directory(tmp_path):
+    cache = tmp_path / "cache"
+    repo = cache / "models--Remek--model"
+    snapshot = repo / "snapshots" / ("a" * 40)
+    outside_blobs = tmp_path / "outside-blobs"
+    snapshot.mkdir(parents=True)
+    outside_blobs.mkdir()
+    blob = outside_blobs / ("b" * 64)
+    blob.write_bytes(b"weights")
+    (repo / "blobs").symlink_to(outside_blobs)
+    (snapshot / "model.safetensors").symlink_to(repo / "blobs" / blob.name)
+    (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "model.safetensors"}}))
+
+    assert catalog._cached_weight_paths(snapshot, "bf16", cache_root=cache) is None
+
+
+def test_attached_weight_paths_reject_shared_blob_outside_configured_cache(tmp_path):
+    cache = tmp_path / "cache"
+    output = cache / "attached" / "qwen-qwen3-4b"
+    output.mkdir(parents=True)
+    external_blob = tmp_path / "blobs" / "aa" / ("a" * 64)
+    external_blob.parent.mkdir(parents=True)
+    external_blob.write_bytes(b"weights")
+    names = [f"model-{i:05d}-of-00003.safetensors" for i in range(1, 4)]
+    index = json.dumps({"weight_map": dict(enumerate(names))})
+    (output / "basal.json").write_text(
+        json.dumps(
+            {
+                "prompt": 1,
+                "attached": {"base": "Qwen/Qwen3-4B", "revision": catalog.ATTACH_REVISION},
+                "readout": {"codes": "AB"},
+            }
+        )
+    )
+    (output / "CALIBRATION.json").write_text("{}")
+    (output / "config.json").write_text("{}")
+    (output / "tokenizer.json").write_text("{}")
+    (output / "model.safetensors.index.json").write_text(index)
+    for name in names:
+        (output / name).symlink_to(external_blob)
+    variant = Variant(
+        "attached/qwen-qwen3-4b",
+        "Qwen/Qwen3-4B",
+        "attached",
+        "4B",
+        "bf16",
+        "bf16",
+        None,
+        1,
+        False,
+        local_dir=str(output),
+        cache_revision=catalog.ATTACH_REVISION,
+        attached_format=1,
+    )
+
+    assert catalog.is_downloaded(variant, cache) is None
 
 
 def test_rocm_recommends_bf16_and_attached_delete_does_not_touch_hub_cache(tmp_path):

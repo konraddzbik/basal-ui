@@ -1890,11 +1890,15 @@ def test_attach_route_downloads_attaches_and_lists_the_local_variant(tmp_path, m
 
     models = tmp_path / "models"
     settings.set_models_dir(str(models))
-    snapshot = tmp_path / catalog.ATTACH_REVISION
-    snapshot.mkdir()
+    snapshot = models / "models--Qwen--Qwen3-4B" / "snapshots" / catalog.ATTACH_REVISION
+    snapshot.mkdir(parents=True)
     (snapshot / "config.json").write_text('{"num_parameters": 4000000000}')
-    target_weights = snapshot / "model.safetensors"
-    target_weights.write_bytes(b"weights")
+    names = [f"model-{i:05d}-of-00003.safetensors" for i in range(1, 4)]
+    index = json.dumps({"weight_map": dict(enumerate(names))})
+    (snapshot / "model.safetensors.index.json").write_text(index)
+    for name in names:
+        (snapshot / name).write_bytes(b"weights")
+    target_weights = snapshot / names[0]
     monkeypatch.setattr(engine, "feature", lambda name: name == "attach")
     monkeypatch.setattr(Fleet, "download", lambda self, variant: True)
     monkeypatch.setattr(catalog, "is_downloaded", lambda variant, *args, **kwargs: snapshot)
@@ -1904,9 +1908,21 @@ def test_attach_route_downloads_attaches_and_lists_the_local_variant(tmp_path, m
         assert argv[0] == snapshot and argv[-2:] == ["--format", "1"]
         out = Path(argv[argv.index("--out") + 1])
         out.mkdir(parents=True, exist_ok=True)
-        (out / "basal.json").write_text(json.dumps({"attached": {"base": "Qwen/Qwen3-4B", "revision": snapshot.name}}))
+        (out / "basal.json").write_text(
+            json.dumps(
+                {
+                    "prompt": 1,
+                    "readout": {"codes": "AB"},
+                    "attached": {"base": "Qwen/Qwen3-4B", "revision": snapshot.name},
+                }
+            )
+        )
+        (out / "CALIBRATION.json").write_text("{}")
+        (out / "tokenizer.json").write_text("{}")
+        (out / "model.safetensors.index.json").write_text(index)
         (out / "config.json").symlink_to(snapshot / "config.json")
-        (out / "model.safetensors").symlink_to(target_weights)
+        for name in names:
+            (out / name).symlink_to(snapshot / name)
 
     monkeypatch.setattr(jobs, "run_tool", fake_run_tool)
     app, fleet = app_for(tmp_path, [MINI])
@@ -1920,7 +1936,7 @@ def test_attach_route_downloads_attaches_and_lists_the_local_variant(tmp_path, m
         variant = next(item for item in client.get("/api/models").json()["models"] if item["family"] == "attached")
         assert variant["id"] == "attached/qwen-qwen3-4b"
         assert variant["local_dir"] == str(models / "attached" / "qwen-qwen3-4b")
-        assert variant["tier"] == "4.0B" and variant["weights_bytes"] == len(b"weights")
+        assert variant["tier"] == "4.0B" and variant["weights_bytes"] == 3 * len(b"weights")
         assert variant["downloaded"] and variant["uncalibrated"] and variant["attached"]
         assert variant["inspect_reason"] == "attached models cannot be inspected"
         assert not any(item["id"] == variant["id"] for item in client.get("/api/models").json()["suggestions"])

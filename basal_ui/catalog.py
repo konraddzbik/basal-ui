@@ -419,7 +419,7 @@ def _cache_variants(cache_dir: Path) -> list[Variant]:
         selected = None
         for rev in revisions:
             files = {f.file_path.relative_to(rev.snapshot_path).as_posix(): f.size_on_disk for f in rev.files}
-            weights = _cached_weight_paths(rev.snapshot_path, parse_repo(repo.repo_id)[2])
+            weights = _cached_weight_paths(rev.snapshot_path, parse_repo(repo.repo_id)[2], cache_root=cache_dir)
             if weights is not None:
                 selected = rev, files, weights
                 break
@@ -817,38 +817,27 @@ def _attached_weights_complete(path: Path) -> bool:
         return False
 
 
-def _attached_weight_sources(v: Variant, cache_dir: Path, trusted_source: Path | None) -> set[Path]:
+def _attached_weight_sources(v: Variant, cache_root: Path, trusted_source: Path | None) -> set[Path]:
     if trusted_source is None:
-        from huggingface_hub import scan_cache_dir
-        from huggingface_hub.errors import CacheNotFound
-
-        try:
-            cache = scan_cache_dir(cache_dir)
-        except (CacheNotFound, OSError, ValueError):
+        if not v.cache_revision:
             return set()
-        repo = next((repo for repo in cache.repos if repo.repo_type == "model" and repo.repo_id == v.repo), None)
-        trusted_source = (
-            next(
-                (revision.snapshot_path for revision in repo.revisions if revision.commit_hash == v.cache_revision),
-                None,
-            )
-            if repo
-            else None
-        )
-    if trusted_source is None:
+        trusted_source = cache_root / f"models--{v.repo.replace('/', '--')}" / "snapshots" / v.cache_revision
+    trusted_source = Path(trusted_source)
+    weights = _cached_weight_paths(trusted_source, v.port, cache_root=cache_root)
+    if not weights:
         return set()
-    paths = _cached_weight_paths(trusted_source, v.port)
-    return {path.resolve() for path in paths} if paths else set()
+    try:
+        return {trusted_source.resolve(), *(path.resolve() for path in weights)}
+    except (OSError, RuntimeError):
+        return set()
 
 
-def is_downloaded(
+def _validated_download(
     v: Variant,
     cache_dir: Path,
     revision: str | None = None,
-    *,
     trusted_weight_source: Path | None = None,
-) -> Path | None:
-    """The local snapshot directory if the weights and any required base metadata are cached."""
+) -> tuple[Path, list[Path]] | None:
     if v.local_dir is not None:
         path = Path(v.local_dir)
         if v.family == "attached" and (
@@ -873,9 +862,10 @@ def is_downloaded(
                 and (path / "config.json").is_file()
                 and (path / "tokenizer.json").is_file()
                 and weights
+                and all(weight.stat().st_size > 0 for weight in weights)
             )
-            return path if valid and all(weight.stat().st_size > 0 for weight in weights) else None
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return (path, weights) if valid else None
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
             return None
     from huggingface_hub import snapshot_download
 
@@ -886,77 +876,110 @@ def is_downloaded(
         path = Path(snapshot_download(v.repo, cache_dir=cache_dir, local_files_only=True, **kwargs))
     except Exception:  # noqa: BLE001 — an absent or partial snapshot is not downloaded
         return None
-    weights = _cached_weight_paths(path, v.port, v.gguf_file)
-    return (
-        path
-        if weights
-        and (v.family != "attached-base" or _attached_weights_complete(path))
-        and (not v.base_repo or base_dir(v, cache_dir) is not None)
-        else None
-    )
+    weights = _cached_weight_paths(path, v.port, v.gguf_file, cache_root=cache_dir)
+    if (
+        not weights
+        or (v.family == "attached-base" and not _attached_weights_complete(path))
+        or (v.base_repo and base_dir(v, cache_dir) is None)
+    ):
+        return None
+    return path, weights
+
+
+def is_downloaded(
+    v: Variant,
+    cache_dir: Path,
+    revision: str | None = None,
+    *,
+    trusted_weight_source: Path | None = None,
+) -> Path | None:
+    """The local snapshot directory if the weights and any required base metadata are cached."""
+    validated = _validated_download(v, cache_dir, revision, trusted_weight_source)
+    return validated[0] if validated else None
 
 
 def _variant_weight_paths(
-    v: Variant, path: Path, cache_dir: Path, trusted_weight_source: Path | None = None
+    v: Variant, path: Path, cache_root: Path, trusted_weight_source: Path | None = None
 ) -> list[Path] | None:
-    trusted_paths = _attached_weight_sources(v, cache_dir, trusted_weight_source) if v.family == "attached" else None
-    return _cached_weight_paths(path, v.port, v.gguf_file, trusted_paths=trusted_paths)
+    trusted_paths = _attached_weight_sources(v, cache_root, trusted_weight_source) if v.family == "attached" else ()
+    return _cached_weight_paths(path, v.port, v.gguf_file, cache_root=cache_root, trusted_paths=trusted_paths)
+
+
+def _contained_weight_path(candidate, snapshot_path, cache_root, trusted_paths=()) -> bool:
+    """Whether a file resolves inside its snapshot, its pinned Hub blobs, or an explicitly trusted base."""
+    try:
+        resolved = Path(candidate).resolve()
+        snapshot = Path(snapshot_path).resolve()
+        cache = Path(cache_root).resolve()
+        if not resolved.is_file():
+            return False
+        if resolved.is_relative_to(snapshot):
+            return True
+        for trusted in trusted_paths:
+            trusted = Path(trusted).resolve()
+            if resolved == trusted or (trusted.is_dir() and resolved.is_relative_to(trusted)):
+                return True
+        relative_snapshot = snapshot.relative_to(cache)
+        if (
+            len(relative_snapshot.parts) != 3
+            or not relative_snapshot.parts[0].startswith("models--")
+            or relative_snapshot.parts[1] != "snapshots"
+        ):
+            return False
+        repo_root = (cache / relative_snapshot.parts[0]).resolve()
+        if not repo_root.is_relative_to(cache):
+            return False
+        repo_blobs = cache / relative_snapshot.parts[0] / "blobs"
+        if repo_blobs.is_symlink():
+            return False
+        repo_blob_root = repo_blobs.resolve()
+        if repo_blob_root.is_relative_to(repo_root) and resolved.is_relative_to(repo_blob_root):
+            name = resolved.relative_to(repo_blob_root).parts
+            if len(name) == 1 and re.fullmatch(r"[0-9a-f]{64}", name[0]):
+                return True
+        shared_blob_root = (cache / "blobs").resolve()
+        if shared_blob_root.is_relative_to(cache) and resolved.is_relative_to(shared_blob_root):
+            parts = resolved.relative_to(shared_blob_root).parts
+            return len(parts) == 2 and re.fullmatch(r"[0-9a-f]{64}", parts[1]) is not None and parts[0] == parts[1][:2]
+        return False
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _cached_weight_paths(
-    path: Path, port: str, gguf_file: str | None = None, *, trusted_paths: set[Path] | None = None
+    path: Path,
+    port: str,
+    gguf_file: str | None = None,
+    *,
+    cache_root: Path,
+    trusted_paths=(),
 ) -> list[Path] | None:
-    """The complete weight files in one HF snapshot, or None when its index or files are incomplete."""
+    """Validated weight files in a snapshot, or None when its index or files are incomplete."""
     if gguf_file:
-        paths = [path / gguf_file]
+        relative = Path(gguf_file)
+        if relative.is_absolute() or ".." in relative.parts:
+            return None
+        paths = [path / relative]
     elif port == "GGUF":
         paths = list(path.glob("*.gguf"))
     elif (path / "model.safetensors.index.json").exists():
         try:
             index = json.loads((path / "model.safetensors.index.json").read_text(encoding="utf-8"))
             names = set(index["weight_map"].values())
-            root = path.resolve()
-            repo_root = path.parent.parent.resolve()
-            cache_root = path.parent.parent.parent.resolve()
-            repo_blob_root = (path.parent.parent / "blobs").resolve()
-            shared_blob_root = (cache_root / "blobs").resolve()
-            allow_repo_blobs = repo_root.is_relative_to(cache_root) and repo_blob_root.is_relative_to(repo_root)
-            allow_shared_blobs = shared_blob_root.is_relative_to(cache_root)
             if not names or any(
                 not isinstance(name, str)
                 or Path(name).is_absolute()
                 or ".." in Path(name).parts
-                or not (root / name).absolute().is_relative_to(root)
+                or not (path / name).absolute().is_relative_to(path.absolute())
                 for name in names
             ):
                 return None
             paths = [path / name for name in names]
-            for weight in paths:
-                resolved = weight.resolve()
-                if resolved.is_relative_to(root) or (trusted_paths is not None and resolved in trusted_paths):
-                    continue
-                repo_blob = (
-                    allow_repo_blobs
-                    and resolved.is_relative_to(repo_blob_root)
-                    and len(resolved.relative_to(repo_blob_root).parts) == 1
-                )
-                shared_relative = (
-                    resolved.relative_to(shared_blob_root)
-                    if allow_shared_blobs and resolved.is_relative_to(shared_blob_root)
-                    else None
-                )
-                shared_blob = (
-                    shared_relative is not None
-                    and len(shared_relative.parts) == 2
-                    and shared_relative.parts[0] == shared_relative.parts[1][:2]
-                )
-                if not repo_blob and not shared_blob:
-                    return None
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
     else:
         paths = [p for p in path.glob("*.safetensors") if not _optional(p.name)]
-    return paths if paths and all(p.is_file() for p in paths) else None
+    return paths if paths and all(_contained_weight_path(p, path, cache_root, trusted_paths) for p in paths) else None
 
 
 def download(v: Variant, cache_dir: Path, tqdm_class=None, revision: str | None = None) -> str:
@@ -977,13 +1000,11 @@ def download(v: Variant, cache_dir: Path, tqdm_class=None, revision: str | None 
 
 def downloaded_bytes(v: Variant, cache_dir: Path) -> int | None:
     """Bytes of the variant's weights in the selected cache, None if not downloaded."""
-    path = is_downloaded(v, cache_dir)
-    if path is None:
+    validated = _validated_download(v, cache_dir)
+    if validated is None:
         return None
-    if v.gguf_file:
-        return (path / v.gguf_file).stat().st_size
-    weights = _variant_weight_paths(v, path, cache_dir)
-    return sum(file.stat().st_size for file in weights) if weights else None
+    _path, weights = validated
+    return sum(weight.stat().st_size for weight in weights)
 
 
 def delete(v: Variant, cache_dir: Path) -> int:
