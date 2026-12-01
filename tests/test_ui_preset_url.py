@@ -103,7 +103,8 @@ def test_route_merge_and_failures(tmp_path, monkeypatch):
             }
         )
         before = settings.presets()
-        assert client.post("/api/presets/import-url", json={"url": "private"}).status_code == 400
+        rejected = client.post("/api/presets/import-url", json={"url": "private"})
+        assert rejected.status_code == 400 and rejected.json()["code"] == "preset_fetch_address_refused"
         manager.pack = {"load": []}
         assert client.post("/api/presets/import-url", json={"url": "valid"}).json()["code"] == "presets_invalid_pack"
         assert settings.presets() == before
@@ -120,7 +121,7 @@ def test_real_worker_refuses_loopback_before_mutation(tmp_path, monkeypatch):
         before = client.get("/api/presets").json()
         response = client.post("/api/presets/import-url", json={"url": "http://127.0.0.1/presets.json"})
         assert response.status_code == 400
-        assert response.json()["code"] == "fetch_address_refused"
+        assert response.json()["code"] == "preset_fetch_address_refused"
         assert client.get("/api/presets").json() == before
 
 
@@ -192,7 +193,7 @@ def test_url_pack_boundary_parity_and_persistence(tmp_path, monkeypatch):
         response.body += b" "
         assert len(response.body) == 1024 * 1024 + 1
         refused = client.post("/api/presets/import-url", json={"url": "http://example.com/pack"})
-        assert refused.status_code == 413 and refused.json()["code"] == "fetch_too_large"
+        assert refused.status_code == 413 and refused.json()["code"] == "preset_fetch_too_large"
         assert settings.load()["presets"] == saved
 
 
