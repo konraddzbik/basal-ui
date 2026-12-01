@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from basal_ui import history_media
 from basal_ui.history import History, make_record, replay_fields
 
 
@@ -76,14 +77,14 @@ def test_a_failed_write_leaves_memory_unchanged(tmp_path):
 
 
 def test_clear_write_failure_preserves_memory_and_disk(tmp_path, monkeypatch):
-    from basal_ui import settings
+    from basal_ui import storage
 
     path = tmp_path / "h.jsonl"
     history = History(path)
     history.append(record(state="kept"))
     before = path.read_text()
     memory = history.list()
-    monkeypatch.setattr(settings, "_write_private", lambda *_args: (_ for _ in ()).throw(OSError("read-only")))
+    monkeypatch.setattr(storage, "write_private", lambda *_args: (_ for _ in ()).throw(OSError("read-only")))
 
     with pytest.raises(OSError, match="read-only"):
         history.clear()
@@ -414,7 +415,7 @@ def test_short_audio_append_preserves_history(tmp_path, monkeypatch):
 
 
 def test_audio_write_failure_keeps_rows_and_does_not_claim_new_clip(tmp_path, monkeypatch):
-    from basal_ui import settings
+    from basal_ui import storage
 
     path = tmp_path / "h.jsonl"
     history = History(path)
@@ -428,7 +429,7 @@ def test_audio_write_failure_keeps_rows_and_does_not_claim_new_clip(tmp_path, mo
         history.append(new, body=body, keep_audio=True)
     assert path.read_text() == before and "_audio" not in new
     assert len(list(path.with_name(path.name + ".audio").iterdir())) == 1
-    monkeypatch.setattr(settings, "_write_private", lambda *_: (_ for _ in ()).throw(OSError("failed")))
+    monkeypatch.setattr(storage, "write_private", lambda *_: (_ for _ in ()).throw(OSError("failed")))
     with pytest.raises(OSError):
         history.clear()
     assert history.detail(row["id"], True)["replay_request"] == body
@@ -717,7 +718,7 @@ def test_in_place_blob_modification_does_not_lose_ownership(tmp_path):
 
 
 def test_full_budget_journal_failure_preserves_existing_audio(tmp_path, monkeypatch):
-    from basal_ui import history_audio, settings
+    from basal_ui import history_audio, storage
 
     monkeypatch.setattr(history_audio, "BUDGET", 14)
     history = History(tmp_path / "history.jsonl")
@@ -725,14 +726,14 @@ def test_full_budget_journal_failure_preserves_existing_audio(tmp_path, monkeypa
     old = make_record("m", "api", body, 200, {}, 1)
     history.append(old, body=body, keep_audio=True)
     before = history.path.read_bytes()
-    original_write = settings._write_private
+    original_write = storage.write_private
 
     def fail_journal(path, text):
         if str(path).endswith(".audio-pending.json"):
             raise OSError("journal failed")
         return original_write(path, text)
 
-    monkeypatch.setattr(settings, "_write_private", fail_journal)
+    monkeypatch.setattr(storage, "write_private", fail_journal)
     new = make_record("m", "api", body, 200, {}, 1)
     with pytest.raises(OSError):
         history.append(new, body=body, keep_audio=True)
@@ -832,14 +833,13 @@ def test_nested_audio_payload_is_saved_and_restored_on_replay(tmp_path, monkeypa
         "questions": [{"type": "predicate", "instructions": "Is this audio?"}],
     }
     nested_record = make_record("m", "api", nested, 200, {}, 1)
-    nested_path, nested_data = next(history_audio.audio_paths(nested))
+    nested_path, nested_data = next(history_media.audio_paths(nested))
     assert nested_record["request"]["media"][0]["data"] == "<80 bytes>"
-    assert [path for path, _ in history_audio.audio_paths(nested)] == [nested_path]
+    assert [path for path, _ in history_media.audio_paths(nested)] == [nested_path]
     target = nested_record["request"]
     for part in nested_path[:-1]:
         target = target[part]
     assert target[nested_path[-1]] == f"<{len(nested_data)} bytes>"
-    from basal_ui.history import _strip_media
 
     body = {
         "state": "s",
@@ -849,9 +849,9 @@ def test_nested_audio_payload_is_saved_and_restored_on_replay(tmp_path, monkeypa
     }
     expected = replay_fields(body)["replay_request"]
     row = make_record("m", "api", body, 200, {}, 1)
-    paths = list(history_audio.audio_paths(body))
+    paths = list(history_media.audio_paths(body))
     assert [path for path, _ in paths] == [("media", 0, "data")]
-    stripped = _strip_media(body, root=True)["media"][0]
+    stripped = history_media.strip_media(body)["media"][0]
     assert stripped["data"] == "<4 bytes>" and stripped["metadata"]["data"] == "not audio"
 
     history.append(row, body=body, keep_audio=True)
