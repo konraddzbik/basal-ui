@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import math
 import os
 import secrets
 import socket
@@ -22,6 +23,19 @@ from .jobs import run_tool
 
 PREFLIGHT_TIMEOUT_S = 5
 DELIVERY_TIMEOUT_S = 5
+
+
+def parse_json_line(line):
+    def reject_constant(value):
+        raise ValueError(f"invalid JSON constant {value}")
+
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(f"number is outside the supported range: {value}")
+        return number
+
+    return json.loads(line, parse_constant=reject_constant, parse_float=finite_float)
 
 
 def default_output(input_path) -> Path:
@@ -587,5 +601,22 @@ def run_scheduled(
 
 def rows(output_path, offset=0, limit=100) -> dict:
     """A page of a batch output file: {"rows", "total"}."""
-    lines = [line for line in Path(output_path).read_text(encoding="utf-8").splitlines() if line.strip()]
-    return {"rows": [json.loads(line) for line in lines[offset : offset + limit]], "total": len(lines)}
+    path = Path(output_path)
+    page, total = [], 0
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for number, line in enumerate(stream, 1):
+                if not line.strip():
+                    continue
+                try:
+                    value = parse_json_line(line)
+                except ValueError as exc:
+                    raise ValueError(f"invalid Batch output at line {number}: {exc}") from exc
+                if not isinstance(value, dict):
+                    raise ValueError(f"invalid Batch output at line {number}: expected an object")
+                if offset <= total < offset + limit:
+                    page.append(value)
+                total += 1
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"invalid Batch output: {exc}") from exc
+    return {"rows": page, "total": total}

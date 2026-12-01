@@ -452,8 +452,6 @@ def create_app(
         inspect_app(
             inspector.explainer,
             examples,
-            acquire_explainer=inspector.acquire_explainer,
-            release_explainer=inspector.release_explainer,
         ),
     )  # basal-viz for the Inspect view
 
@@ -2583,8 +2581,11 @@ def create_app(
         variant = find_variant(id)
         if file not in {f["file"] for f in calibration.listing(variant.id, settings_mod)}:
             raise HTTPException(404, f"{file!r} is not one of the calibrations of {variant.id} in basal-ui")
+        report_path = Path(file).with_suffix(".report.txt")
+        if not calibration.regular_report(report_path):
+            raise HTTPException(404, f"no report for {file}")
         try:
-            report = Path(file).with_suffix(".report.txt").read_text(encoding="utf-8")
+            report = report_path.read_text(encoding="utf-8")
             try:
                 cal = calibration.load(file)
             except ValueError:
@@ -3059,7 +3060,10 @@ def create_app(
     def get_batch_rows(offset: int = 0, limit: int = 100):
         from . import batch
 
-        return batch.rows(batch_output(), max(0, offset), max(1, min(limit, 1000)))
+        try:
+            return batch.rows(batch_output(), max(0, offset), max(1, min(limit, 1000)))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.get("/api/batch/download")
     def download_batch():

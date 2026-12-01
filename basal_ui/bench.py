@@ -156,7 +156,31 @@ async def run_benchmark(fleet, model_id, paths, label, job, n_seq=30, n_conc=120
 
         progress("concurrent", 0, n_conc)
         t0 = time.perf_counter()
-        results = await asyncio.gather(*[one(i) for i in order[WARMUP + n_seq :]])
+        tasks = [asyncio.create_task(one(i)) for i in order[WARMUP + n_seq :]]
+
+        async def watch_cancel():
+            while not job.cancel.is_set():
+                await asyncio.sleep(0.05)
+
+        watcher = asyncio.create_task(watch_cancel())
+        results_task = None
+        try:
+            results_task = asyncio.gather(*tasks)
+            done, _ = await asyncio.wait((results_task, watcher), return_when=asyncio.FIRST_COMPLETED)
+            if watcher in done:
+                raise Cancelled()
+            results = results_task.result()
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if results_task is not None:
+                await asyncio.gather(results_task, return_exceptions=True)
+            raise
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
         wall = time.perf_counter() - t0
     check()  # a cancel during the last in-flight requests must not store a result
     ok, tokens = 0, 0
