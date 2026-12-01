@@ -1047,3 +1047,16 @@ def test_exit_uses_fixed_budget_and_keeps_graph_settings_for_graph_mode(tmp_path
         assert response.json()["memory"]["committed_bytes"] == 120 + 7 * catalog.GIB
         assert settings.load_options(variant.id) == graph_settings
     assert "--prepared" not in options.args({"prepared": "off"}, "fast-nocompile")
+
+
+@pytest.mark.parametrize("revision", ["../main", "main/../other", "/main", "main/", "-main"])
+def test_revision_rejects_path_traversal_and_option_like_values(revision):
+    with pytest.raises(ValueError, match="revision"):
+        options.validate({"revision": revision})
+
+
+def test_media_early_exit_uses_the_actual_eager_startup_mode():
+    selected = options.validate({"early_exit": "0.99"})
+
+    with pytest.raises(ValueError, match="early_exit needs --mode fast-exit"):
+        options.check_combination(BF16, CUDA, selected, "fast-exit", media=True)

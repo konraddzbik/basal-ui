@@ -303,6 +303,8 @@ class Stats:
             reset_at = _read(self.path)["reset_at"]
             with self.lock:
                 now = time.time()
+                reset_time = max(reset_at.get("*", 0), reset_at.get(model_id, 0))
+                recorded_at = max(now, reset_time)
                 start = int(now // 60) * 60
                 if endpoint is not None:
                     self.traffic.record(
@@ -311,8 +313,8 @@ class Stats:
                 rows = self.traffic_delta.setdefault(start, {})
                 row = rows.get(model_id)
                 if row is None or _cleared(reset_at, model_id, row):
-                    row = rows[model_id] = _traffic_row(now)
-                row["first_used"] = min(row["first_used"], now)
+                    row = rows[model_id] = _traffic_row(recorded_at)
+                row["first_used"] = min(row["first_used"], recorded_at)
                 usage = response_json.get("usage") if isinstance(response_json, dict) else None
                 tokens = usage.get("input_tokens", 0) if isinstance(usage, dict) else 0
                 _add_traffic(
@@ -330,7 +332,7 @@ class Stats:
                 entry = self.delta.get(model_id)
                 if entry is None or _cleared(reset_at, model_id, entry):
                     entry = self.delta[model_id] = _empty()
-                entry["first_used"] = entry["first_used"] or now
+                entry["first_used"] = entry["first_used"] or recorded_at
                 entry["last_used"] = now
                 entry["requests"] += 1
                 entry["latency_ms_sum"] += latency_ms
@@ -633,4 +635,5 @@ class Stats:
 
     def close(self) -> None:
         self._stop.set()
+        self._flusher.join(timeout=FLUSH_S + 1)
         self.flush()

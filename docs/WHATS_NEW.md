@@ -77,6 +77,7 @@ This release adds model orchestration, scheduled inference, and new ways to buil
   without treating Engine context token limits as bytes or double-counting unified memory.
 - Add dated Dashboard traffic ranges with compact, persisted Decision aggregates and offline gaps. Keep lifetime Usage as
   the source of All time totals, and remember the existing 1-second refresh cadence or choose 2, 5, 15 or 30 seconds.
+- Harden private persistence and improve accuracy across traffic, model catalogs, hardware detection, History audio, and load-option validation.
 - Sample dated memory totals by runtime on the server while Dashboard is closed; view coverage and gaps beside traffic
   using the same saved time range. [Memory history](USAGE.md#dashboard)
 - Show oMLX's confirmed loaded models and measured hot and disk-backed cache when its admin API is available. Fall back

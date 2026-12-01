@@ -280,7 +280,13 @@ def validate(options: dict | None, default_mode: str | None = None) -> dict:
                 raise ValueError(f"load option {key} is not available in the installed Engine")
         elif key == "revision":
             value = (value.strip() or None) if isinstance(value, str) else value
-            if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[0-9A-Za-z._/-]{1,64}", value)):
+            if value is not None and (
+                not isinstance(value, str)
+                or not re.fullmatch(r"[0-9A-Za-z._/-]{1,64}", value)
+                or value.startswith(("-", "/"))
+                or value.endswith("/")
+                or ".." in value.split("/")
+            ):
                 raise ValueError("load option revision must match [0-9A-Za-z._/-]{1,64}")
         elif key in TEXTS:
             if value is not None and not isinstance(value, str):
@@ -756,5 +762,5 @@ def check_combination(v, hw, options, default_mode, media=False):
         reason = think_unavailable(v, hw, options)
         if reason:
             raise ValueError(reason)
-    if options["early_exit"] != "off" and (options["mode"] or default_mode) != "fast-exit":
+    if options["early_exit"] != "off" and mode != "fast-exit":
         raise ValueError("early_exit needs --mode fast-exit (the exit heads of basal-1.0, bf16 on CUDA)")

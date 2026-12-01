@@ -491,11 +491,11 @@ def test_new_community_ports_and_weights_only_gguf(monkeypatch):
 
 
 def test_community_cache_reads_weights_only_gguf_base_model(monkeypatch, tmp_path):
-    readme = tmp_path / "README.md"
     snapshot = tmp_path / "snapshot"
     snapshot.mkdir()
     gguf = snapshot / "model-Q8_0.gguf"
     gguf.write_bytes(b"gguf weights")
+    readme = snapshot / "README.md"
     readme.write_text("---\nbase_model:\n- Remek/basal-1.0-4.5B\nbase_model_revision: abc123\n---\n")
     readmefile = type(
         "File", (), {"file_name": "README.md", "size_on_disk": readme.stat().st_size, "file_path": readme}
@@ -556,6 +556,7 @@ def _bf16_cache(tmp_path, snapshots: dict[str, dict[str, bytes]], main: str):
         snapshot = repo / "snapshots" / revision
         snapshot.mkdir(parents=True)
         for name, data in files.items():
+            (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
             (snapshot / name).write_bytes(data)
     (repo / "refs").mkdir()
     (repo / "refs" / "main").write_text(main)
@@ -771,3 +772,62 @@ def test_recurrent_accelerated_architectures_and_old_fallback(monkeypatch):
         for cap, expected in (((9, 0), "fast"), ((12, 0), "fast" if declared else "eager"), ((12, 1), "eager")):
             assert catalog._mode(pico, hw(cap=cap, engines=frozenset({"cuda", "fla"})))[0] == expected
             assert catalog._mode(pico, hw(cap=cap, engines=frozenset({"cuda"})))[0] == "eager"
+
+
+def test_offline_cache_keys_preserve_nested_relative_paths(tmp_path):
+    snapshot = _bf16_cache(
+        tmp_path,
+        {"a" * 40: {"model.safetensors": b"root", "think/model.safetensors": b"think"}},
+        "a" * 40,
+    )
+
+    (item,) = catalog._cache_variants(tmp_path)
+
+    assert item.weights_bytes == len(b"root")
+    assert (snapshot / "think/model.safetensors").exists()
+
+
+@pytest.mark.parametrize("name", ["../outside.safetensors", "/tmp/outside.safetensors"])
+def test_weight_map_paths_cannot_escape_snapshot(tmp_path, name):
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": name}}))
+    assert catalog._cached_weight_paths(tmp_path, "bf16") is None
+
+
+def test_rocm_recommends_bf16_and_attached_delete_does_not_touch_hub_cache(tmp_path):
+    rocm = hw("cuda", "AMD Instinct MI300X", (9, 4), frozenset({"cuda", "rocm"}))
+    assert catalog.preferred_format(rocm) == "bf16"
+    attached = Variant(
+        "attached",
+        "Remek/basal-2.0-mini",
+        "attached",
+        "mini",
+        "bf16",
+        "bf16",
+        None,
+        100,
+        False,
+        local_dir=str(tmp_path / "attached"),
+    )
+    assert delete(attached, tmp_path) == 0
+
+
+def test_attached_variant_with_missing_weights_has_unknown_size(tmp_path):
+    models_dir = tmp_path / "models"
+    model_id = "attached/qwen-qwen3-4b"
+    directory = models_dir / "attached" / "qwen-qwen3-4b"
+    directory.mkdir(parents=True)
+
+    (item,) = catalog.attached_variants(
+        [
+            {
+                "id": model_id,
+                "base": "Qwen/Qwen3-4B",
+                "out_dir": str(directory),
+                "revision": catalog.ATTACH_REVISION,
+                "format": 1,
+            }
+        ],
+        models_dir,
+    )
+
+    assert item.weights_bytes is None

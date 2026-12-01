@@ -114,10 +114,13 @@ def _static() -> Hardware:
             props = torch.cuda.get_device_properties(0)
             capability = torch.cuda.get_device_capability(0)
             engines.add("cuda")
-            from basal.engine import gemma_fast_kernels
+            try:
+                from basal.engine import gemma_fast_kernels
 
-            if gemma_fast_kernels() is not None:
-                engines.add("gemma-fast")
+                if gemma_fast_kernels() is not None:
+                    engines.add("gemma-fast")
+            except Exception:  # noqa: BLE001 — optional kernels must not affect CUDA detection
+                pass
             if getattr(torch.version, "hip", None):  # ROCm PyTorch; Strix Halo = gfx1151 (Radeon 8060S)
                 engines.add("rocm")
                 arch = getattr(props, "gcnArchName", None)
@@ -185,13 +188,13 @@ def free_engine_memory() -> None:
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        elif torch.backends.mps.is_available():
+        elif getattr(getattr(torch, "backends", None), "mps", None) and torch.backends.mps.is_available():
             torch.mps.empty_cache()
-    except ImportError:
+    except Exception:  # noqa: BLE001 — the runtime may be unavailable or its driver may have failed
         pass
     try:
         import mlx.core as mx
 
         mx.clear_cache()
-    except ImportError:
+    except Exception:  # noqa: BLE001 — MLX is optional and may fail while clearing the cache
         pass

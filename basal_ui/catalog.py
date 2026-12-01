@@ -217,13 +217,13 @@ def attached_variants(records, models_dir) -> list[Variant]:
             config = {}
         weights = [] if unsafe else [p for p in path.glob("*.safetensors") if p.is_file()]
         try:
-            weight_bytes = sum(p.stat().st_size for p in weights)
+            weight_bytes = sum(p.stat().st_size for p in weights) if weights else None
         except OSError:
-            weight_bytes = 0
+            weight_bytes = None
         try:
-            params = float(config.get("num_parameters") or weight_bytes / 2)
+            params = float(config.get("num_parameters") or (weight_bytes or 0) / 2)
         except (TypeError, ValueError):
-            params = weight_bytes / 2
+            params = (weight_bytes or 0) / 2
         tier = f"{params / 1_000_000_000:.1f}B"
         out.append(
             Variant(
@@ -418,7 +418,7 @@ def _cache_variants(cache_dir: Path) -> list[Variant]:
             revisions.insert(0, main)
         selected = None
         for rev in revisions:
-            files = {f.file_name: f.size_on_disk for f in rev.files}
+            files = {f.file_path.relative_to(rev.snapshot_path).as_posix(): f.size_on_disk for f in rev.files}
             weights = _cached_weight_paths(rev.snapshot_path, parse_repo(repo.repo_id)[2])
             if weights is not None:
                 selected = rev, files, weights
@@ -595,7 +595,11 @@ def preferred_format(hw: Hardware) -> str:
     """The format label to recommend on this machine."""
     if hw.platform == "cuda":
         name = hw.device_name.upper()
-        if (hw.cuda_capability or (0, 0)) >= (8, 9) and not any(gpu in name for gpu in _BF16_GPUS):
+        if (
+            "rocm" not in hw.engines
+            and (hw.cuda_capability or (0, 0)) >= (8, 9)
+            and not any(gpu in name for gpu in _BF16_GPUS)
+        ):
             return "FP8"
         return "bf16"
     if hw.platform == "apple" and "mlx" in hw.engines:
@@ -874,7 +878,18 @@ def _cached_weight_paths(path: Path, port: str, gguf_file: str | None = None) ->
     elif (path / "model.safetensors.index.json").exists():
         try:
             index = json.loads((path / "model.safetensors.index.json").read_text(encoding="utf-8"))
-            paths = [path / name for name in set(index["weight_map"].values())]
+            names = set(index["weight_map"].values())
+            # HF snapshots link weights into blobs, so contain the index path, not its resolved symlink target.
+            root = path.absolute()
+            if not names or any(
+                not isinstance(name, str)
+                or Path(name).is_absolute()
+                or ".." in Path(name).parts
+                or not (root / name).absolute().is_relative_to(root)
+                for name in names
+            ):
+                return None
+            paths = [path / name for name in names]
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
     else:
@@ -905,12 +920,15 @@ def downloaded_bytes(v: Variant, cache_dir: Path) -> int | None:
         return None
     if v.gguf_file:
         return (path / v.gguf_file).stat().st_size
-    return sum(file.stat().st_size for file in path.glob("*.safetensors"))
+    weights = _cached_weight_paths(path, v.port, v.gguf_file)
+    return sum(file.stat().st_size for file in weights) if weights else None
 
 
 def delete(v: Variant, cache_dir: Path) -> int:
     """Remove the variant from the selected cache and return the bytes freed. GGUF repositories hold several
     variants, so only the variant's .gguf file goes, and the whole repository once no .gguf file is left."""
+    if v.local_dir is not None:
+        return 0
     from huggingface_hub import scan_cache_dir
     from huggingface_hub.errors import CacheNotFound
 

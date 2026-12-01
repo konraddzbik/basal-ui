@@ -155,3 +155,25 @@ def test_paths_check_route_returns_path_facts_and_validation_errors(client, tmp_
     assert output.read_text(encoding="utf-8") == "untouched"
     assert client.post("/api/paths/check", json={"path": " ", "kind": "jsonl"}).status_code == 400
     assert client.post("/api/paths/check", json={"path": "\0", "kind": "jsonl"}).status_code == 400
+
+
+def test_preset_question_inspection_errors_are_reported_as_invalid_rows(monkeypatch):
+    import basal.presets
+
+    monkeypatch.setattr(
+        basal.presets, "questions", lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("bad preset"))
+    )
+
+    shape, error = paths.row_shape({"state": "s"}, preset="preset")
+
+    assert shape is None and error == "bad preset"
+
+
+def test_exact_line_cap_is_not_reported_as_truncated(tmp_path, monkeypatch):
+    source = tmp_path / "capped.jsonl"
+    source.write_text('{"state":"s","question":"q","options":["a","b"]}\n' * 2)
+    monkeypatch.setattr(paths, "LINE_CAP", 2)
+
+    result = paths.check(str(source), "jsonl")
+
+    assert result["lines"] == 2 and result.get("lines_capped", False) is False

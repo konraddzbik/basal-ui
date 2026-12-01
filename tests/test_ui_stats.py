@@ -483,3 +483,64 @@ def test_traffic_history_reuses_its_decoded_snapshot(stats, monkeypatch):
     stats.traffic_history("all")
 
     assert len(reads) == 1
+
+
+def test_close_waits_for_an_inflight_flusher_write(tmp_path, monkeypatch):
+    import threading
+
+    from basal_ui import settings
+
+    monkeypatch.setattr("basal_ui.stats.FLUSH_S", 0.01)
+    stats = Stats(tmp_path / "stats.json")
+    stats.record("m", {"usage": {"input_tokens": 1}}, 1)
+    started, release, joining, closed = (threading.Event() for _ in range(4))
+    write = settings._write_private
+    join = stats._flusher.join
+
+    def blocked_write(path, text):
+        started.set()
+        assert release.wait(3)
+        write(path, text)
+
+    def observed_join(timeout=None):
+        joining.set()
+        return join(timeout)
+
+    monkeypatch.setattr(settings, "_write_private", blocked_write)
+    stats._flusher.join = observed_join
+    try:
+        assert started.wait(3)
+        closer = threading.Thread(target=lambda: (stats.close(), closed.set()))
+        closer.start()
+        assert joining.wait(3)
+        assert not closed.is_set()
+        release.set()
+        closer.join(3)
+        assert not closer.is_alive() and closed.is_set()
+        assert json.loads((tmp_path / "stats.json").read_text())["models"]["m"]["requests"] == 1
+    finally:
+        release.set()
+        stats.close()
+
+
+def test_decision_after_backward_clock_jump_is_not_discarded_after_reset(stats, monkeypatch):
+    now = [200.0]
+    monkeypatch.setattr("basal_ui.stats.time.time", lambda: now[0])
+    stats.reset()
+    now[0] = 100.0
+    stats.record("m", {"usage": {"input_tokens": 1}}, 1)
+    stats.flush()
+    assert stats.snapshot()["models"]["m"]["requests"] == 1
+
+
+def test_left_edge_traffic_rate_uses_the_included_bucket_duration():
+    from basal_ui.traffic import Traffic
+
+    traffic = Traffic()
+    traffic.observed_since = 0
+    traffic.record("m", "/decide", "POST", 1, 200, {}, now=59.9)
+
+    snapshot = traffic.snapshot(1, now=60.1)
+
+    assert snapshot["requests"] == 1
+    assert snapshot["requests_per_s"] < 0.02

@@ -47,7 +47,7 @@ def _count(file, lines, pending, budget, decoder):
             lines += pending or bool(part.strip())
             pending = False
         pending = pending or bool(rest.strip())
-    return LINE_CAP, True
+    return min(lines, LINE_CAP), lines > LINE_CAP or pending or bool(file.read(1))
 
 
 def row_shape(item, preset=None):
@@ -59,7 +59,10 @@ def row_shape(item, preset=None):
 
         if not isinstance(item["state"], str):
             return None, "state must be a string"
-        questions = preset_questions(preset, state=item["state"])
+        try:
+            questions = preset_questions(preset, state=item["state"])
+        except ValueError as exc:
+            return None, str(exc)
         shape = {
             "format": "request",
             "questions": len(questions),
