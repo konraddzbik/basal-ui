@@ -101,16 +101,40 @@ def ui_version():
         return "0"
 
 
+def _canonical_hostname(host):
+    try:
+        return ipaddress.IPv6Address(host).compressed
+    except ValueError:
+        return host.lower()
+
+
 def _trusted_host_allowlist(allowed_hosts):
-    """Convert literal IPv6 hosts to the bracketed authorities TrustedHostMiddleware compares."""
+    """Canonicalize literal IPv6 hosts and bracket them for TrustedHostMiddleware."""
     hosts = []
     for host in allowed_hosts:
         try:
-            is_ipv6 = ipaddress.ip_address(host).version == 6
+            address = ipaddress.ip_address(host)
         except ValueError:
-            is_ipv6 = False
-        hosts.append(f"[{host}]" if is_ipv6 else host)
+            hosts.append(host)
+        else:
+            hosts.append(f"[{address.compressed}]" if address.version == 6 else host)
     return hosts
+
+
+def _origin_authority_has_valid_port(authority):
+    if authority.startswith("["):
+        closing = authority.find("]")
+        if closing < 0:
+            return False
+        suffix = authority[closing + 1 :]
+        if not suffix:
+            return True
+        port = suffix[1:] if suffix.startswith(":") else ""
+        return bool(suffix.startswith(":") and port.isascii() and port.isdigit())
+    if authority.count(":") > 1:
+        return False
+    _, delimiter, port = authority.rpartition(":")
+    return not delimiter or bool(port.isascii() and port.isdigit())
 
 
 def host_middleware(app, allowed_hosts):
@@ -400,7 +424,7 @@ def create_app(
         origins = [value for name, value in request.scope.get("headers", ()) if name.lower() == b"origin"]
         if request.method in ("POST", "PUT", "PATCH", "DELETE") and origins:
             wildcard = "*" in allowed_hosts
-            refused = len(origins) != 1 or not origins[0]
+            refused = len(origins) != 1 or not origins[0].strip(b" \t")
             if not refused:
                 origin = origins[0].decode("latin1")
                 try:
@@ -422,9 +446,20 @@ def create_app(
                     refused = (
                         origin_host is None
                         or not parsed.netloc
+                        or not _origin_authority_has_valid_port(parsed.netloc)
                         or any(char in authority for char in "/?#")
-                        or (wildcard and (request_host is None or origin_host.lower() != request_host.lower()))
-                        or (not wildcard and origin_host.lower() not in {host.lower() for host in allowed_hosts})
+                        or (
+                            wildcard
+                            and (
+                                request_host is None
+                                or _canonical_hostname(origin_host) != _canonical_hostname(request_host)
+                            )
+                        )
+                        or (
+                            not wildcard
+                            and _canonical_hostname(origin_host)
+                            not in {_canonical_hostname(host) for host in allowed_hosts}
+                        )
                         or parsed.scheme != request.url.scheme
                         or parsed.username is not None
                         or parsed.password is not None

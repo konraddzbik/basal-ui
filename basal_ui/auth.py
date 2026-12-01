@@ -138,7 +138,7 @@ def protect(app, keys, cors_origins=()):
             headers = scope.get("headers", ())
             origins = [value for name, value in headers if name.lower() == b"origin"]
             origin = origins[0].decode("latin1") if len(origins) == 1 else None
-            multiple_or_empty = len(origins) > 1 or (len(origins) == 1 and not origins[0])
+            multiple_or_empty = len(origins) > 1 or (len(origins) == 1 and not origins[0].strip(b" \t"))
             preflight = scope["method"] == "OPTIONS" and any(
                 name.lower() == b"access-control-request-method" for name, _ in headers
             )

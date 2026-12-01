@@ -155,6 +155,12 @@ def test_gateway_accepts_ipv6_loopback_with_explicit_or_wildcard_host(fleet, hos
         assert client.get("/health").status_code == 200
 
 
+def test_gateway_canonicalizes_noncanonical_ipv6_allowlist(fleet):
+    app = build_app(fleet, fleet.stats, host="2001:0db8::1")
+    with TestClient(app, base_url="http://[2001:db8::1]:7860") as client:
+        assert client.get("/health").status_code == 200
+
+
 def test_gateway_rejects_duplicate_origin_headers(fleet):
     app = build_app(fleet, fleet.stats, cors_origins=["https://app.example"])
     with TestClient(app, base_url="http://127.0.0.1") as client:

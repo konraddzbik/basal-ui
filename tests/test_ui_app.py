@@ -1156,6 +1156,17 @@ def test_mutation_origin_requires_matching_scheme_host_and_port(tmp_path):
             client.post("/api/download", json={"id": "missing"}, headers={"Origin": "https://localhost"}).status_code
             == 403
         )
+    with TestClient(app, base_url="https://127.0.0.1") as client:
+        for origin in ("https://localhost", "https://localhost:443"):
+            assert client.post("/api/download", json={"id": "missing"}, headers={"Origin": origin}).status_code == 400
+
+
+@pytest.mark.parametrize("origin", ["http://localhost:", "http://[::1]:"])
+def test_mutation_origin_rejects_empty_port(tmp_path, origin):
+    app, _ = app_for(tmp_path, [])
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.post("/api/download", json={"id": "missing"}, headers={"Origin": origin})
+    assert response.status_code == 403
 
 
 @pytest.mark.parametrize("origin", ["http://localhost?", "http://localhost#"])
@@ -1172,6 +1183,7 @@ def test_mutation_origin_rejects_empty_query_and_fragment(tmp_path, origin):
         [("Origin", "http://evil.example"), ("Origin", "http://localhost")],
         [("Origin", "http://localhost"), ("Origin", "http://evil.example")],
         [("Origin", "")],
+        [("Origin", " ")],
     ],
 )
 def test_mutation_origin_rejects_duplicate_and_empty_headers(tmp_path, headers):
@@ -1187,6 +1199,13 @@ def test_ipv6_loopback_host_is_allowed_explicitly_and_by_wildcard(tmp_path, allo
     with TestClient(app, base_url="http://[::1]:7860") as client:
         assert client.get("/api/status").status_code == 200
         assert client.post("/api/unload", headers={"Origin": "http://[::1]:7860"}).status_code == 200
+
+
+def test_noncanonical_ipv6_allowlist_matches_canonical_host_and_origin(tmp_path):
+    app, _ = app_for(tmp_path, [], allowed_hosts=("2001:0db8::1",))
+    with TestClient(app, base_url="http://[2001:db8::1]:7860") as client:
+        assert client.get("/api/status").status_code == 200
+        assert client.post("/api/unload", headers={"Origin": "http://[2001:db8::1]:7860"}).status_code == 200
 
 
 def test_wildcard_hosts_keep_same_origin_csrf_protection(tmp_path):

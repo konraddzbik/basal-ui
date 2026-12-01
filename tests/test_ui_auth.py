@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import os
@@ -117,3 +118,38 @@ def test_duplicate_origin_headers_are_refused(tmp_path):
     )
     assert response.status_code == 403
     assert response.json()["code"] == "ORIGIN_REFUSED"
+
+
+def test_whitespace_only_origin_is_refused(tmp_path):
+    client, _, _, _ = fixture(tmp_path, cors=("https://allowed.example",))
+    for method, extra_headers in (
+        ("GET", []),
+        ("OPTIONS", [(b"access-control-request-method", b"GET")]),
+    ):
+        messages = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message, messages=messages):
+            messages.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": "/data",
+            "raw_path": b"/data",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"host", b"testserver"), (b"origin", b" \t"), *extra_headers],
+            "client": ("testclient", 50000),
+            "server": ("testserver", 80),
+        }
+        asyncio.run(client.app(scope, receive, send))
+        response = next(message for message in messages if message["type"] == "http.response.start")
+        body = b"".join(message.get("body", b"") for message in messages if message["type"] == "http.response.body")
+        assert response["status"] == 403
+        assert json.loads(body)["code"] == "ORIGIN_REFUSED"
