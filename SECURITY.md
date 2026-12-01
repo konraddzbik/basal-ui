@@ -21,5 +21,4 @@ outside the threat model. Vulnerabilities in the model engine belong to [rkinas/
 
 The local **Engine add-ons** controls can install packages into the app's virtual environment after explicit
 confirmation. Keep that environment dedicated to basal-ui; its maintenance lock cannot stop other programs using
-the same interpreter. Only the installed Engine's declared `media`/`gguf` dependencies are accepted, with existing
-package versions constrained. See [installation safety and cancellation limits](docs/BACKENDS.md#installing-engine-add-ons).
+the same interpreter. Only the installed Engine's declared `media`/`gguf`/`finetune` dependencies are accepted, with existing

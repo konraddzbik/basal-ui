@@ -51,17 +51,19 @@ def test_hardware_detects_media_engine(monkeypatch):
 
     find_spec = hardware.importlib.util.find_spec
     packages = {"PIL", "soundfile", "scipy", "torchvision"}
-    monkeypatch.setattr(
-        hardware.importlib.util, "find_spec", lambda name: object() if name in packages else find_spec(name)
-    )
-    hardware._static.cache_clear()
-    assert "media" in hardware.detect().engines
-    monkeypatch.setattr(
-        hardware.importlib.util, "find_spec", lambda name: None if name == "torchvision" else find_spec(name)
-    )
-    hardware._static.cache_clear()
-    assert "media" not in hardware.detect().engines
-    hardware._static.cache_clear()
+    try:
+        hardware._static.cache_clear()
+        monkeypatch.setattr(
+            hardware.importlib.util, "find_spec", lambda name: object() if name in packages else find_spec(name)
+        )
+        assert "media" in hardware.detect().engines
+        monkeypatch.setattr(
+            hardware.importlib.util, "find_spec", lambda name: None if name == "torchvision" else find_spec(name)
+        )
+        hardware._static.cache_clear()
+        assert "media" not in hardware.detect().engines
+    finally:
+        hardware._static.cache_clear()
 
 
 def test_media_kinds_and_mode_eligibility():
@@ -462,32 +464,34 @@ def test_new_community_ports_and_weights_only_gguf(monkeypatch):
 
     monkeypatch.setattr("huggingface_hub.HfApi", Api)
     catalog._hub_variants.cache_clear()
-    variants = catalog._hub_variants()
-    assert {v.author for v in variants} == set(catalog.AUTHORS)
-    assert all(v.community == (v.author != "Remek") and v.base_repo == "Remek/basal-1.0-4.5B" for v in variants)
-    assert parse_repo("agentGreg/basal-1.5-mini-MLX-6bit")[2] == "MLX-6bit"
-    assert parse_repo("agentGreg/basal-1.5-mini-MLX-bf16")[2] == "MLX-bf16"
-    assert parse_repo("pawelkiszczak/basal-1.0-4.5B-oQ6e")[2] == "MLX-oQ6e"
-    assert _label("MLX-6bit") == "MLX 6-bit"
-    assert _label("MLX-bf16") == "MLX bf16"
-    assert _label("MLX-oQ6e") == "MLX oQ6e (oMLX 6-bit)"
-    assert not suggest([assess(v, hw()) for v in variants], hw())
-    community_media = Variant(
-        "community-media",
-        "agentGreg/basal-omni-1.0-mini",
-        "basal-omni-1.0",
-        "mini",
-        "bf16",
-        "bf16",
-        None,
-        10,
-        True,
-        media=("image",),
-        author="agentGreg",
-    )
-    media_hw = hw(engines=frozenset({"cuda", "media"}))
-    assert suggest([assess(community_media, media_hw)], media_hw) == []
-    catalog._hub_variants.cache_clear()
+    try:
+        variants = catalog._hub_variants()
+        assert {v.author for v in variants} == set(catalog.AUTHORS)
+        assert all(v.community == (v.author != "Remek") and v.base_repo == "Remek/basal-1.0-4.5B" for v in variants)
+        assert parse_repo("agentGreg/basal-1.5-mini-MLX-6bit")[2] == "MLX-6bit"
+        assert parse_repo("agentGreg/basal-1.5-mini-MLX-bf16")[2] == "MLX-bf16"
+        assert parse_repo("pawelkiszczak/basal-1.0-4.5B-oQ6e")[2] == "MLX-oQ6e"
+        assert _label("MLX-6bit") == "MLX 6-bit"
+        assert _label("MLX-bf16") == "MLX bf16"
+        assert _label("MLX-oQ6e") == "MLX oQ6e (oMLX 6-bit)"
+        assert not suggest([assess(v, hw()) for v in variants], hw())
+        community_media = Variant(
+            "community-media",
+            "agentGreg/basal-omni-1.0-mini",
+            "basal-omni-1.0",
+            "mini",
+            "bf16",
+            "bf16",
+            None,
+            10,
+            True,
+            media=("image",),
+            author="agentGreg",
+        )
+        media_hw = hw(engines=frozenset({"cuda", "media"}))
+        assert suggest([assess(community_media, media_hw)], media_hw) == []
+    finally:
+        catalog._hub_variants.cache_clear()
 
 
 def test_community_cache_reads_weights_only_gguf_base_model(monkeypatch, tmp_path):

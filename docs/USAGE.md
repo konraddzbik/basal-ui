@@ -24,7 +24,7 @@ directory so you can inspect and recover its remaining files. Format 1 is the de
 tokenizer passes the Engine validation. If an Attached model's active calibration or identity changes, previously
 displayed Playground and comparison certification evidence is invalidated until you run a new Decision.
 
-Install from the [README's source instructions](../README.md#install) until the first PyPI release. From that checkout:
+For the 0.2.0 release candidate, install from the [README's source instructions](../README.md#install). The latest published PyPI package is still 0.1.0; use its separate install instructions for that stable release.
 
 ```bash
 make run ARGS='--port 7860'           # then open http://127.0.0.1:7860

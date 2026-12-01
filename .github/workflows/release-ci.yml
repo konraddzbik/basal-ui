@@ -23,10 +23,19 @@ jobs:
       - id: read
         run: |
           python3 - >> "$GITHUB_OUTPUT" <<'EOF'
-          import ast, json, pathlib, re
-          src = pathlib.Path("basal_ui/engine.py").read_text()
-          releases = ast.literal_eval(re.search(r"^TESTED_RELEASES = (\(.*?\))", src, re.M).group(1))
-          print("engines=" + json.dumps(["v" + r for r in releases]))
+          import ast
+          import json
+          import pathlib
+
+          source = pathlib.Path("basal_ui/engine.py").read_text()
+          module = ast.parse(source)
+          releases = next(
+              ast.literal_eval(node.value)
+              for node in module.body
+              if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "TESTED_RELEASES" for target in node.targets)
+          )
+          print("engines=" + json.dumps(["v" + release for release in releases]))
           EOF
 
   ci:

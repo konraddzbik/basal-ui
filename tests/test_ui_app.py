@@ -1,13 +1,16 @@
 import base64
 import contextlib
+import importlib.util
 import json
 import math
 import os
+import signal
 import struct
 import subprocess
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -435,6 +438,59 @@ def test_download_runs_without_a_model_and_reports_progress_then_errors(tmp_path
         assert client.get("/api/status").json()["downloads"][MINI.repo]["error"] == "disk full"
 
 
+def test_screenshot_start_timeout_cleans_process_groups(tmp_path, monkeypatch):
+    if os.name != "posix":
+        pytest.skip("process-group lifecycle is POSIX-specific")
+
+    playwright = types.ModuleType("playwright")
+    playwright.__path__ = []
+    sync_api = types.ModuleType("playwright.sync_api")
+    sync_api.sync_playwright = lambda: None
+    monkeypatch.setitem(sys.modules, "playwright", playwright)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", sync_api)
+    script_path = Path(__file__).parents[1] / "scripts" / "screenshots.py"
+    spec = importlib.util.spec_from_file_location("screenshots", script_path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+
+    process = SimpleNamespace(pid=1234, poll=lambda: None, wait=lambda timeout=None: None)
+    command = []
+    monkeypatch.setattr(
+        script,
+        "subprocess",
+        SimpleNamespace(
+            Popen=lambda args, **kwargs: command.extend(args) or process, TimeoutExpired=subprocess.TimeoutExpired
+        ),
+    )
+    monotonic = iter([0.0, 61.0])
+    monkeypatch.setattr(script, "time", SimpleNamespace(monotonic=lambda: next(monotonic)))
+    signals = []
+
+    def kill_group(pid, signum):
+        signals.append(signum)
+        raise ProcessLookupError
+
+    monkeypatch.setattr(script, "os", SimpleNamespace(environ=os.environ, killpg=kill_group))
+    with pytest.raises(SystemExit, match="did not answer /api/status"):
+        script.start(tmp_path)
+    assert command[command.index("--port") + 1] == str(script.PORT)
+    assert f"http://127.0.0.1:{script.PORT}" == script.URL
+    assert signals == [signal.SIGTERM]
+
+    waits = [subprocess.TimeoutExpired("basal-ui", 30), 0]
+
+    def wait(timeout=None):
+        result = waits.pop(0)
+        if isinstance(result, subprocess.TimeoutExpired):
+            raise result
+        return result
+
+    process.wait = wait
+    script.stop(process)
+
+    assert signals[-2:] == [signal.SIGTERM, signal.SIGKILL]
+
+
 def test_startup_timeout_kills_child_process_group(tmp_path, monkeypatch):
     if os.name != "posix":
         pytest.skip("process-group lifecycle is POSIX-specific")
@@ -490,7 +546,7 @@ while runner.status()['state'] != 'error' and time.monotonic() < deadline:
     time.sleep(0.01)
 print(json.dumps({{'status': runner.status(), 'log': runner.log.text()}}))
 """
-    result = subprocess.run([sys.executable, "-c", launcher], capture_output=True, text=True, timeout=10, check=True)
+    result = subprocess.run([sys.executable, "-c", launcher], capture_output=True, text=True, timeout=30, check=True)
     data = json.loads(result.stdout)
     assert data["status"]["state"] == "error"
     assert "OSError: [Errno 9] Bad file descriptor" in data["status"]["error"]

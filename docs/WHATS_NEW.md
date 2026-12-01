@@ -98,6 +98,8 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 - Improve keyboard navigation, zoom, responsive layouts, hover behavior, colour contrast, and Polish localization.
   Inspect follows the saved language and supports keyboard History activation, reduced motion, and forced colors.
 - Run the release CI matrix after merges to `stage` and `main`. [Release process](../CONTRIBUTING.md#releasing)
+- Require successful `ci-ok` for the tagged commit before publishing, check all declared wheel package data, and
+  smoke-install both wheel and source distributions.
 
 # 0.1.0
 

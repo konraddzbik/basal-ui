@@ -4,10 +4,13 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: read
+  checks: read
 
 jobs:
   build:
+    permissions:
+      contents: read
+      checks: read
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
@@ -23,6 +26,16 @@ jobs:
             echo "release tags must point to a commit on main"
             exit 1
           }
+      - name: Verify release CI passed for the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs" \
+            --jq '[.check_runs[] | select(.name == "ci-ok" and .status == "completed" and .conclusion == "success")] | length' \
+            | grep -qx '[1-9][0-9]*' || {
+              echo "ci-ok has not succeeded for $GITHUB_SHA"
+              exit 1
+            }
       - name: Validate the version and classify the release
         id: version
         run: |
@@ -45,13 +58,30 @@ jobs:
           awk -v v="$tag" '$0=="# "v{p=1;next} /^# /{p=0} p' docs/WHATS_NEW.md > notes.md
           [ -s notes.md ] && grep -q '[^[:space:]]' notes.md || { echo "docs/WHATS_NEW.md has no '# $tag' section"; exit 1; }
       - run: uv build
-      - name: The wheel carries the page and the examples, and installs
+      - name: Check wheel package data and smoke-install both distributions
         run: |
-          unzip -l dist/*.whl | grep -q 'basal_ui/static/vendor/'
-          unzip -l dist/*.whl | grep -q 'basal_ui/examples/media/'
-          uv venv /tmp/smoke
-          uv pip install --python /tmp/smoke/bin/python dist/*.whl
-          /tmp/smoke/bin/python -c "import importlib.resources as r; assert (r.files('basal_ui')/'static/index.html').is_file()"
+          uv run --no-project --python 3.13 python - <<'PY'
+          import fnmatch
+          import tomllib
+          import zipfile
+          from pathlib import Path
+
+          wheel, = Path("dist").glob("*.whl")
+          with zipfile.ZipFile(wheel) as archive:
+              files = set(archive.namelist())
+          package_data = tomllib.loads(Path("pyproject.toml").read_text())["tool"]["setuptools"]["package-data"]
+          for package, patterns in package_data.items():
+              for pattern in patterns:
+                  glob = f"{package}/{pattern}"
+                  if not any(fnmatch.fnmatchcase(name, glob) for name in files):
+                      raise SystemExit(f"wheel is missing package-data pattern {glob}")
+          PY
+          uv venv /tmp/smoke-wheel
+          uv pip install --python /tmp/smoke-wheel/bin/python dist/*.whl
+          /tmp/smoke-wheel/bin/python -c "import importlib.resources as r; assert (r.files('basal_ui')/'static/index.html').is_file()"
+          uv venv /tmp/smoke-sdist
+          uv pip install --python /tmp/smoke-sdist/bin/python dist/*.tar.gz
+          /tmp/smoke-sdist/bin/python -c "import importlib.resources as r; assert (r.files('basal_ui')/'static/index.html').is_file()"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: dist

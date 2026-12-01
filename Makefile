@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
-# PYTHON is a command, word-split in the recipes: `uv run` finds the venv's interpreter on every OS
-PYTHON ?= $(UV) run --no-sync python
+# PYTHON is a shell command string and is intentionally word-split; quote its executable path when it contains spaces.
+PYTHON ?= "$(UV)" run --no-sync python
 UV ?= uv
 REF ?=
 ARGS ?=
@@ -34,7 +34,7 @@ engine:
 	fi
 
 engine-pin:
-	@$$PYTHON -c "from basal_ui.engine import PINNED_RELEASE; print(PINNED_RELEASE)"
+	@eval "$$PYTHON -c 'from basal_ui.engine import PINNED_RELEASE; print(PINNED_RELEASE)'"
 
 lint:
 	"$$UV" run --no-sync ruff check . && "$$UV" run --no-sync ruff format --check .
@@ -49,7 +49,7 @@ e2e:
 	BASAL_E2E=1 "$$UV" run --no-sync pytest tests/e2e $(ARGS)
 
 run:
-	$$PYTHON -m basal_ui $(ARGS)
+	eval "$$PYTHON -m basal_ui $(ARGS)"
 
 screenshots:
 	"$$UV" run --no-sync python scripts/screenshots.py
