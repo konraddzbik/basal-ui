@@ -1,5 +1,6 @@
 /* Scheduled Batch uses the existing status refresh and Batch path inspector. */
 (() => {
+  const {t, ts, esc, api, $, confirmDialog, toast} = window.BasalUI;
   const boot = () => {
     const view = $('#batch'), manual = view.querySelector('.path-inspector-layout');
     if (!manual) return;
@@ -108,7 +109,7 @@
       const url = `/api/schedules/${encodeURIComponent(spec.id)}`;
       if (button.dataset.action === 'edit') {
         editing=spec.id; $('#scheduleFormTitle').textContent=t('Edit schedule'); $('#scheduleCancel').hidden=false;
-        const select=$('#scheduleModel'); if (![...select.options].some(option=>option.value===spec.model)) {const model=(statusCache?.models||[]).find(row=>row.id===spec.model), unavailable=model?.kind==='cascade'&&(model.cascade_kind!=='escalate'||model.cascade_has_fallback), option=new Option(spec.model+(unavailable?' · '+t('Batch unavailable for this Cascade'):''),spec.model);option.disabled=Boolean(unavailable);select.add(option);} select.value=spec.model;
+        const select=$('#scheduleModel'); if (![...select.options].some(option=>option.value===spec.model)) {const model=(window.BasalUI.statusCache?.models||[]).find(row=>row.id===spec.model), unavailable=model?.kind==='cascade'&&(model.cascade_kind!=='escalate'||model.cascade_has_fallback), option=new Option(spec.model+(unavailable?' · '+t('Batch unavailable for this Cascade'):''),spec.model);option.disabled=Boolean(unavailable);select.add(option);} select.value=spec.model;
         $('#scheduleInputDir').value=spec.input_dir; $('#scheduleOutputDir').value=spec.output_dir; $('#schedulePattern').value=spec.pattern; $('#scheduleConcurrency').value=spec.concurrency;
         interval.value=spec.interval.daily_at?'daily':'minutes'; $('#scheduleEvery').value=spec.interval.every_minutes||60; $('#scheduleDaily').value=spec.interval.daily_at||'09:00'; $('#scheduleOverwrite').checked=spec.overwrite; $('#scheduleCatchUp').checked=spec.catch_up; intervalFields(); $('#scheduleInputDir').focus(); return;
       }
@@ -121,7 +122,7 @@
     }); };
     document.addEventListener('app:status', event => { modelOptions(event.detail.models||[]); if (!view.hidden && !panel.hidden) refresh(); });
     document.addEventListener('batch:view', () => { if (!view.hidden && !panel.hidden) refresh(true); });
-    modelOptions(statusCache?.models||[]); intervalFields();
+    modelOptions(window.BasalUI.statusCache?.models||[]); intervalFields();
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, {once:true}); else boot();
 })();

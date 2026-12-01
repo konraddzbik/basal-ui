@@ -1,5 +1,7 @@
+(() => {
+  const {$, t, esc, setChecked, updateGateReferences, refreshOpenGates, renderSelectedMedia, syncRequest, showMediaError, parseQuestionCard, addQuestion} = window.BasalUI;
 function updateMediaEvidence() {
-  const disabled=selectedMedia.length>0;
+  const disabled=window.BasalUI.selectedMedia.length>0;
   document.querySelectorAll('.question').forEach(card=>{
     const evidence=$('[data-f="evidence"]',card);
     if(disabled&&evidence.checked)setChecked(evidence,false);
@@ -27,15 +29,15 @@ function removeElementQuestion(item, sync=true) {
   delete item.originalData;delete item.originalFile;delete item.elements;
   renderSelectedMedia();if(sync)syncRequest();
 }
-function clearElementQuestions(items=selectedMedia) {
+function clearElementQuestions(items=window.BasalUI.selectedMedia) {
   for(const item of items){
     if(!item.elements)continue;
     detachElementQuestion(item.elements.question);delete item.elements;delete item.originalData;delete item.originalFile;
   }
 }
 function openElementsEditor(index) {
-  const item=selectedMedia[index];if(!item||item.kind!=='image')return;
-  if(selectedMedia.some((m,i)=>i!==index&&m.elements)){showMediaError(t('Only one image can have marked elements at a time'));return;}
+  const item=window.BasalUI.selectedMedia[index];if(!item||item.kind!=='image')return;
+  if(window.BasalUI.selectedMedia.some((m,i)=>i!==index&&m.elements)){showMediaError(t('Only one image can have marked elements at a time'));return;}
   const dialog=document.createElement('dialog');dialog.className='elements-dialog';dialog.setAttribute('aria-labelledby','elementsTitle');
   dialog.innerHTML=`<h2 id="elementsTitle">${t('Mark elements')}</h2><p class="muted">${t('Drag or press Add box to create a box; arrows move it, Shift+arrows resize, Delete removes it.')}</p><div class="elements-layout"><div class="elements-canvas-wrap"><canvas tabindex="0" aria-label="${t('Element box editor')}"></canvas></div><div class="elements-side"><div class="elements-list"></div><p class="muted elements-error" role="alert"></p></div></div><div class="dialog-actions"><button type="button" class="elements-add" data-variant="outline">${t('Add box')}</button><button type="button" class="elements-clear" data-variant="outline">${t('Clear all')}</button><span class="grow"></span><button type="button" class="elements-cancel" data-variant="outline">${t('Cancel')}</button><button type="button" class="elements-save" data-variant="primary">${t('Save')}</button></div>`;
   const rawOriginal=item.originalData??item.data,match=rawOriginal.match(/^data:([^;]+);base64,(.*)$/),originalData=match?.[2]||rawOriginal,originalMime=item.originalFile?.type||match?.[1]||item.file.type||'image/png';
@@ -88,7 +90,7 @@ function openElementsEditor(index) {
     oldCard?.remove();item.originalData=originalData;item.originalFile=item.originalFile||new File([originalBytes],item.file.name,{type:originalMime});const baseName=item.originalFile.name;const file=new File([Uint8Array.from(atob(data),x=>x.charCodeAt(0))],`${baseName.replace(/\.[^.]+$/,'')}-marked.png`,{type:'image/png'});item.data=data;item.file=file;URL.revokeObjectURL(item.url);item.url=URL.createObjectURL(file);
     item.elements={question,image:index,size:[width,height],boxes:Object.fromEntries(boxes.map((b,i)=>{const [x,y,w,h]=b.rect.map(Math.round),left=Math.max(0,Math.min(width,x)),top=Math.max(0,Math.min(height,y));return [String(i+1),[left,top,Math.max(0,Math.min(width-left,w)),Math.max(0,Math.min(height-top,h))]];})),labels:Object.fromEntries(boxes.map((b,i)=>[String(i+1),b.label.trim()]))};
     addQuestion(question,{type:'choice',instructions:oldModel?.instructions??t('Which element should be acted on next?'),criteria:Object.fromEntries(boxes.map((b,i)=>[String(i+1),optionOf(b,i)]))});
-    const card=[...document.querySelectorAll('.question')].find(q=>$('.q-name',q).value===question);card._elementOwner=index;card._elementItem=item;card.dataset.elementOwner=index;$('.q-type',card).disabled=true;const options=$('[data-f="criteria"]',card);options.disabled=true;ChoiceEditor.setReadOnly(card);const note=document.createElement('small');note.className='muted';note.textContent=t('Edit options in Mark elements.');(card.querySelector('.choice-editor')||options).after(note);
+    const card=[...document.querySelectorAll('.question')].find(q=>$('.q-name',q).value===question);card._elementOwner=index;card._elementItem=item;card.dataset.elementOwner=index;$('.q-type',card).disabled=true;const options=$('[data-f="criteria"]',card);options.disabled=true;window.ChoiceEditor.setReadOnly(card);const note=document.createElement('small');note.className='muted';note.textContent=t('Edit options in Mark elements.');(card.querySelector('.choice-editor')||options).after(note);
     card.querySelector('.q-name').addEventListener('input',e=>{item.elements.question=e.target.value;});renderSelectedMedia();syncRequest();dialog.close();
     }catch(cause){error.textContent=cause.message;save.disabled=false;}
   };
@@ -101,7 +103,7 @@ function validElementGeometry(elements) {
   return Object.values(elements.boxes).every(rect=>Array.isArray(rect)&&rect.length===4&&rect.every(Number.isFinite)&&rect[0]>=0&&rect[1]>=0&&rect[2]>0&&rect[3]>0&&rect[0]+rect[2]<=width&&rect[1]+rect[3]<=height);
 }
 function elementPresetData() {
-  return {mediaNames:selectedMedia.map(item=>item.file.name),marked:selectedMedia.flatMap((item,index)=>item.elements?[{index,...item.elements,markedData:item.data,originalData:item.originalData,originalName:item.originalFile?.name,originalMime:item.originalFile?.type,markedName:item.file.name}]:[])};
+  return {mediaNames:window.BasalUI.selectedMedia.map(item=>item.file.name),marked:window.BasalUI.selectedMedia.flatMap((item,index)=>item.elements?[{index,...item.elements,markedData:item.data,originalData:item.originalData,originalName:item.originalFile?.name,originalMime:item.originalFile?.type,markedName:item.file.name}]:[])};
 }
 function restorePresetMediaFallback(request,names=[]) {
   const restored=[];
@@ -114,14 +116,14 @@ function restorePresetMediaFallback(request,names=[]) {
       restored.push({kind:item.type,data,file,url:URL.createObjectURL(file)});
     }
   } catch { restored.forEach(item=>URL.revokeObjectURL(item.url));return false; }
-  selectedMedia=restored;renderSelectedMedia();return true;
+  window.BasalUI.setSelectedMedia(restored);renderSelectedMedia();return true;
 }
 function restoreElementMarks(records) {
   const editingJson=$('#editJsonToggle').checked;
   let request=null;
   if(editingJson){try{const parsed=JSON.parse($('#requestJson').value);if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))request=parsed;}catch{}}
   for(const record of records||[]){
-    const item=selectedMedia[record.index];if(!item||item.kind!=='image'||(record.markedData&&record.markedData!==item.data))continue;
+    const item=window.BasalUI.selectedMedia[record.index];if(!item||item.kind!=='image'||(record.markedData&&record.markedData!==item.data))continue;
     const elements={question:record.question,image:record.index,size:record.size,boxes:record.boxes,labels:record.labels};
     if(!validElementGeometry(elements))continue;
     if(typeof record.originalData==='string'&&record.originalData){
@@ -136,11 +138,17 @@ function restoreElementMarks(records) {
     item.elements=elements;
     if(editingJson)continue;
     card._elementOwner=record.index;card._elementItem=item;card.dataset.elementOwner=record.index;$('.q-type',card).disabled=true;
-    const options=$('[data-f="criteria"]',card);if(options){options.disabled=true;ChoiceEditor.setReadOnly(card);const note=document.createElement('small');note.className='muted';note.textContent=t('Edit options in Mark elements.');(card.querySelector('.choice-editor')||options).after(note);}
+    const options=$('[data-f="criteria"]',card);if(options){options.disabled=true;window.ChoiceEditor.setReadOnly(card);const note=document.createElement('small');note.className='muted';note.textContent=t('Edit options in Mark elements.');(card.querySelector('.choice-editor')||options).after(note);}
     $('.q-name',card).addEventListener('input',e=>{item.elements.question=e.target.value;});
   }
   renderSelectedMedia();updateMediaEvidence();if(!editingJson)syncRequest();
 }
 function syncElementIndices() {
-  selectedMedia.forEach((item,index)=>{if(!item.elements)return;item.elements.image=index;const card=[...document.querySelectorAll('.question')].find(q=>$('.q-name',q).value===item.elements.question);if(card){card._elementOwner=index;card._elementItem=item;card.dataset.elementOwner=index;}});
+  window.BasalUI.selectedMedia.forEach((item,index)=>{if(!item.elements)return;item.elements.image=index;const card=[...document.querySelectorAll('.question')].find(q=>$('.q-name',q).value===item.elements.question);if(card){card._elementOwner=index;card._elementItem=item;card.dataset.elementOwner=index;}});
 }
+  Object.assign(window, {
+    updateMediaEvidence, detachElementQuestion, removeElementQuestion, clearElementQuestions,
+    openElementsEditor, validElementGeometry, elementPresetData, restorePresetMediaFallback,
+    restoreElementMarks, syncElementIndices,
+  });
+})();
