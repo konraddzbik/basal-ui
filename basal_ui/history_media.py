@@ -14,7 +14,7 @@ def walk_media(value, context=None, path=()):
             if isinstance(item, str) and (
                 (context == "native" and key == "data")
                 or (context == "alias" and key == "data")
-                or (context == "payload" and key in ("data", "url"))
+                or (context in ("payload", "audio_payload") and key in ("data", "url"))
                 or (
                     context == "decision"
                     and kind in ("input_image", "input_audio")
@@ -30,6 +30,8 @@ def walk_media(value, context=None, path=()):
                 child_context = "alias"
             elif not path and key == "input":
                 child_context = "decision"
+            elif context == "decision" and kind == "input_audio" and key in ("input_audio", "audio_url"):
+                child_context = "audio_payload"
             elif (
                 context == "decision"
                 and kind in ("input_image", "input_audio")
@@ -74,12 +76,5 @@ def audio_paths(value, context=None, path=()):
             media_context == "alias" and media_path[0] == "audio"
         ):
             yield media_path, item
-        elif media_context == "payload" and media_path[-1] in ("data", "url"):
-            # Audio payload contexts are entered only through input_audio/audio_url below.
-            parent = media_path[:-1]
-            if parent[-1] in ("input_audio", "audio_url"):
-                yield media_path, item
-        elif (
-            media_context == "decision" and kind == "input_audio" and media_path[-1] in ("data", "audio_url", "content")
-        ):
+        elif media_context == "audio_payload":
             yield media_path, item
