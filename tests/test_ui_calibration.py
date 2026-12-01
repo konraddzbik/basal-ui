@@ -1310,3 +1310,26 @@ def test_refit_uses_declared_paired_revision_not_baseline_revision(tmp_path, mon
         assert job["phase"] == "done_with_warnings", job
         fitted = json.loads(Path(job["result"]["file"]).read_text())["fitted_on"]
         assert fitted["revision"] == "producer" and fitted["layout"] == "qfirst"
+
+
+def test_calibration_stem_skips_orphan_saved_rows(tmp_path):
+    (tmp_path / "fit.rows.jsonl").write_text("{}\n")
+    assert calibration.unique_path(tmp_path, "fit").name == "fit-1.json"
+
+
+def test_calibration_capture_excludes_output_from_other_threads():
+    logged = []
+    writer = calibration._Lines(SimpleNamespace(append=logged.append))
+    thread = threading.Thread(target=lambda: writer.write("server output\n"))
+    thread.start()
+    thread.join()
+    writer.write("calibration output\n")
+    assert writer.lines == ["calibration output"]
+    assert logged == ["calibration output"]
+
+
+def test_calibration_summary_ignores_non_file_report_path(tmp_path):
+    fitted = tmp_path / "fit.json"
+    fitted.write_text(json.dumps(FITTED))
+    fitted.with_suffix(".report.txt").mkdir()
+    assert calibration.summary(fitted)["has_report"] is False

@@ -10,7 +10,9 @@ import io
 import json
 import os
 import shutil
+import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -23,25 +25,38 @@ TARGETS = ("0.01", "0.05")
 
 
 class _Lines(io.TextIOBase):
-    """basal-calibrate's stdout and stderr, line by line into the job's log; `lines` keeps them for the report."""
+    """Capture calibration-thread output while forwarding unrelated server output."""
 
     def __init__(self, log):
         self.log, self.lines, self.buffer = log, [], ""
+        self.thread = threading.get_ident()
+        self.lock = threading.Lock()
+        self.original_stdout, self.original_stderr = sys.stdout, sys.stderr
 
     def writable(self):
         return True
 
     def write(self, text):
-        self.buffer += text
-        *done, self.buffer = self.buffer.split("\n")
-        for line in done:
-            self.log.append(line)
-            self.lines.append(line)
+        if threading.get_ident() != self.thread:
+            self.original_stdout.write(text)
+            return len(text)
+        with self.lock:
+            self.buffer += text
+            *done, self.buffer = self.buffer.split("\n")
+            for line in done:
+                self.log.append(line)
+                self.lines.append(line)
         return len(text)
 
     def flush(self):
-        if self.buffer:
-            self.write("\n")
+        if threading.get_ident() != self.thread:
+            self.original_stdout.flush()
+            return
+        with self.lock:
+            if self.buffer:
+                self.log.append(self.buffer)
+                self.lines.append(self.buffer)
+                self.buffer = ""
 
 
 def load(path) -> dict:
@@ -116,7 +131,8 @@ def summary(path, local_dir=None) -> dict:
     basal-serve warns at start-up)."""
     cal = json.loads(Path(path).read_text(encoding="utf-8"))
     report_path = Path(path).with_suffix(".report.txt")
-    warnings = report_warnings(report_path.read_text(encoding="utf-8")) if report_path.exists() else []
+    has_report = report_path.is_file() and not report_path.is_symlink()
+    warnings = report_warnings(report_path.read_text(encoding="utf-8")) if has_report else []
     out = {
         "warnings": warnings,
         "fitted_on": cal.get("fitted_on"),
@@ -126,7 +142,7 @@ def summary(path, local_dir=None) -> dict:
         "task_thresholds": cal.get("task_thresholds") or {},
         "temperature_per_prim": cal.get("temperature_per_prim"),
         "engine": cal.get("engine"),
-        "has_report": Path(path).with_suffix(".report.txt").exists(),
+        "has_report": has_report,
         "imported": Path(path).name.startswith("imported-"),
     }
     if local_dir:  # basal-serve's own check, with --model the local directory as basal-ui starts it
@@ -231,7 +247,14 @@ def unique_path(directory, stem) -> Path:
     directory = Path(directory)
     candidate = directory / f"{stem}.json"
     index = 1
-    while candidate.exists() or candidate.with_suffix(".report.txt").exists():
+    while (
+        candidate.exists()
+        or candidate.is_symlink()
+        or candidate.with_suffix(".report.txt").exists()
+        or candidate.with_suffix(".report.txt").is_symlink()
+        or candidate.with_suffix(".rows.jsonl").exists()
+        or candidate.with_suffix(".rows.jsonl").is_symlink()
+    ):
         candidate = directory / f"{stem}-{index}.json"
         index += 1
     return candidate
@@ -245,28 +268,33 @@ def import_file(model_id, settings_mod, source) -> Path:
     directory = settings_mod.calibrations_dir(model_id)
     directory.mkdir(parents=True, exist_ok=True)
     target = unique_path(directory, f"imported-{time.strftime('%Y%m%d-%H%M%S')}-{source.stem}")
-    # Reserve both names exclusively so imports never replace a calibration or its report.
     while True:
+        report_target = target.with_suffix(".report.txt")
+        report_reserved = target_reserved = False
         try:
+            report_fd = os.open(report_target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(report_fd)
+            report_reserved = True
             fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             os.close(fd)
+            target_reserved = True
             break
         except FileExistsError:
+            if target_reserved:
+                target.unlink(missing_ok=True)
+            if report_reserved:
+                report_target.unlink(missing_ok=True)
             target = unique_path(directory, target.stem)
     try:
         shutil.copyfile(source, target)
         report = source.with_suffix(".report.txt")
-        if report.exists():
-            report_target = target.with_suffix(".report.txt")
-            fd = os.open(report_target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(fd)
-            try:
-                shutil.copyfile(report, report_target)
-            except BaseException:
-                report_target.unlink(missing_ok=True)
-                raise
+        if report.is_file():
+            shutil.copyfile(report, report_target)
+        else:
+            report_target.unlink(missing_ok=True)
     except BaseException:
         target.unlink(missing_ok=True)
+        report_target.unlink(missing_ok=True)
         raise
     return target
 
@@ -533,25 +561,21 @@ def run_calibration(
                     del row_argv[index : index + 2]
                 output_file = Path(out_path)
                 previous = output_file.stat().st_mtime_ns if output_file.exists() else None
-                try:
-                    _basal_calibrate(job, row_argv, writer)
-                finally:
-                    writer.lines = [
-                        line.replace(str(projected_rows), str(input_path)).replace(
-                            str(Path(temporary) / "baseline.json"), str(selected or "none")
-                        )
-                        for line in writer.lines
-                    ]
-                    if (
-                        not advanced.get("report_only")
-                        and output_file.exists()
-                        and output_file.stat().st_mtime_ns != previous
-                    ):
-                        result = json.loads(output_file.read_text(encoding="utf-8"))
-                        result["baseline"] = str(selected) if projected else "none"
-                        output_file.write_text(
-                            json.dumps(result, indent=1, ensure_ascii=False) + "\n", encoding="utf-8"
-                        )
+                _basal_calibrate(job, row_argv, writer)
+                if (
+                    not advanced.get("report_only")
+                    and output_file.exists()
+                    and output_file.stat().st_mtime_ns != previous
+                ):
+                    result = json.loads(output_file.read_text(encoding="utf-8"))
+                    result["baseline"] = str(selected) if projected else "none"
+                    output_file.write_text(json.dumps(result, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+                writer.lines = [
+                    line.replace(str(projected_rows), str(input_path)).replace(
+                        str(Path(temporary) / "baseline.json"), str(selected or "none")
+                    )
+                    for line in writer.lines
+                ]
         elif in_process:
             job.progress("calibrating (engine in basal-ui's process)")
             _basal_calibrate(job, argv, writer)

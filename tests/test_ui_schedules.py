@@ -116,6 +116,8 @@ def test_daily_catchup_and_empty_scan_clock(tmp_path, monkeypatch):
     assert scheduler._due(spec, datetime(2026, 11, 6, 10))
     spec["catch_up"] = False
     assert not scheduler._due(spec, datetime(2026, 11, 8, 9))
+    assert scheduler._due(spec, datetime(2026, 11, 8, 10, 4, 30))
+    assert not scheduler._due(spec, datetime(2026, 11, 8, 10, 5, 1))
 
 
 def test_history_stem_rotation_and_corruption(tmp_path, monkeypatch):
@@ -331,9 +333,9 @@ def test_cancel_does_not_replace_output(client, child, tmp_path, monkeypatch, sh
     row = client.get("/api/schedules/nightly/runs").json()["runs"][0]
     assert row["cancelled"] == ("cancelled during shutdown" if shutdown else "cancelled by user")
     state = settings.schedule_state("nightly")
+    assert not state.get("processed")
     if shutdown:
         assert state["scan"]["items"] == [str(inputs / "a.jsonl")]
-        assert not state.get("processed")
 
 
 def test_concurrent_process_updates_preserve_schedules(tmp_path, monkeypatch):
@@ -1378,3 +1380,74 @@ def test_history_interruption_does_not_replay_settled_skip(client, child, tmp_pa
     assert protected.read_text() == "existing answers"
     assert [body["state"] for _, body in child.seen] == ["c"]
     assert not client.get("/api/schedules").json()["schedules"][0]["paused"]
+
+
+def test_completed_scan_prunes_only_missing_processed_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    inputs, outputs = tmp_path / "input", tmp_path / "output"
+    inputs.mkdir()
+    outputs.mkdir()
+    existing = inputs / "kept.jsonl"
+    existing.write_text(item())
+    scheduler = schedules.Schedules(settings, object(), None)
+    spec = scheduler.create(definition(inputs, outputs, interval={"every_minutes": 1}))
+    settings.update_schedule_state(
+        spec["id"],
+        lambda state: state.update(
+            processed={
+                str(existing.resolve()): [existing.stat().st_size, existing.stat().st_mtime_ns],
+                str(inputs / "deleted.jsonl"): [1, 2],
+            }
+        ),
+    )
+    assert scheduler.run_due(1000)["status"] == "no_new_files"
+    assert settings.schedule_state(spec["id"])["processed"] == {
+        str(existing.resolve()): [existing.stat().st_size, existing.stat().st_mtime_ns]
+    }
+
+
+def test_manual_batch_contention_scans_every_due_daily_schedule(client, child, tmp_path, monkeypatch):
+    import threading
+
+    inputs = tmp_path / "input"
+    inputs.mkdir()
+    (inputs / "scheduled.jsonl").write_text(item("scheduled"))
+    manual = tmp_path / "manual.jsonl"
+    manual.write_text(item("manual"))
+    for schedule_id in ("morning", "evening"):
+        output = tmp_path / schedule_id
+        output.mkdir()
+        assert (
+            client.post(
+                "/api/schedules",
+                json=definition(inputs, output, id=schedule_id, interval={"daily_at": "10:00"}),
+            ).status_code
+            == 201
+        )
+
+    started = threading.Event()
+    child.gate.clear()
+    original_wait = child.gate.wait
+
+    def observed_wait(timeout=None):
+        started.set()
+        return original_wait(timeout)
+
+    monkeypatch.setattr(child.gate, "wait", observed_wait)
+    assert client.post("/api/batch", json={"id": "mini", "input": str(manual)}).status_code == 202
+    assert started.wait(10)
+    scheduler = client.app.state.schedules
+    assert scheduler.run_due(datetime(2026, 11, 6, 10, 4))["status"] == "queued"
+    for schedule_id in ("morning", "evening"):
+        assert settings.schedule_state(schedule_id)["scan"]["items"] == [str(inputs / "scheduled.jsonl")]
+
+    manual_job = scheduler.fleet.jobs.get("batch")
+    child.gate.set()
+    manual_job.thread.join(30)
+    assert not manual_job.thread.is_alive()
+    assert scheduler.run_due(datetime(2026, 11, 6, 10, 5))["status"] == "started"
+    scheduler.active[2].thread.join(30)
+    assert scheduler.run_due(datetime(2026, 11, 6, 10, 6))["status"] == "started"
+    scheduler.active[2].thread.join(30)
+    scheduler.run_due(datetime(2026, 11, 6, 10, 7))
+    assert [body["state"] for _, body in child.seen] == ["manual", "scheduled", "scheduled"]

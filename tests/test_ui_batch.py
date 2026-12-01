@@ -806,3 +806,15 @@ def test_rank_passes_through_and_records_history_and_stats(client, child):
         "questions": 1,
         "avg_best_prob": None,
     }
+
+
+def test_batch_output_pagination_rejects_malformed_rows(client, child, tmp_path):
+    source = tmp_path / "items.jsonl"
+    source.write_text(json.dumps({"state": "s", "question": "q", "options": ["a", "b"]}) + "\n")
+    assert client.post("/api/batch", json={"id": "mini", "input": str(source)}).status_code == 202
+    job = wait_batch(client)
+    assert job["phase"] == "done"
+    Path(job["result"]["output"]).write_text('{"valid":true}\nnot-json\n')
+    response = client.get("/api/batch/rows")
+    assert response.status_code == 400
+    assert "line 2" in response.json()["detail"]

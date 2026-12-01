@@ -559,3 +559,45 @@ def test_bench_flag_probe_reads_installed_parser_declarations(monkeypatch, sourc
         assert engine.bench_flags() == expected
     finally:
         engine.bench_flags.cache_clear()
+
+
+def test_cancelled_benchmark_drains_concurrent_requests_before_client_close(tmp_path):
+    class HoldingFleet:
+        def __init__(self):
+            self.calls = 0
+            self.started = asyncio.Event()
+            self.closed_on_cancel = []
+
+        async def adecide(self, model_id, request_body, source, client):
+            self.calls += 1
+            if self.calls > bench.WARMUP:
+                if self.calls == bench.WARMUP + 2:
+                    self.started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    self.closed_on_cancel.append(client.is_closed)
+                    raise
+            return httpx.Response(200, json={}, request=httpx.Request("POST", "http://x"))
+
+    async def scenario():
+        fleet = HoldingFleet()
+        job = Job("benchmark", "m", "set", LogBuffer())
+        task = asyncio.create_task(
+            bench.run_benchmark(
+                fleet,
+                "m",
+                [str(write_set(tmp_path / "set.jsonl", [0]))],
+                "set",
+                job,
+                n_seq=0,
+                n_conc=2,
+            )
+        )
+        await fleet.started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert fleet.closed_on_cancel == [False, False]
+
+    asyncio.run(scenario())

@@ -305,3 +305,54 @@ def test_app_shutdown_finishes_the_inspector_worker_before_closing_statistics(tm
     with TestClient(app, base_url="http://127.0.0.1") as client:
         assert client.post("/api/inspect", json={"id": BF16.id}).status_code == 202
         assert running.wait(3)
+
+
+def test_unexpected_inspection_worker_failure_clears_state_and_reservation(client, monkeypatch):
+    crashed = threading.Event()
+
+    class BrokenWorker(StubExplainer):
+        def __init__(self, args):
+            super().__init__(args)
+
+            async def worker():
+                crashed.set()
+                raise RuntimeError("inspection worker crashed")
+
+            self.srv.worker = worker
+
+    monkeypatch.setattr(inspect, "Explainer", BrokenWorker)
+    assert client.post("/api/inspect", json={"id": "mini"}).status_code == 202
+    assert crashed.wait(3)
+    state = client.get("/api/inspect").json()
+    assert state["state"] == "error" and state["model"] is None
+    assert "inspection worker crashed" in state["error"]
+    assert client.fleet.reserved == {}
+
+
+def test_stopping_during_explain_returns_an_error_and_releases_inspection(client, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    responses = []
+
+    class SlowExplain(StubExplainer):
+        def explain(self, body):
+            entered.set()
+            release.wait(5)
+            return super().explain(body)
+
+    monkeypatch.setattr(inspect, "Explainer", SlowExplain)
+    assert client.post("/api/inspect", json={"id": "mini"}).status_code == 202
+    assert wait_ready(client)["state"] == "ready"
+    request = threading.Thread(
+        target=lambda: responses.append(client.post("/viz/api/explain", json={"state": "s", "questions": {}}))
+    )
+    request.start()
+    try:
+        assert entered.wait(3)
+        assert client.delete("/api/inspect").json()["state"] == "idle"
+    finally:
+        release.set()
+        request.join(5)
+    assert not request.is_alive()
+    assert responses[0].status_code >= 400
+    assert "inspection session stopped" in responses[0].json()["error"]
+    assert client.fleet.reserved == {}

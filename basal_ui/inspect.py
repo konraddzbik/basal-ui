@@ -53,10 +53,19 @@ def inspect_app(explainer_fn, examples_fn, lifespan=None):
         ex, unavailable = current()
         if unavailable:
             return unavailable
+        generation = ex._generation
         try:
             body = await request.json()
-            res = await asyncio.get_running_loop().run_in_executor(None, ex.explain, explained(body))
-            return JSONResponse(compare_served(res, await ex.srv.decide(body)))
+            async with ex._explain_lock:
+                if ex._generation != generation:
+                    raise RuntimeError("inspection session stopped")
+                res = await asyncio.get_running_loop().run_in_executor(None, ex.explain, explained(body))
+                if ex._generation != generation:
+                    raise RuntimeError("inspection session stopped")
+                served = await ex.srv.decide(body)
+                if ex._generation != generation:
+                    raise RuntimeError("inspection session stopped")
+            return JSONResponse(compare_served(res, served))
         except Exception as e:  # noqa: BLE001
             return JSONResponse({"error": str(e)}, status_code=http_status(e))
 
@@ -129,6 +138,7 @@ class Inspector:
         self.lock = threading.RLock()
         self.worker_done = threading.Event()
         self.worker_done.set()
+        self.ex_generation = None
 
     def bind(self, loop):
         """The event loop of basal-ui's HTTP server (captured at start-up)."""
@@ -148,9 +158,11 @@ class Inspector:
                 raise Cancelled()
             gen = self.gen
             self.model, self.state_name, self.error = variant.id, "loading", None
-            self.calibration = calibration
         job.progress("loading model")
         if job.cancel.is_set():
+            with self.lock:
+                if gen == self.gen:
+                    self.model, self.state_name, self.error, self.calibration = None, "idle", None, None
             raise Cancelled()
         mlx = variant.port.startswith("MLX")  # basal-viz --mode mlx: the MLX engine's layers, on the Mac's GPU
         try:
@@ -173,30 +185,55 @@ class Inspector:
         async def start_worker():
             with self.lock:
                 if gen != self.gen or job.cancel.is_set():
+                    if gen == self.gen:
+                        self.model, self.state_name, self.error, self.calibration = None, "idle", None, None
                     return False
-                ex.name = ex.info["model"] = variant.id  # a cache snapshot directory would show its commit hash
+                ex.name = ex.info["model"] = variant.id
+                ex._explain_lock = asyncio.Lock()
+                ex._generation = gen
+                completion = threading.Event()
 
                 def finished(task):
                     try:
-                        if on_exit is not None:
+                        try:
+                            exc = task.exception()
+                        except asyncio.CancelledError:
+                            exc = None
+                        with self.lock:
+                            current = gen == self.gen
+                            if current:
+                                self.ex, self.worker, self.ex_generation = None, None, None
+                                self.model = None
+                                self.state_name = "error" if exc is not None else "idle"
+                                self.error = str(exc) if exc is not None else None
+                        if current and on_exit is not None:
                             on_exit()
+                        if current and exc is not None:
+                            gc.collect()
+                            self._free_engine_memory()
                     finally:
-                        self.worker_done.set()
+                        completion.set()
 
-                self.worker_done.clear()
+                self.worker_done = completion
                 self.worker = self.loop.create_task(ex.srv.worker())
                 self.worker.add_done_callback(finished)
                 self.ex = ex
+                self.ex_generation = gen
                 self.state_name = "ready"
                 return True
 
-        # Do not hold the inspector lock while waiting for the event loop: stop() must be able to invalidate a load
-        # whose worker has not been scheduled yet. Publication and the generation check run together on that loop.
-        if not asyncio.run_coroutine_threadsafe(start_worker(), self.loop).result():
+        try:
+            if not asyncio.run_coroutine_threadsafe(start_worker(), self.loop).result():
+                raise Cancelled()
+        except BaseException:
+            with self.lock:
+                if gen == self.gen and self.state_name == "loading":
+                    self.ex, self.worker, self.ex_generation = None, None, None
+                    self.model, self.state_name, self.error, self.calibration = None, "idle", None, None
             del ex
             gc.collect()
             self._free_engine_memory()
-            raise Cancelled()
+            raise
         return {"model": variant.id, "info": ex.info}
 
     @staticmethod
@@ -213,10 +250,14 @@ class Inspector:
             self.gen += 1
             was_loading = self.state_name == "loading"
             worker, self.worker = self.worker, None
+            done = self.worker_done
+            if self.ex is not None:
+                self.ex._generation = -1
             self.ex, self.model, self.state_name, self.error, self.calibration = None, None, "idle", None, None
+            self.ex_generation = None
             if worker is not None:
                 self.loop.call_soon_threadsafe(worker.cancel)
-        exited = worker is None or self.worker_done.wait(timeout=5)
+        exited = worker is None or done.wait(timeout=5)
         if exited and not was_loading:
             gc.collect()
             self._free_engine_memory()

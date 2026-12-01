@@ -587,5 +587,22 @@ def run_scheduled(
 
 def rows(output_path, offset=0, limit=100) -> dict:
     """A page of a batch output file: {"rows", "total"}."""
-    lines = [line for line in Path(output_path).read_text(encoding="utf-8").splitlines() if line.strip()]
-    return {"rows": [json.loads(line) for line in lines[offset : offset + limit]], "total": len(lines)}
+    path = Path(output_path)
+    page, total = [], 0
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for number, line in enumerate(stream, 1):
+                if not line.strip():
+                    continue
+                try:
+                    value = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"invalid Batch output at line {number}: {exc}") from exc
+                if not isinstance(value, dict):
+                    raise ValueError(f"invalid Batch output at line {number}: expected an object")
+                if offset <= total < offset + limit:
+                    page.append(value)
+                total += 1
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"invalid Batch output: {exc}") from exc
+    return {"rows": page, "total": total}

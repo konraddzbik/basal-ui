@@ -53,8 +53,10 @@ def validate(definition):
         if type(definition.get(key, False)) is not bool:
             raise ValueError(f"{key} must be a boolean")
     paused_reason = definition.get("paused_reason")
-    if paused_reason is not None and (not isinstance(paused_reason, str) or len(paused_reason) > 200):
-        raise ValueError("paused_reason must be a string of at most 200 characters")
+    if paused_reason is not None and (
+        not isinstance(paused_reason, str) or not paused_reason.strip() or len(paused_reason) > 200
+    ):
+        raise ValueError("paused_reason must be a non-empty string of at most 200 characters")
     schedule_id = definition.get("id") or uuid.uuid4().hex[:12]
     if not isinstance(schedule_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", schedule_id):
         raise ValueError("id must be 1..40 lowercase letters, digits or hyphens, starting with a letter or digit")
@@ -208,7 +210,7 @@ class Schedules:
             latest_slot = datetime.combine(current.date() - timedelta(days=1), slot_time).timestamp()
         if spec["catch_up"]:
             return (last is None and current.timestamp() >= today_slot) or (last is not None and last < latest_slot)
-        return today_slot <= now.timestamp() < today_slot + 5 * 60 and (last is None or last < today_slot)
+        return today_slot <= current.timestamp() < today_slot + 5 * 60 and (last is None or last < today_slot)
 
     def _record(self, spec, row, checkpoint=False):
         try:
@@ -259,11 +261,10 @@ class Schedules:
             rows=result.get("items", 0),
             errors=result.get("errors", 0),
         )
-        interrupted = state["phase"] == "cancelled" and job.cancel_reason == "shutdown"
+        interrupted = state["phase"] == "cancelled"
         if state["phase"] == "cancelled":
-            row["cancelled"] = "cancelled during shutdown" if interrupted else "cancelled by user"
-            if interrupted:
-                row.pop("_matched", None)
+            row["cancelled"] = "cancelled during shutdown" if job.cancel_reason == "shutdown" else "cancelled by user"
+            row.pop("_matched", None)
         elif state["phase"] not in ("done", "done_with_warnings"):
             row.update(error=state.get("error") or state["phase"], errors=1)
         elif row["errors"]:
@@ -475,6 +476,8 @@ class Schedules:
                             "_matched": str(matched),
                         }
                         self._record(spec, row)
+                        if sid not in self.pending:
+                            break
                         queue.pop(0)
                         outcome = "failed"
                         if sid not in self.pending:
@@ -503,6 +506,8 @@ class Schedules:
                     }
                     if not spec["overwrite"] and output.exists():
                         self._record(spec, {**row, "skipped": "output exists"})
+                        if sid not in self.pending:
+                            break
                         queue.pop(0)
                         outcome = "skipped"
                         continue
@@ -511,6 +516,8 @@ class Schedules:
                     except (KeyError, RuntimeError) as exc:
                         reason = "model not loaded" if isinstance(exc, KeyError) else "model not ready"
                         self._record(spec, {**row, "skipped": reason})
+                        if sid not in self.pending:
+                            break
                         queue.pop(0)
                         outcome = "skipped"
                         continue
@@ -529,6 +536,8 @@ class Schedules:
                             self.pending.pop(sid, None)
                             break
                         self._record(spec, {**row, "skipped": "model not loaded"})
+                        if sid not in self.pending:
+                            break
                         queue.pop(0)
                         outcome = "skipped"
                         continue
@@ -537,9 +546,12 @@ class Schedules:
                             self.pending.pop(sid, None)
                             break
                         if "already running" in str(exc):
-                            return {"status": "queued"}
+                            outcome = "queued"
+                            break
                         if "model changed during job preparation" in str(exc):
                             self._record(spec, {**row, "skipped": "model not ready"})
+                            if sid not in self.pending:
+                                break
                             queue.pop(0)
                             outcome = "skipped"
                             continue
@@ -549,6 +561,8 @@ class Schedules:
                             {**row, "error": detail["detail"], "code": detail.get("code"), "errors": 1},
                             checkpoint=True,
                         )
+                        if sid not in self.pending:
+                            break
                         queue.pop(0)
                         outcome = "failed"
                         if sid not in self.pending:
@@ -561,6 +575,18 @@ class Schedules:
                     running = True
                     break
                 if not running and not queue and sid in self.pending:
+                    input_root = Path(spec["input_dir"]).resolve()
+
+                    def prune_processed(state, input_root=input_root):
+                        state["processed"] = {
+                            path: signature
+                            for path, signature in state.get("processed", {}).items()
+                            if Path(path).parent == input_root and Path(path).is_file() and not Path(path).is_symlink()
+                        }
+
+                    if not self.settings.update_schedule_state(sid, prune_processed, expected_spec=spec):
+                        self.pending.pop(sid, None)
+                        continue
                     self.settings.complete_schedule_scan(spec, self.pending[sid]["scan"])
                     self.pending.pop(sid, None)
             return {"status": "started", "job": started} if started is not None else {"status": outcome}

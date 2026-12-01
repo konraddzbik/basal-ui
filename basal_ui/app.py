@@ -2475,6 +2475,7 @@ def create_app(
         if job is not None and job.running:
             raise HTTPException(409, "the inspector is loading a model")
         inspector.stop()
+        fleet.release("inspect")
         try:
             fleet.reserve("inspect", catalog.assess(variant, current).est_memory_bytes)
         except RuntimeError as exc:
@@ -2500,6 +2501,7 @@ def create_app(
         fleet.jobs.cancel("inspect")
         inspector.stop()
         fleet.event("info", "inspector stopped")
+        fleet.release("inspect")
         return inspector.state()
 
     @app.get("/api/inspect")
@@ -2836,7 +2838,10 @@ def create_app(
     def get_batch_rows(offset: int = 0, limit: int = 100):
         from . import batch
 
-        return batch.rows(batch_output(), max(0, offset), max(1, min(limit, 1000)))
+        try:
+            return batch.rows(batch_output(), max(0, offset), max(1, min(limit, 1000)))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.get("/api/batch/download")
     def download_batch():
