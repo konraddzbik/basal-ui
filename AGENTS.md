@@ -31,7 +31,7 @@ flowchart LR
 
 | Path | Purpose |
 |---|---|
-| `basal_ui/` | Python package. Feature modules: `catalog`, `hardware`, `backends`, `options`, `calibration`, `bench`, `batch`, `inspect`, `auth`, `history`, `stats`, `settings`, `jobs`, `updates` |
+| `basal_ui/` | Python package. Feature modules: `catalog`, `hardware`, `backends`, `options`, `calibration`, `bench`, `batch`, `inspect`, `auth`, `history`, `stats`, `settings`, `jobs`, `processes`, `updates` |
 | `basal_ui/static/` | Plain HTML/JS/CSS SPA with no build step. Basecoat, fonts, and vendor assets are bundled locally, with no CDN (ADR 0001) |
 | `basal_ui/examples/` | Bundled example requests, shipped as package-data |
 | `tests/` | Unit tests (`test_ui_<area>.py`, grouped by topic rather than one file per module) |
@@ -73,6 +73,7 @@ After `make engine`, running `make install` restores the pinned Engine.
 - `basal_ui/__main__.py`: console entry point (`basal-ui`).
 - `basal_ui/app.py`: app factory, routes, lifespan, static mounting, `/viz` (embeds the Engine's inspection app).
 - `basal_ui/fleet.py`: `Runner` (one `basal-serve` child), `Fleet` (runners, downloads, logs, jobs, stats/history recording).
+- `basal_ui/processes.py`: shared subprocess-group startup, cancellation, and cleanup.
 - `basal_ui/gateway.py`, `basal_ui/compat.py`: external API and request-shape translation.
 - `basal_ui/stats.py`, `basal_ui/traffic.py`: persisted lifetime usage and process-local rolling traffic, recorded through Fleet. Rolling data is neither persisted nor merged; see `docs/API.md` for window/reset semantics.
 - `basal_ui/addons.py`: allowlisted Engine extra installation, installed-metadata requirements, environment/version/source safeguards and the `engine-addon` job.
