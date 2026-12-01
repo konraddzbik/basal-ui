@@ -2,7 +2,7 @@
 
 This release adds model orchestration, scheduled inference, and new ways to build, serve and revisit Decisions.
 
-- Keep storage locking and atomic private writes in `basal_ui.storage`, and share one nested media-context walker across History consumers.
+- Keep persistence primitives in `basal_ui.storage`, share History's media-context walker, and retain key digests in Gateway-owned state.
 
 ## Interface
 
