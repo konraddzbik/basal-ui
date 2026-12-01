@@ -727,7 +727,7 @@ def test_configured_admin_secret_authenticates_real_gateway_and_is_not_persisted
         assert response.status_code == 200
         assert "basal_ui_models_loaded 0" in response.text
         assert secret not in (tmp_path / "settings.json").read_text()
-        key_file = settings._keys_path()
+        key_file = settings.keys_file(hashlib.sha256(secret.encode()).hexdigest())
         assert secret not in key_file.read_text()
         assert hashlib.sha256(secret.encode()).hexdigest() in key_file.read_text()
     finally:
