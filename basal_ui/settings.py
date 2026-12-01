@@ -755,8 +755,17 @@ def keys() -> list[dict]:
     return value if isinstance(value, list) else []
 
 
+class KeyFileOwner:
+    """Per-Gateway state for this process's internal API-key digest."""
+
+    __slots__ = ("internal_sha256",)
+
+    def __init__(self):
+        self.internal_sha256 = None
+
+
 @locked
-def create_key(name: str) -> tuple[dict, str]:
+def create_key(name: str, owner: KeyFileOwner | None = None) -> tuple[dict, str]:
     """A new API key -> (its public record, the secret). Only the secret's SHA-256 is stored: the secret is returned
     this once."""
     if not isinstance(name, str) or not KEY_NAME.fullmatch(name):
@@ -776,12 +785,12 @@ def create_key(name: str) -> tuple[dict, str]:
     }
     data["api_keys"] = [*records, record]
     save(data)
-    _sync_key_files(data)
+    _sync_key_files(data, owner)
     return {k: v for k, v in record.items() if k != "sha256"}, secret
 
 
 @locked
-def delete_key(name: str) -> None:
+def delete_key(name: str, owner: KeyFileOwner | None = None) -> None:
     """Revoke a key: a running basal-serve re-reads the key file on its next request."""
     data = load()
     records = data.get("api_keys", [])
@@ -790,7 +799,7 @@ def delete_key(name: str) -> None:
         raise ValueError(f"unknown API key {name!r}")
     data["api_keys"] = remaining
     save(data)
-    _sync_key_files(data)
+    _sync_key_files(data, owner)
 
 
 # Each basal-ui process writes a key file next to the settings file: <stem>.keys-<pid>.json holds the user's keys
@@ -838,7 +847,7 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def _sync_key_files(data: dict) -> None:
+def _sync_key_files(data: dict, owner: KeyFileOwner | None = None) -> None:
     """Rewrite every live instance's key file with the current user keys; drop the files of dead processes."""
     settings_path = _settings_path()
     prefix = f"{settings_path.stem}.keys-"
@@ -854,18 +863,31 @@ def _sync_key_files(data: dict) -> None:
         if not _alive(pid):
             path.unlink(missing_ok=True)
             continue
-        try:
-            internal = [r for r in json.loads(path.read_text(encoding="utf-8"))["keys"] if r.get("admin")]
-        except (OSError, ValueError, KeyError, TypeError):
-            internal = []
+        if pid == os.getpid() and owner is not None:
+            internal = (
+                [{"name": "basal-ui", "sha256": owner.internal_sha256, "admin": True}] if owner.internal_sha256 else []
+            )
+        elif pid == os.getpid():
+            try:
+                records = json.loads(path.read_text(encoding="utf-8"))["keys"]
+                internal = [record for record in records if isinstance(record, dict) and record.get("admin")]
+            except (OSError, ValueError, KeyError, TypeError):
+                internal = []
+        else:
+            try:
+                internal = [r for r in json.loads(path.read_text(encoding="utf-8"))["keys"] if r.get("admin")]
+            except (OSError, ValueError, KeyError, TypeError):
+                internal = []
         storage.write_private(path, json.dumps({"keys": _user_records(data) + internal}, indent=2))
 
 
 @locked
-def keys_file(internal_sha256: str) -> Path:
+def keys_file(internal_sha256: str, owner: KeyFileOwner | None = None) -> Path:
     """This process's API server key file (format: basal_ui/auth.py): the user's keys and this app's own admin key."""
 
     path = _keys_path()
+    if owner is not None:
+        owner.internal_sha256 = internal_sha256
     records = _user_records(load()) + [{"name": "basal-ui", "sha256": internal_sha256, "admin": True}]
     storage.write_private(path, json.dumps({"keys": records}, indent=2))
     return path

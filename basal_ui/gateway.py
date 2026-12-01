@@ -319,6 +319,7 @@ class Gateway:
         self.lock = threading.RLock()
         self.server = self.thread = self.snapshot = self.keys = None
         self.error = None
+        self.key_file_owner = settings_mod.KeyFileOwner()
 
     def start(self):
         import uvicorn
@@ -361,7 +362,7 @@ class Gateway:
                     return self.status()
             keys = None
             if config["require_key"]:
-                keys = ApiKeys(self.settings_mod.keys_file(self.fleet.internal_sha256()))
+                keys = ApiKeys(self.settings_mod.keys_file(self.fleet.internal_sha256(), owner=self.key_file_owner))
             app = build_app(self.fleet, self.stats, keys, config["cors_origins"], config["mcp"], host)
             server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
             thread = threading.Thread(target=server.run, name="basal-ui-gateway", daemon=True)

@@ -745,7 +745,7 @@ def create_app(
     @app.post("/api/serve/keys", status_code=201)
     def post_key(body: dict = Body(...)):
         try:
-            record, secret = settings_mod.create_key(body.get("name"))
+            record, secret = settings_mod.create_key(body.get("name"), owner=gateway.key_file_owner)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {**record, "key": secret}
@@ -753,7 +753,7 @@ def create_app(
     @app.delete("/api/serve/keys/{name}")
     def remove_key(name: str):
         try:
-            settings_mod.delete_key(name)
+            settings_mod.delete_key(name, owner=gateway.key_file_owner)
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
         return {"deleted": name}

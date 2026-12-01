@@ -6,13 +6,14 @@ import secrets
 import threading
 from pathlib import Path
 
-SETTINGS_PATH = Path(os.environ.get("BASAL_UI_CONFIG", "~/.config/basal-ui/settings.json")).expanduser()
 _LOCK = threading.RLock()
 _LOCK_STATE = threading.local()
 
 
 def _settings_path():
-    return Path(os.environ.get("BASAL_UI_CONFIG", SETTINGS_PATH)).expanduser()
+    from . import settings
+
+    return settings._settings_path()
 
 
 def locked(fn):
