@@ -39,3 +39,4 @@ class AppContext:
     addon_manager: object = None
     backend_manager: object = None
     ui_version_fn: object = None
+    fetch_manager: object = None
