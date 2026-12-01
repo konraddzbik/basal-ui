@@ -31,7 +31,7 @@ flowchart LR
 
 | Path | Purpose |
 |---|---|
-| `basal_ui/` | Python package. Feature modules: `catalog`, `hardware`, `backends`, `options`, `calibration`, `bench`, `batch`, `inspect`, `auth`, `history`, `stats`, `settings`, `jobs`, `updates` |
+| `basal_ui/` | Python package. Feature modules: `catalog`, `hardware`, `backends`, `options`, `calibration`, `bench`, `batch`, `inspect`, `auth`, `history`, `history_media`, `history_audio`, `storage`, `stats`, `settings`, `jobs`, `updates` |
 | `basal_ui/static/` | Plain HTML/JS/CSS SPA with no build step. Basecoat, fonts, and vendor assets are bundled locally, with no CDN (ADR 0001) |
 | `basal_ui/examples/` | Bundled example requests, shipped as package-data |
 | `tests/` | Unit tests (`test_ui_<area>.py`, grouped by topic rather than one file per module) |
@@ -77,7 +77,7 @@ After `make engine`, running `make install` restores the pinned Engine.
 - `basal_ui/stats.py`, `basal_ui/traffic.py`: persisted lifetime usage and process-local rolling traffic, recorded through Fleet. Rolling data is neither persisted nor merged; see `docs/API.md` for window/reset semantics.
 - `basal_ui/addons.py`: allowlisted Engine extra installation, installed-metadata requirements, environment/version/source safeguards and the `engine-addon` job.
 - `basal_ui/engine.py`: Engine version gate and pins.
-- `basal_ui/settings.py`: config path, locking, atomic writes.
+- `basal_ui/storage.py`: shared settings-file locking, private atomic writes and sibling paths.
 - `basal_ui/static/{index.html,app.js,i18n.js}`: SPA shell, fetch/error helpers, translations.
 - `basal_ui/static/dashboard.js`: pure Dashboard renderer; `app.js` owns status/traffic fetching and the existing poll cycle. Keep one polling owner.
 - `basal_ui/static/backends.js`: Backend checks and add-on UI; consume `app:status` for add-on progress rather than creating another status timer. Shared downloaded-model loading and recommendation Backend selection live in `app.js`.
