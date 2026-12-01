@@ -120,7 +120,7 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
             return Response(status_code=499)
         try:
             body = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             return error(path, 400, "malformed JSON", "INVALID_JSON")
         if not isinstance(body, dict):
             return error(path, 400, "request body must be a JSON object", "INVALID_JSON")
@@ -316,7 +316,7 @@ class Gateway:
 
     def __init__(self, fleet, settings_mod, stats):
         self.fleet, self.settings_mod, self.stats = fleet, settings_mod, stats
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.server = self.thread = self.snapshot = self.keys = None
         self.error = None
 
@@ -335,14 +335,22 @@ class Gateway:
             if not config["enabled"]:
                 return self.status()
             host, port = config["host"], config["port"]
-            with socket.socket() as s:
+            try:
+                addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            except OSError:
+                addresses = []
+            for family, socktype, proto, _, address in addresses:
                 try:
-                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    s.bind((host, port))
+                    with socket.socket(family, socktype, proto) as s:
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        s.bind(address)
+                    break
                 except OSError:
-                    self.error = f"port {port} on {host} is in use"
-                    self.fleet.event("error", f"API server: {self.error}")
-                    return self.status()
+                    continue
+            else:
+                self.error = f"port {port} on {host} is in use"
+                self.fleet.event("error", f"API server: {self.error}")
+                return self.status()
             if config["mcp"]:
                 from basal.mcp_server import available
 
@@ -388,31 +396,37 @@ class Gateway:
         return True
 
     def restart(self):
-        if not self.stop():
-            return self.status()
-        return self.start()
+        with self.lock:
+            if not self.stop():
+                return self.status()
+            return self.start()
 
     def status(self):
-        config = self.settings_mod.serve_settings()
-        snapshot = self.snapshot
-        if snapshot is None and self.error is None and not config["enabled"]:
-            return None
-        current = {k: config[k] for k in SNAPSHOT_KEYS}
-        shown = snapshot or current
-        host = shown["host"]
-        url_host = host if host != "0.0.0.0" else self.fleet.lan_ip() or "127.0.0.1"
-        return {
-            "running": snapshot is not None,
-            "url": f"http://{url_host}:{shown['port']}" if snapshot else None,
-            "host": host,
-            "port": shown["port"],
-            "require_key": shown["require_key"],
-            "mcp": shown["mcp"],
-            "mcp_models": feature("mcp_models"),  # MCP tools take `model` and offer list_models (engine 2.5.0)
-            "models": [entry["id"] for entry in _api_entries(self.fleet)],
-            "restart_required": (snapshot != current) if config["enabled"] else snapshot is not None,
-            "error": self.error,
-        }
+        with self.lock:
+            if self.thread is not None and not self.thread.is_alive():
+                self.server = self.thread = self.snapshot = self.keys = None
+            config = self.settings_mod.serve_settings()
+            snapshot = self.snapshot
+            if snapshot is None and self.error is None and not config["enabled"]:
+                return None
+            current = {k: config[k] for k in SNAPSHOT_KEYS}
+            shown = snapshot or current
+            host = shown["host"]
+            url_host = host if host != "0.0.0.0" else self.fleet.lan_ip() or "127.0.0.1"
+            if ":" in url_host:
+                url_host = f"[{url_host}]"
+            return {
+                "running": snapshot is not None,
+                "url": f"http://{url_host}:{shown['port']}" if snapshot else None,
+                "host": host,
+                "port": shown["port"],
+                "require_key": shown["require_key"],
+                "mcp": shown["mcp"],
+                "mcp_models": feature("mcp_models"),  # MCP tools take `model` and offer list_models (engine 2.5.0)
+                "models": [entry["id"] for entry in _api_entries(self.fleet)],
+                "restart_required": (snapshot != current) if config["enabled"] else snapshot is not None,
+                "error": self.error,
+            }
 
     def key_usage(self) -> dict:
         keys = self.keys

@@ -1,5 +1,6 @@
 """The API server's System One checks and OpenAI Decisions translation in front of a stock basal-serve child."""
 
+import base64
 import hashlib
 import json
 
@@ -296,6 +297,84 @@ def test_oversized_or_too_many_alias_media_are_rejected_before_decoding(make, mo
             == 422
         )
     assert child.requests == []
+
+
+@pytest.mark.parametrize("size", [20 * 1024 * 1024 - 1, 20 * 1024 * 1024])
+def test_base64_media_limit_accepts_exact_decoded_boundary(size):
+    from basal_ui.compat import _decoded_size
+
+    encoded = base64.b64encode(b"\0" * size).decode("ascii")
+    assert _decoded_size(encoded, 422, "media data") == size
+
+
+@pytest.mark.parametrize("media", [7, True, "aGk="])
+def test_non_list_media_is_a_typed_request_error(make, media):
+    c, child = make()
+    request = {"state": "x", "questions": {"q": {"type": "noul"}}, "media": media}
+    with c:
+        response = post(c, "/v1/systemone", request)
+    assert response.status_code == 422
+    assert response.json()["code"] == "INVALID_REQUEST"
+    assert child.requests == []
+
+
+def test_data_url_mime_must_match_declared_media_type(make):
+    c, child = make()
+    request = {"state": "x", "questions": {"q": {"type": "noul"}}}
+    with c:
+        image = post(c, "/v1/systemone", {**request, "images": ["data:text/plain;base64,aGk="]})
+        audio = post(
+            c, "/v1/systemone", {**request, "media": [{"type": "image", "data": "data:audio/wav;base64,aGk="}]}
+        )
+    assert [(response.status_code, response.json()["code"]) for response in (image, audio)] == [
+        (422, "INVALID_REQUEST"),
+        (422, "INVALID_REQUEST"),
+    ]
+    assert child.requests == []
+
+
+def test_empty_decisions_question_name_is_rejected_at_request_boundary(make):
+    c, child = make()
+    with c:
+        response = post(
+            c,
+            "/v1/decisions",
+            {"input": "x", "questions": [{"type": "predicate", "name": "", "instructions": "is this true?"}]},
+        )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "INVALID_REQUEST"
+    assert child.requests == []
+
+
+def test_decisions_response_translation_does_not_decode_media(monkeypatch):
+    from basal_ui import compat
+
+    original = {
+        "state": "x",
+        "questions": {"pick": {"type": "choice", "instructions": "choose", "criteria": {"a": "A", "b": "B"}}},
+        "media": [{"type": "image", "data": "aGk="}],
+    }
+
+    def fail_decode(*args, **kwargs):
+        raise AssertionError("response translation must not decode request media")
+
+    monkeypatch.setattr(compat.base64, "b64decode", fail_decode)
+    result = compat.decisions_to_systemone(
+        {
+            "model": MODEL,
+            "answers": [
+                {
+                    "type": "choice",
+                    "name": "pick",
+                    "choice": "a",
+                    "probabilities": [{"value": "a", "probability": 0.75}, {"value": "b", "probability": 0.25}],
+                    "confidence": 0.75,
+                }
+            ],
+        },
+        original,
+    )
+    assert result["answers"]["pick"]["choice"] == "a"
 
 
 def test_decision_unsupported_parameter_and_remote_image(make):

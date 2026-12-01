@@ -442,3 +442,59 @@ def test_worker_capacity_refuses_before_starting_another_worker(monkeypatch):
         assert all(task.done() for task in tasks)
 
     asyncio.run(exercise())
+
+
+def test_malformed_worker_json_is_a_structured_fetch_error(monkeypatch):
+    class Process:
+        returncode = 0
+
+        async def communicate(self, *_args):
+            return b'{"result":', b""
+
+    async def exercise():
+        async def spawn(*_args, **_kwargs):
+            return Process()
+
+        class Request:
+            async def is_disconnected(self):
+                return False
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        manager = fetch.FetchManager()
+        with pytest.raises(fetch.FetchError) as error:
+            await manager.run("https://example.com", Request())
+        assert error.value.code == "fetch_failed"
+
+    asyncio.run(exercise())
+
+
+def test_pending_worker_exchange_is_cancelled_after_early_exit(monkeypatch):
+    async def exercise():
+        exchange_started, exchange_cancelled = asyncio.Event(), asyncio.Event()
+
+        class Process:
+            returncode = 1
+
+            async def communicate(self, *_args):
+                exchange_started.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    exchange_cancelled.set()
+                    raise
+
+        async def spawn(*_args, **_kwargs):
+            return Process()
+
+        class Request:
+            async def is_disconnected(self):
+                return exchange_started.is_set()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        manager = fetch.FetchManager()
+        with pytest.raises(fetch.FetchError) as error:
+            await manager.run("https://example.com", Request())
+        assert error.value.code == "fetch_cancelled"
+        assert exchange_cancelled.is_set()
+
+    asyncio.run(exercise())
