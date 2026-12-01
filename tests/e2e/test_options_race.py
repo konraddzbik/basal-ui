@@ -1109,3 +1109,26 @@ def test_boot_renders_views_without_script_errors(options_server):
             context.close()
             browser.close()
     assert errors == []
+
+
+def test_viz_page_loads_i18n_without_the_shared_namespace(options_server):
+    """/viz loads i18n.js on its own (no shared.js): the page must keep its translation helpers and stay error-free."""
+    with sync_api.sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        context = browser.new_context(service_workers="block")
+        context.route(
+            "**/*",
+            lambda route: route.continue_() if route.request.url.startswith(options_server + "/") else route.abort(),
+        )
+        page = context.new_page()
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        try:
+            page.goto(options_server + "/viz/")
+            page.wait_for_load_state("load")
+            helpers = page.evaluate("() => [typeof t, typeof translateStatic, typeof window.BasalUI]")
+        finally:
+            context.close()
+            browser.close()
+    assert helpers == ["function", "function", "undefined"], helpers
+    assert errors == []
