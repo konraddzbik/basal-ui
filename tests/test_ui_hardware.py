@@ -26,8 +26,10 @@ def machine(monkeypatch):
         hardware._static.cache_clear()
         return hardware._static()
 
-    yield configure
-    hardware._static.cache_clear()
+    try:
+        yield configure
+    finally:
+        hardware._static.cache_clear()
 
 
 def fake_torch(name="NVIDIA H100", memory=80 * 1024**3, capability=(9, 0), hip=None, arch=None, cuda=True):
@@ -72,3 +74,22 @@ def test_anything_else_is_cpu(machine):
     hw = machine(fake_torch(cuda=False), packages={"llama_cpp"})
     assert (hw.platform, hw.memory_bytes, hw.engines) == ("cpu", int(64 * 1024**3 * 0.6), {"gguf"})
     assert machine(None, platform="darwin", arch="x86_64").platform == "cpu"  # an Intel Mac
+
+
+def test_gemma_kernel_probe_failure_does_not_change_cuda_detection(machine, monkeypatch):
+    monkeypatch.setitem(
+        sys.modules, "basal.engine", SimpleNamespace(gemma_fast_kernels=lambda: (_ for _ in ()).throw(RuntimeError()))
+    )
+    hw = machine(fake_torch())
+    assert hw.platform == "cuda" and "cuda" in hw.engines
+
+
+def test_free_engine_memory_ignores_missing_mps_and_driver_failures(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: (_ for _ in ()).throw(RuntimeError()))),
+    )
+    monkeypatch.setitem(sys.modules, "mlx.core", None)
+
+    hardware.free_engine_memory()

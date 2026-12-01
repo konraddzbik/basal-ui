@@ -1,7 +1,6 @@
 """Per-model Decision statistics, benchmarks, and dated traffic and memory history in `<settings stem>.stats.json`.
 Several basal-ui processes sharing one settings file merge updates under its lock."""
 
-import contextlib
 import json
 import threading
 import time
@@ -12,6 +11,7 @@ from .traffic import Traffic
 SAMPLES = 1000  # latencies kept per model for the percentiles
 BENCHMARKS = 20  # results kept per model (benchmarks, load tests, determinism checks, mode comparisons)
 FLUSH_S = 5
+CLOSE_TIMEOUT_S = 5
 HISTORY_MINUTE_S = 24 * 60 * 60
 HISTORY_HOUR_S = 90 * 24 * 60 * 60
 HISTORY_RETENTION_S = 5 * 365 * 24 * 60 * 60
@@ -70,24 +70,56 @@ def _empty():
 
 
 def _read(path: Path) -> dict:
-    """The stats file; reset_at holds when it was last reset: "*" (every model) or a model id -> unix time."""
+    """Read stats and normalize the reset metadata used to reject in-flight deltas after resets."""
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(loaded.get("models"), dict) and isinstance(loaded.get("benchmarks"), dict):
             if not isinstance(loaded.get("reset_at"), dict):
                 loaded["reset_at"] = {}
+            _reset_generations(loaded)
             _history(loaded)
             _memory_history(loaded)
             return loaded
     except (OSError, ValueError, AttributeError):
         pass
-    return {
+    data = {
         "models": {},
         "benchmarks": {},
         "reset_at": {},
         "traffic_history": {"collection_started": None, "buckets": {}},
         "memory_history": {"collection_started": None, "buckets": {}},
     }
+    _reset_generations(data)
+    return data
+
+
+def _reset_generations(data):
+    generations = data.get("reset_generation")
+    if not isinstance(generations, dict):
+        generations = {}
+        data["reset_generation"] = generations
+    if type(generations.get("*")) is not int or generations["*"] < 0:
+        generations["*"] = 0
+    if not isinstance(generations.get("models"), dict):
+        generations["models"] = {}
+    for model_id, generation in tuple(generations["models"].items()):
+        if type(generation) is not int or generation < 0:
+            generations["models"][model_id] = 0
+    return generations
+
+
+def _generation(data, model_id):
+    generations = _reset_generations(data)
+    model_generation = generations["models"].get(model_id, 0)
+    reset_at = data.get("reset_at")
+    if not isinstance(reset_at, dict):
+        reset_at = {}
+    return (
+        generations["*"],
+        model_generation,
+        reset_at.get("*", 0),
+        reset_at.get(model_id, 0),
+    )
 
 
 def _history(data):
@@ -210,13 +242,23 @@ def _age_traffic(buckets, now, keep_first_used=False):
             del buckets[key]
             continue
         if start + bucket_seconds <= hourly_cutoff and prefix != "d":
-            target = buckets.setdefault(f"d{start // 86400 * 86400}", {})
+            target_key = f"d{start // 86400 * 86400}"
         elif start + bucket_seconds <= minute_cutoff and prefix not in ("h", "d"):
-            target = buckets.setdefault(f"h{start // 3600 * 3600}", {})
+            target_key = f"h{start // 3600 * 3600}"
         else:
             continue
-        for model_id, row in buckets[key].items():
+        rows = buckets[key]
+        existing = buckets.get(target_key, {})
+        if any(
+            model_id in existing and existing[model_id].get("_generation") != row.get("_generation")
+            for model_id, row in rows.items()
+        ):
+            continue
+        target = buckets.setdefault(target_key, {})
+        for model_id, row in rows.items():
             entry = target.setdefault(model_id, _traffic_row(row.get("first_used")))
+            if "_generation" in row:
+                entry["_generation"] = row["_generation"]
             _add_traffic(entry, row)
             if row.get("first_used") is not None:
                 entry["first_used"] = min(filter(None, (entry["first_used"], row["first_used"])))
@@ -231,14 +273,13 @@ def _age_traffic(buckets, now, keep_first_used=False):
 
 def _merge_traffic(data, delta, now=None):
     history = _history(data)
-    reset_at = data["reset_at"]
     eligible = [
         row["first_used"]
         for models in delta.values()
         for model_id, row in models.items()
-        if not _cleared(reset_at, model_id, row)
+        if not _cleared(data, model_id, row)
     ]
-    global_reset = reset_at.get("*", 0)
+    global_reset = data["reset_at"].get("*", 0)
     if history["collection_started"] is not None:
         eligible.append(max(history["collection_started"], global_reset))
     if eligible:
@@ -247,7 +288,7 @@ def _merge_traffic(data, delta, now=None):
     for start, models in delta.items():
         target = buckets.setdefault(str(start), {})
         for model_id, row in models.items():
-            if not _cleared(reset_at, model_id, row):
+            if not _cleared(data, model_id, row):
                 entry = target.setdefault(model_id, _traffic_row(row["first_used"]))
                 _add_traffic(entry, row)
                 if entry.get("first_used") is not None and row.get("first_used") is not None:
@@ -255,10 +296,9 @@ def _merge_traffic(data, delta, now=None):
     _age_traffic(buckets, time.time() if now is None else now)
 
 
-def _cleared(reset_at: dict, model_id: str, entry: dict) -> bool:
-    """True when a delta entry started before the file's last reset of that model (or of everything): another
-    process reset the counts this process had not flushed yet."""
-    return (entry["first_used"] or 0) < max(reset_at.get("*", 0), reset_at.get(model_id, 0))
+def _cleared(data, model_id: str, entry: dict) -> bool:
+    """Whether the pending delta belongs to an earlier reset generation or legacy reset timestamp."""
+    return entry.get("_generation") != _generation(data, model_id)
 
 
 def _merge(into: dict, delta: dict) -> None:
@@ -288,6 +328,8 @@ class Stats:
         self.memory_delta: dict = {}
         self.traffic = Traffic()
         self._stop = threading.Event()
+        self._flusher_done = threading.Event()
+        self._flush_error = None
         self._flusher = threading.Thread(target=self._flush_loop, daemon=True)
         self._flusher.start()
 
@@ -298,9 +340,8 @@ class Stats:
 
         @settings._locked
         def record():
-            # Observe resets and stamp this Decision under the same inter-process lock as reset(). A pending delta
-            # from before a reset must be discarded before adding a later Decision, not together with it at flush.
-            reset_at = _read(self.path)["reset_at"]
+            data = _read(self.path)
+            generation = _generation(data, model_id)
             with self.lock:
                 now = time.time()
                 start = int(now // 60) * 60
@@ -310,8 +351,9 @@ class Stats:
                     )
                 rows = self.traffic_delta.setdefault(start, {})
                 row = rows.get(model_id)
-                if row is None or _cleared(reset_at, model_id, row):
+                if row is None or row.get("_generation") != generation:
                     row = rows[model_id] = _traffic_row(now)
+                    row["_generation"] = generation
                 row["first_used"] = min(row["first_used"], now)
                 usage = response_json.get("usage") if isinstance(response_json, dict) else None
                 tokens = usage.get("input_tokens", 0) if isinstance(usage, dict) else 0
@@ -328,8 +370,9 @@ class Stats:
                     },
                 )
                 entry = self.delta.get(model_id)
-                if entry is None or _cleared(reset_at, model_id, entry):
+                if entry is None or entry.get("_generation") != generation:
                     entry = self.delta[model_id] = _empty()
+                    entry["_generation"] = generation
                 entry["first_used"] = entry["first_used"] or now
                 entry["last_used"] = now
                 entry["requests"] += 1
@@ -375,7 +418,7 @@ class Stats:
             data = _read(self.path)
             try:
                 for model_id, entry in delta.items():
-                    if not _cleared(data["reset_at"], model_id, entry):
+                    if not _cleared(data, model_id, entry):
                         _merge(data["models"].setdefault(model_id, _empty()), entry)
                 _merge_traffic(data, traffic_delta)
                 _merge_memory(data, memory_delta)
@@ -384,12 +427,20 @@ class Stats:
             except BaseException:
                 with self.lock:
                     for model_id, entry in delta.items():
-                        _merge(self.delta.setdefault(model_id, _empty()), entry)
+                        if _cleared(data, model_id, entry):
+                            continue
+                        current = self.delta.get(model_id)
+                        if current is None or current.get("_generation") != entry["_generation"]:
+                            self.delta[model_id] = entry
+                        else:
+                            _merge(current, entry)
                     for start, models in traffic_delta.items():
                         target = self.traffic_delta.setdefault(start, {})
                         for model_id, row in models.items():
+                            if _cleared(data, model_id, row):
+                                continue
                             current = target.get(model_id)
-                            if current is None:
+                            if current is None or current.get("_generation") != row["_generation"]:
                                 target[model_id] = row
                             else:
                                 current["first_used"] = min(current["first_used"], row["first_used"])
@@ -422,7 +473,7 @@ class Stats:
                 self.data = data
                 merged = json.loads(json.dumps(data))
                 for model_id, entry in self.delta.items():
-                    if not _cleared(data["reset_at"], model_id, entry):
+                    if not _cleared(data, model_id, entry):
                         _merge(merged["models"].setdefault(model_id, _empty()), entry)
             return merged
 
@@ -472,6 +523,7 @@ class Stats:
                         history = _history(data)
                         history["buckets"].clear()
                         history["collection_started"] = now
+                        _reset_generations(data)["*"] += 1
                         data["reset_at"]["*"] = now
                     else:
                         data["models"].pop(model_id, None)
@@ -480,6 +532,8 @@ class Stats:
                             models.pop(model_id, None)
                             if not models:
                                 del buckets[key]
+                        generations = _reset_generations(data)["models"]
+                        generations[model_id] = generations.get(model_id, 0) + 1
                         data["reset_at"][model_id] = time.time()
                     settings._write_private(self.path, json.dumps(data))
                 except BaseException:
@@ -512,7 +566,7 @@ class Stats:
             with self.lock:
                 _merge_traffic(data, self.traffic_delta, now)
                 for model_id, entry in self.delta.items():
-                    if not _cleared(data["reset_at"], model_id, entry):
+                    if not _cleared(data, model_id, entry):
                         _merge(data["models"].setdefault(model_id, _empty()), entry)
                 self.data = data
             return data
@@ -627,10 +681,29 @@ class Stats:
         self._update_file(lambda data: None)
 
     def _flush_loop(self):
-        while not self._stop.wait(FLUSH_S):
-            with contextlib.suppress(OSError):  # the delta is kept; the next flush retries
+        error = None
+        try:
+            while not self._stop.wait(FLUSH_S):
+                try:
+                    self.flush()
+                except OSError:  # the delta is kept; the next flush retries
+                    continue
+                except BaseException as exc:
+                    error = exc
+                    break
+            try:
                 self.flush()
+            except BaseException as exc:
+                error = exc
+        finally:
+            self._flush_error = error
+            self._flusher_done.set()
 
     def close(self) -> None:
         self._stop.set()
-        self.flush()
+        if threading.current_thread() is self._flusher:
+            return
+        if not self._flusher_done.wait(CLOSE_TIMEOUT_S):
+            raise TimeoutError("Stats flusher did not finish its final flush")
+        if self._flush_error is not None:
+            raise self._flush_error

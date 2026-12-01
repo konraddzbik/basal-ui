@@ -203,12 +203,31 @@ def update_seen_ids(model_ids) -> list[str]:
 def _write_private(path: Path, text: str) -> None:
     """Replace path with text atomically; the file is created 0600, never briefly readable by others."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    for _ in range(10):
+        tmp = path.with_name(f".{path.name}.{secrets.token_hex(16)}.tmp")
+        try:
+            fd = os.open(tmp, flags, 0o600)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise FileExistsError("Could not create a unique private temporary file")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
+        try:
+            if hasattr(os, "O_DIRECTORY"):
+                directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+        except OSError:
+            pass
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -676,8 +695,8 @@ def add_decision_server(name: str, url: str, consent: bool, key: str | None = No
     if (
         parsed.scheme not in ("http", "https")
         or not parsed.hostname
-        or parsed.username
-        or parsed.password
+        or parsed.username is not None
+        or parsed.password is not None
         or parsed.query
         or parsed.fragment
     ):
@@ -869,6 +888,8 @@ def _user_records(data: dict) -> list[dict]:
 
 
 def _alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
     if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
@@ -909,6 +930,8 @@ def _sync_key_files(data: dict) -> None:
         try:
             pid = int(path.name[len(prefix) : -len(".json")])
         except ValueError:
+            continue
+        if pid <= 0:
             continue
         if not _alive(pid):
             path.unlink(missing_ok=True)
@@ -1212,10 +1235,12 @@ def recover_schedule_publications() -> None:
         if temporary.parent != output.parent or not temporary.name.startswith(".basal-ui-schedule-"):
             raise ValueError("invalid schedule publication temporary path")
         try:
-            output_stat = output.stat()
+            output_stat = output.lstat()
             published = (output_stat.st_dev, output_stat.st_ino) == (intent["device"], intent["inode"])
         except FileNotFoundError:
             published = False
+        except OSError:
+            continue
         if published:
             recovered = {**row, "duration": None, "reason": "recovered after interruption"}
             append_schedule_run(recovered, spec, checkpoint=True)
@@ -1224,8 +1249,8 @@ def recover_schedule_publications() -> None:
             data["schedule_publications"].pop(run_id, None)
             save(data)
         try:
-            stat = temporary.stat()
+            stat = temporary.lstat()
             if (stat.st_dev, stat.st_ino) == (intent["device"], intent["inode"]):
                 temporary.unlink()
-        except FileNotFoundError:
+        except OSError:
             pass
