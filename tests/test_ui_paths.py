@@ -157,6 +157,7 @@ def test_paths_check_route_returns_path_facts_and_validation_errors(client, tmp_
     assert client.post("/api/paths/check", json={"path": "\0", "kind": "jsonl"}).status_code == 400
 
 
+@pytest.mark.skipif(not engine.feature("presets"), reason="Engine 2.5 presets")
 def test_paths_check_unknown_preset_error_shape(client, monkeypatch):
     from basal import presets
 
@@ -175,11 +176,13 @@ def test_paths_check_unknown_preset_error_shape(client, monkeypatch):
 
 
 def test_preset_question_inspection_errors_are_reported_as_invalid_rows(monkeypatch):
-    import basal.presets
+    import sys
+    from types import ModuleType
 
-    monkeypatch.setattr(
-        basal.presets, "questions", lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("bad preset"))
-    )
+    # the preset module is stubbed, so the row check runs on Engines without presets too
+    presets = ModuleType("basal.presets")
+    presets.questions = lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("bad preset"))
+    monkeypatch.setitem(sys.modules, "basal.presets", presets)
 
     shape, error = paths.row_shape({"state": "s"}, preset="preset")
 

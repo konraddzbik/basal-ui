@@ -264,8 +264,11 @@ def test_memory_sampler_uses_fixed_sample_deadlines():
     finally:
         sampler.stop()
 
-    assert samples[1] - samples[0] == pytest.approx(0.05, abs=0.005)
-    assert samples[2] - samples[1] == pytest.approx(0.05, abs=0.005)
+    # Samples carry their grid deadline: a slow probe skips deadlines instead of drifting off the grid.
+    interval = 0.05
+    for earlier, later in zip(samples, samples[1:], strict=False):
+        steps = (later - earlier) / interval
+        assert round(steps) >= 1 and steps == pytest.approx(round(steps), abs=0.1), (earlier, later)
 
 
 def test_memory_sampler_stop_does_not_wait_for_or_record_blocked_probe(monkeypatch):
