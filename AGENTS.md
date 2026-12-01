@@ -81,6 +81,7 @@ After `make engine`, running `make install` restores the pinned Engine.
 - `basal_ui/routes/schedules.py`: scheduled Batch API routes.
 - `basal_ui/routes/_shared.py`: route-group helpers for model preparation, calibration, and schedule validation.
 - `basal_ui/routes/inspection.py`: Inspection, path checking, and URL-fetch API routes.
+- `basal_ui/routes/history.py`: History, stats, traffic, and logs API routes.
 - `basal_ui/errors.py`: coded UI errors translated to stable API responses by the app.
 - `basal_ui/fleet.py`: `Runner` (one `basal-serve` child), `Fleet` (runners, downloads, logs, jobs, stats/history recording).
 - `basal_ui/gateway.py`, `basal_ui/compat.py`: external API and request-shape translation.
