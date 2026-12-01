@@ -6,6 +6,7 @@ import asyncio
 import gc
 import json
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,7 +33,7 @@ def explained(body):
     }
 
 
-def inspect_app(explainer_fn, examples_fn, lifespan=None):
+def inspect_app(explainer_fn, examples_fn, lifespan=None, *, acquire_explainer=None, release_explainer=None):
     """basal-viz's page and API (/, /api/info, /api/examples, /api/explain, as basal-viz's main builds them).
     explainer_fn() is the Explainer in use; RuntimeError when there is none yet: 503 on info and explain."""
     from starlette.applications import Starlette
@@ -49,16 +50,31 @@ def inspect_app(explainer_fn, examples_fn, lifespan=None):
         ex, unavailable = current()
         return unavailable or JSONResponse(ex.info)
 
+    async def finish_before_release(awaitable):
+        task = asyncio.ensure_future(awaitable)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await asyncio.shield(task)
+            raise
+
     async def explain(request):
-        ex, unavailable = current()
-        if unavailable:
-            return unavailable
+        try:
+            ex = acquire_explainer() if acquire_explainer else explainer_fn()
+        except RuntimeError as e:
+            return JSONResponse({"error": str(e)}, status_code=503)
         try:
             body = await request.json()
-            res = await asyncio.get_running_loop().run_in_executor(None, ex.explain, explained(body))
-            return JSONResponse(compare_served(res, await ex.srv.decide(body)))
+            res = await finish_before_release(
+                asyncio.get_running_loop().run_in_executor(None, ex.explain, explained(body))
+            )
+            served = await finish_before_release(ex.srv.decide(body))
+            return JSONResponse(compare_served(res, served))
         except Exception as e:  # noqa: BLE001
             return JSONResponse({"error": str(e)}, status_code=http_status(e))
+        finally:
+            if release_explainer is not None:
+                release_explainer()
 
     return Starlette(
         routes=[
@@ -129,6 +145,10 @@ class Inspector:
         self.lock = threading.RLock()
         self.worker_done = threading.Event()
         self.worker_done.set()
+        self.explain_requests = 0
+        self.idle = threading.Event()
+        self.idle.set()
+        self.on_exit = None
 
     def bind(self, loop):
         """The event loop of basal-ui's HTTP server (captured at start-up)."""
@@ -140,9 +160,22 @@ class Inspector:
                 raise RuntimeError("no model is being inspected: start one in basal-ui's Inspect view")
             return self.ex
 
+    def acquire_explainer(self):
+        with self.lock:
+            if self.ex is None or self.state_name != "ready":
+                raise RuntimeError("no model is being inspected: start one in basal-ui's Inspect view")
+            self.explain_requests += 1
+            self.idle.clear()
+            return self.ex
+
+    def release_explainer(self):
+        with self.lock:
+            self.explain_requests -= 1
+        self._finish_if_idle()
+
     def start(self, job, variant, local_dir, hw, calibration=None, orders=None, on_exit=None):
-        """Load the Explainer and run its batching loop on the UI event loop."""
-        self.stop()
+        if not self.stop():
+            raise RuntimeError("inspection requests are still draining")
         with self.lock:
             if job.cancel.is_set():
                 raise Cancelled()
@@ -176,14 +209,13 @@ class Inspector:
                     return False
                 ex.name = ex.info["model"] = variant.id  # a cache snapshot directory would show its commit hash
 
-                def finished(task):
-                    try:
-                        if on_exit is not None:
-                            on_exit()
-                    finally:
-                        self.worker_done.set()
+                def finished(_task):
+                    self.worker_done.set()
+                    self._finish_if_idle()
 
                 self.worker_done.clear()
+                self.idle.clear()
+                self.on_exit = on_exit
                 self.worker = self.loop.create_task(ex.srv.worker())
                 self.worker.add_done_callback(finished)
                 self.ex = ex
@@ -208,7 +240,17 @@ class Inspector:
         except ImportError:
             pass
 
-    def stop(self):
+    def _finish_if_idle(self):
+        callback = None
+        with self.lock:
+            if self.worker_done.is_set() and self.explain_requests == 0:
+                self.idle.set()
+                callback, self.on_exit = self.on_exit, None
+        if callback is not None:
+            callback()
+
+    def stop(self, timeout=5):
+        deadline = time.monotonic() + timeout
         with self.lock:
             self.gen += 1
             was_loading = self.state_name == "loading"
@@ -216,10 +258,11 @@ class Inspector:
             self.ex, self.model, self.state_name, self.error, self.calibration = None, None, "idle", None, None
             if worker is not None:
                 self.loop.call_soon_threadsafe(worker.cancel)
-        exited = worker is None or self.worker_done.wait(timeout=5)
-        if exited and not was_loading:
+        drained = self.idle.wait(timeout=max(0, deadline - time.monotonic()))
+        if drained and not was_loading:
             gc.collect()
             self._free_engine_memory()
+        return drained
 
     def state(self) -> dict:
         """What the Playground's handoff compares with the served model: the engine, option orders and calibration."""

@@ -201,6 +201,10 @@ def test_request_code_error_names_stay_literal():
     assert "refuse([`media (${t('audio or invalid')})`])" in source
 
 
+def test_attached_calibration_metadata_error_has_a_polish_message():
+    assert dictionary("PL")["code:attached_calibration_metadata"]
+
+
 SAME_IN_POLISH = {  # names, code, paths and keys: translateStatic leaves them as they are
     "basal",
     "basal-viz",

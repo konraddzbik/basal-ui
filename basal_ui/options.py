@@ -264,7 +264,7 @@ def validate(options: dict | None, default_mode: str | None = None) -> dict:
         if key not in DEFAULTS:
             raise ValueError(f"unknown load option: {key}")
         if key == "mode":
-            if value is not None and value not in MODES:
+            if value is not None and (not isinstance(value, str) or value not in MODES):
                 raise ValueError(f"load option mode must be one of {list(MODES)}")
         elif key in CHOICES:
             if value not in CHOICES[key] or (
