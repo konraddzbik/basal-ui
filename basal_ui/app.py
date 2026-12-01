@@ -167,9 +167,14 @@ def create_app(
     from .inspect import Inspector, inspect_app, inspectable
 
     inspector = Inspector()
+    active_inspect_reservation = None
+    inspect_generation = 0
 
     def hw():
         return hardware_fn()
+
+    class AttachedCalibrationMetadataError(ValueError):
+        pass
 
     def check_attached_calibration(variant, path, options):
         if variant.family != "attached":
@@ -182,17 +187,19 @@ def create_app(
 
         from . import calibration
 
-        local = catalog.is_downloaded(variant, settings_mod.models_dir())
-        if local is None:
+        local = Path(variant.local_dir) if variant.local_dir else None
+        if local is None or local.parent.is_symlink() or local.is_symlink():
             raise ValueError("attached model files are missing")
         cal = calibration.load(path)
         fitted = cal.get("fitted_on")
         try:
             metadata = json.loads((local / "basal.json").read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError) as exc:
-            raise ValueError(f"attached model metadata is missing or invalid: {exc}") from exc
+            raise AttachedCalibrationMetadataError(f"attached model metadata is missing or invalid: {exc}") from exc
         if not isinstance(metadata, dict):
-            raise ValueError("attached model metadata must be an object")
+            raise AttachedCalibrationMetadataError("attached model metadata must be an object")
+        if catalog.is_downloaded(variant, settings_mod.models_dir()) is None:
+            raise ValueError("attached model files are missing")
         adapter = None
         if options.get("adapter"):
             from types import SimpleNamespace
@@ -251,6 +258,10 @@ def create_app(
     auto_load_stop = threading.Event()
     auto_load_lock = threading.Lock()
     decision_server_lock = threading.Lock()
+
+    def _stop_auto_load():
+        with auto_load_lock:
+            auto_load_stop.set()
 
     def _auto_load():
         try:
@@ -314,8 +325,7 @@ def create_app(
         await fetch_manager.close()
         await asyncio.to_thread(fleet.stop_idle_timer)
         await asyncio.to_thread(schedule_thread.join)
-        with auto_load_lock:
-            auto_load_stop.set()
+        await asyncio.to_thread(_stop_auto_load)
         if auto_load_thread is not None:
             await asyncio.to_thread(auto_load_thread.join, AUTO_LOAD_STOP_S)
             if auto_load_thread.is_alive():  # auto_load_stop keeps it from loading anything once it wakes up
@@ -373,7 +383,6 @@ def create_app(
             "/api/inspect",
             "/api/models/delete",
             "/api/attach",
-            "/api/cascades",
         )
         if (
             request.method == "POST"
@@ -1405,12 +1414,19 @@ def create_app(
         variant = find_variant(id)
         cache_dir = settings_mod.models_dir()
         active, mode, options, active_path, loaded = calibration_settings(variant)
+        current = hw()
+        assessment = catalog.assess(variant, current)
+        try:
+            validated_options = load_options.validate(options, assessment.mode)
+        except ValueError:
+            validated_options = load_options.validate(None, assessment.mode)
         local_dir = (
-            active_path if active else catalog.is_downloaded(variant, cache_dir, revision=options.get("revision"))
+            active_path
+            if active
+            else catalog.is_downloaded(variant, cache_dir, revision=validated_options.get("revision"))
         )
-        assessment = catalog.assess(variant, hw())
         with suppress(ValueError):
-            assessment = catalog.assess(variant, hw(), load_options.validate(options, assessment.mode))
+            assessment = catalog.assess(variant, current, validated_options)
         from huggingface_hub import scan_cache_dir
         from huggingface_hub.errors import CacheNotFound
 
@@ -1550,8 +1566,10 @@ def create_app(
         saved = settings_mod.load_options(variant.id)
         try:
             merged = load_options.validate(saved, assessment.mode)
+            local_revision = merged.get("revision")
         except ValueError:  # Keep saved values visible so the user can explicitly reset them.
             merged = {**load_options.DEFAULTS, **saved}
+            local_revision = None
         family_ok = variant.family == "basal-2.0" and variant.tier == "4.5B"
         packed_reason = load_options.mlx_packed_unavailable(variant, current)
         packed_code, packed_params = load_options.option_message_fields(packed_reason)
@@ -1560,7 +1578,7 @@ def create_app(
         unavailable = load_options.unavailable_options()
         adapter_reason = unavailable.get("adapter")
         adapter_code, adapter_params = load_options.option_message_fields(adapter_reason)
-        local = catalog.is_downloaded(variant, settings_mod.models_dir(), revision=served_revision(variant))
+        local = catalog.is_downloaded(variant, settings_mod.models_dir(), revision=local_revision)
         base = str(local.resolve()) if local else None
         return {
             "modes": load_options.available_modes(variant, current, assessment),
@@ -1651,6 +1669,8 @@ def create_app(
                 if media and options.get("mode") not in (None, "eager", "vllm"):
                     options = {k: v for k, v in options.items() if k != "mode"}
             assessment, options = prepare(variant, media, options)
+        except AttachedCalibrationMetadataError as exc:
+            return JSONResponse({"detail": str(exc), "code": "attached_calibration_metadata"}, status_code=400)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         try:
@@ -1815,13 +1835,13 @@ def create_app(
 
     def start_engine_check(model_id, kind, body, bench, engine):
         variant = find_variant(model_id)
-        local_dir = downloaded(variant)
         current = hw()
         assessment = catalog.assess(variant, current)
         try:
             options = load_options.validate(settings_mod.load_options(variant.id), assessment.mode)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+        local_dir = downloaded(variant, revision=options.get("revision"))
         if kind == "order_check" and not engine.feature("order_check"):
             raise HTTPException(400, "order check needs Engine 2.5")
         if kind == "identity":
@@ -1883,7 +1903,7 @@ def create_app(
         else:
             from basal.server import default_mode
 
-            local_dir = downloaded(variant)
+            local_dir = downloaded(variant, revision=options.get("revision"))
             default = default_mode(str(local_dir))
             mode = next(
                 (m for m in load_options.available_modes(variant, current, assessment) if m["mode"] == default), None
@@ -1910,14 +1930,6 @@ def create_app(
 
         current = hw()
         assessment = catalog.assess(variant, current)
-        try:
-            selected = settings_mod.load_options(variant.id)
-            options = load_options.validate(selected, assessment.mode)
-        except ValueError as exc:
-            if not tolerate_invalid_settings:
-                raise HTTPException(400, str(exc)) from exc
-            selected = {}
-            options = load_options.validate(None, assessment.mode)
         active = None
         local_dir = None
         with fleet.lock:
@@ -1927,15 +1939,17 @@ def create_app(
                     if runner.state == "ready" and runner.loaded_path:
                         local_dir = Path(runner.loaded_path)
                         active = {key: runner.options.get(key) for key in ("adapter", "mlx_forward")}
+        selected = settings_mod.load_options(variant.id)
+        if active is not None:
+            selected = {**selected, **active} if isinstance(selected, dict) else active
+        try:
+            options = load_options.validate(selected, assessment.mode)
+        except ValueError as exc:
+            if not tolerate_invalid_settings:
+                raise HTTPException(400, str(exc)) from exc
+            options = load_options.validate(active, assessment.mode)
         if local_dir is None:
-            local_dir = downloaded(variant)
-        if active is not None:
-            selected = {key: value for key, value in selected.items() if key not in active}
-        options = load_options.validate(selected, assessment.mode)
-        if active is not None:
-            options.update(active)
-        else:
-            options["mlx_forward"] = selected.get("mlx_forward")
+            local_dir = downloaded(variant, revision=options.get("revision"))
         return (
             local_dir,
             assessment,
@@ -1957,28 +1971,30 @@ def create_app(
         for key, value, lo in (("n", n, 10), ("lat_n", lat_n, 5)):
             if isinstance(value, bool) or not isinstance(value, int) or value < lo:
                 raise HTTPException(400, f"{key} must be an integer >= {lo}")
-        if fleet.jobs.get("benchmark") is not None and fleet.jobs.get("benchmark").running:
-            raise HTTPException(409, "a benchmark job is already running")
         try:
-            fleet.reserve("modes", bench.comparison_memory(modes, assessment.est_memory_bytes))
+            with fleet.lock:
+                running = fleet.jobs.get("benchmark")
+                if running is not None and running.running:
+                    raise HTTPException(409, "a benchmark job is already running")
+                fleet.reserve("modes", bench.comparison_memory(modes, assessment.est_memory_bytes))
+                try:
+                    return fleet.jobs.start(
+                        "benchmark",
+                        variant.id,
+                        f"modes: {', '.join(modes)}",
+                        bench.modes_job,
+                        fleet,
+                        variant,
+                        local_dir,
+                        modes,
+                        n,
+                        lat_n,
+                        options,
+                    )
+                except BaseException:
+                    fleet.release("modes")
+                    raise
         except RuntimeError as exc:
-            raise HTTPException(409, str(exc)) from exc
-        try:
-            return fleet.jobs.start(
-                "benchmark",
-                variant.id,
-                f"modes: {', '.join(modes)}",
-                bench.modes_job,
-                fleet,
-                variant,
-                local_dir,
-                modes,
-                n,
-                lat_n,
-                options,
-            )
-        except RuntimeError as exc:
-            fleet.release("modes")
             raise HTTPException(409, str(exc)) from exc
 
     @app.get("/api/modes")
@@ -1989,10 +2005,6 @@ def create_app(
     @app.delete("/api/benchmark")
     def cancel_benchmark():
         return fleet.jobs.cancel("benchmark")
-
-    def served_revision(variant):
-        """The revision the model is loaded at (load option), None for the default branch."""
-        return settings_mod.load_options(variant.id).get("revision")
 
     def calibration_settings(variant):
         with fleet.lock:
@@ -2061,10 +2073,21 @@ def create_app(
             return {**summary, "warning": reason, "thresholds": {}, "task_thresholds": {}, "gates": {}}
         return {**summary, "warning": None}
 
-    def downloaded(variant):
+    revision_unspecified = object()
+
+    def downloaded(variant, *, revision=revision_unspecified, tolerate_invalid_settings=True):
         if variant.family == "attached" and not engine.feature("attach"):
             raise HTTPException(400, "attached models need engine 2.5")
-        local_dir = catalog.is_downloaded(variant, settings_mod.models_dir(), revision=served_revision(variant))
+        if revision is revision_unspecified:
+            assessment = catalog.assess(variant, hw())
+            try:
+                options = load_options.validate(settings_mod.load_options(variant.id), assessment.mode)
+            except ValueError as exc:
+                if not tolerate_invalid_settings:
+                    raise HTTPException(400, str(exc)) from exc
+                options = load_options.validate(None, assessment.mode)
+            revision = options.get("revision")
+        local_dir = catalog.is_downloaded(variant, settings_mod.models_dir(), revision=revision)
         if not local_dir:
             raise HTTPException(400, f"download {variant.id} first")
         return Path(local_dir)
@@ -2091,7 +2114,7 @@ def create_app(
     def post_finetune(body: dict = Body(...)):
         try:
             variant = find_variant(body.get("id"))
-            local_dir = downloaded(variant)
+            local_dir = downloaded(variant, tolerate_invalid_settings=False)
         except HTTPException as exc:
             return feature_refusal(exc.status_code, str(exc.detail), "finetune_model")
         try:
@@ -2122,11 +2145,22 @@ def create_app(
         from basal.prompt import model_layout
 
         active, mode, selected_options, active_path, _ = calibration_settings(variant)
-        local_dir = (
-            active_path
-            if active
-            else catalog.is_downloaded(variant, settings_mod.models_dir(), revision=selected_options.get("revision"))
-        )
+        from_rows = body.get("from_rows", False)
+        if not isinstance(from_rows, bool):
+            raise HTTPException(400, "from_rows must be a boolean")
+        if not active and not from_rows:
+            try:
+                selected_options = load_options.validate(selected_options, catalog.assess(variant, hw()).mode)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        if active:
+            local_dir = active_path
+        elif from_rows:
+            local_dir = None
+        else:
+            local_dir = catalog.is_downloaded(
+                variant, settings_mod.models_dir(), revision=selected_options.get("revision")
+            )
         try:
             local_dir = Path(local_dir) if local_dir else None
         except RuntimeError as exc:
@@ -2204,9 +2238,6 @@ def create_app(
                 if not path.is_file():
                     raise HTTPException(400, f"{key}: {value} is not a readable file")
                 advanced[key] = str(path)
-        from_rows = body.get("from_rows", False)
-        if not isinstance(from_rows, bool):
-            raise HTTPException(400, "from_rows must be a boolean")
         advanced["from_rows"] = from_rows
         if not from_rows and local_dir is None:
             raise HTTPException(400, f"download {variant.id} first")
@@ -2282,9 +2313,9 @@ def create_app(
                 advanced["keep_source"] = available[keep[0]]
         out = calibration.unique_path(settings_mod.calibrations_dir(variant.id), time.strftime("%Y%m%d-%H%M%S"))
         label = f"{variant.id} on {source.name}" + (" (engine in process: task questions)" if in_process else "")
-        reserve = in_process and not from_rows
+        reserve = not from_rows
         engine_args = None
-        if reserve:
+        if in_process and not from_rows:
             engine_args = calibration.engine_flags(
                 catalog.serve_args(variant, local_dir, assessment.mode, platform=hw().platform)
                 + load_options.args(options, assessment.mode)
@@ -2294,8 +2325,6 @@ def create_app(
             with fleet.lock:
                 if reserve:
                     fleet.reserve("calibrate", assessment.est_memory_bytes)
-                elif not from_rows:
-                    fleet.check_budget(assessment.est_memory_bytes)
                 try:
                     return fleet.jobs.start(
                         "calibrate",
@@ -2318,10 +2347,6 @@ def create_app(
                     raise
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
-        except BaseException:
-            if reserve:
-                fleet.release("calibrate")
-            raise
 
     @app.delete("/api/calibrate")
     def cancel_calibrate():
@@ -2335,17 +2360,23 @@ def create_app(
         from . import calibration
 
         active, mode, options, active_path, _ = calibration_settings(variant)
+        current = hw()
+        assessment = catalog.assess(variant, current)
+        try:
+            local_revision = load_options.validate(options, assessment.mode).get("revision")
+        except ValueError:
+            local_revision = None
         local_dir = (
             active_path
             if active
-            else catalog.is_downloaded(variant, settings_mod.models_dir(), revision=options.get("revision"))
+            else catalog.is_downloaded(variant, settings_mod.models_dir(), revision=local_revision)
         )
         shipped = None
         default_layout = None
         if local_dir:
             try:
                 default_layout = model_layout(local_dir)
-                assessment = catalog.assess(variant, hw())
+                assessment = catalog.assess(variant, current)
                 path, context = resolve_shipped_calibration(variant, local_dir, assessment, active, mode, options)
                 shipped = {"file": str(path), "context": context}
                 try:
@@ -2419,12 +2450,17 @@ def create_app(
         variant = find_variant(body.get("id"))
         active, _, _, active_path, _ = calibration_settings(variant)
         if not active or not active_path:
-            downloaded(variant)  # the listing checks the file against the model's directory
+            downloaded(
+                variant, tolerate_invalid_settings=False
+            )  # the listing checks the file against the model's directory
         source = body.get("path")
         if not isinstance(source, str) or not source.strip():
             raise HTTPException(400, "path must name a calibration file (JSON)")
         try:
+            source = str(Path(source).expanduser())
             target = calibration.import_file(variant.id, settings_mod, source)
+        except RuntimeError as exc:
+            raise HTTPException(400, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         fleet.event("info", f"calibration imported for {variant.id}: {source} -> {target}")
@@ -2444,6 +2480,8 @@ def create_app(
             raise HTTPException(400, f"{path!r} is not one of the calibrations of {variant.id} in basal-ui")
         try:
             check_attached_calibration(variant, path, settings_mod.load_options(variant.id))
+        except AttachedCalibrationMetadataError as exc:
+            return JSONResponse({"detail": str(exc), "code": "attached_calibration_metadata"}, status_code=400)
         except (ValueError, OSError) as exc:
             raise HTTPException(400, str(exc)) from exc
         settings_mod.select_calibration(variant.id, path)
@@ -2496,12 +2534,18 @@ def create_app(
     def post_inspect(body: dict = Body(...)):
         from . import calibration
 
+        nonlocal active_inspect_reservation, inspect_generation
         variant = find_variant(body.get("id"))
         current = hw()
         reason = inspectable(variant, current)
         if reason:
             raise HTTPException(400, reason)
-        local_dir = downloaded(variant)
+        assessment = catalog.assess(variant, current)
+        try:
+            options = load_options.validate(settings_mod.load_options(variant.id), assessment.mode)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        local_dir = downloaded(variant, revision=options.get("revision"))
         cal = body.get("calibration")
         if cal is not None and cal not in {f["file"] for f in calibration.listing(variant.id, settings_mod)}:
             raise HTTPException(400, f"{cal!r} is not one of the calibrations of {variant.id} in basal-ui")
@@ -2509,57 +2553,65 @@ def create_app(
         if isinstance(orders, bool) or orders not in (None, 1, 2):
             raise HTTPException(400, "orders must be 1, 2 or null (the model's own)")
         start_ready = threading.Event()
-        try:
-            with fleet.lock:
-                job = fleet.jobs.get("inspect")
-                if job is not None and job.running:
-                    raise HTTPException(409, "the inspector is loading a model")
-                needed = catalog.assess(variant, current).est_memory_bytes
-                previous = fleet.reserved.pop("inspect", None)
-                if previous is not None:
-                    fleet.reserved["inspect-old"] = previous
-                try:
-                    fleet.reserve("inspect-next", needed)
-                except BaseException:
-                    if previous is not None:
-                        fleet.reserved["inspect"] = fleet.reserved.pop("inspect-old")
-                    raise
+        abort = threading.Event()
+        with fleet.lock:
+            job = fleet.jobs.get("inspect")
+            if job is not None and job.running:
+                raise HTTPException(409, "the inspector is loading a model")
+            inspect_generation += 1
+            reservation = f"inspect:{inspect_generation}"
+            previous = active_inspect_reservation
+            needed = assessment.est_memory_bytes
+            fleet.reserve(reservation, needed, replacing=previous)
 
-                def start(job):
-                    start_ready.wait()
-                    try:
-                        return inspector.start(
-                            job, variant, local_dir, current, cal, orders, on_exit=lambda: fleet.release("inspect")
-                        )
-                    except BaseException:
-                        fleet.release("inspect")
-                        raise
-
+            def start(accepted_job):
+                nonlocal active_inspect_reservation
+                start_ready.wait()
+                started = False
                 try:
-                    accepted = fleet.jobs.start("inspect", variant.id, variant.id, start)
-                except BaseException:
-                    fleet.release("inspect-next")
-                    if previous is not None:
-                        fleet.reserved["inspect"] = fleet.reserved.pop("inspect-old")
-                    raise
+                    if abort.is_set():
+                        accepted_job.request_cancel("inspection replacement failed")
+                    accepted_job.check()
+                    inspector.start(
+                        accepted_job,
+                        variant,
+                        local_dir,
+                        current,
+                        cal,
+                        orders,
+                        on_exit=lambda: fleet.release(reservation),
+                    )
+                    started = True
+                finally:
+                    if not started:
+                        with fleet.lock:
+                            fleet.release(reservation)
+                            if active_inspect_reservation == reservation:
+                                active_inspect_reservation = None
+
             try:
-                inspector.stop()
+                accepted = fleet.jobs.start("inspect", variant.id, variant.id, start)
+                accepted_job = fleet.jobs.get("inspect")
             except BaseException:
-                start_ready.set()
-                fleet.jobs.cancel("inspect")
-                with fleet.lock:
-                    fleet.release("inspect-next")
-                    if previous is not None:
-                        fleet.reserved["inspect"] = fleet.reserved.pop("inspect-old")
+                fleet.release(reservation)
                 raise
+        try:
+            inspector.stop()
+            inspector.worker_done.wait()
+        except BaseException as exc:
+            abort.set()
+            accepted_job.request_cancel("inspection replacement failed")
+            start_ready.set()
             with fleet.lock:
-                fleet.reserved.pop("inspect-old", None)
-                fleet.reserved["inspect"] = fleet.reserved.pop("inspect-next")
+                fleet.release(reservation)
+            if isinstance(exc, RuntimeError):
+                raise HTTPException(409, str(exc)) from exc
+            raise
+        with fleet.lock:
+            if reservation in fleet.reserved:
+                active_inspect_reservation = reservation
             start_ready.set()
-            return accepted
-        except RuntimeError as exc:
-            start_ready.set()
-            raise HTTPException(409, str(exc)) from exc
+        return accepted
 
     @app.delete("/api/inspect")
     def stop_inspect():

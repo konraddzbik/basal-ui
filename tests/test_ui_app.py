@@ -192,13 +192,17 @@ def test_model_api_sorting_load_validation_and_decide_requires_a_loaded_model(tm
 def test_modes_listing_falls_back_for_invalid_saved_options_but_start_returns_400(tmp_path, monkeypatch):
     from basal_ui import engine
 
-    monkeypatch.setattr(catalog, "is_downloaded", lambda *args, **kwargs: tmp_path)
-    monkeypatch.setattr(settings, "load_options", lambda model_id: {"unsupported": True})
+    lookups = []
+    monkeypatch.setattr(
+        catalog, "is_downloaded", lambda *args, revision=None, **kwargs: (lookups.append(revision), tmp_path)[1]
+    )
+    monkeypatch.setattr(settings, "load_options", lambda model_id: {"unsupported": True, "revision": "bad revision"})
     monkeypatch.setattr(engine, "feature", lambda name: name != "order_check")
     app, _ = app_for(tmp_path, [MINI])
 
     with TestClient(app, base_url="http://127.0.0.1") as client:
         listing = client.get("/api/modes", params={"id": MINI.id})
+        options = client.get("/api/models/options", params={"id": MINI.id})
         availability = client.get("/api/benchmark/availability", params={"id": MINI.id})
         start = client.post("/api/benchmark", json={"id": MINI.id, "kind": "modes"})
         engine_check = client.post("/api/benchmark", json={"id": MINI.id, "kind": "identity", "dtype": "bf16"})
@@ -208,6 +212,56 @@ def test_modes_listing_falls_back_for_invalid_saved_options_but_start_returns_40
     assert start.json()["detail"] == "unknown load option: unsupported"
     assert engine_check.status_code == 400
     assert engine_check.json()["detail"] == "unknown load option: unsupported"
+    assert options.status_code == 200
+    assert lookups == [None, None]
+
+
+def test_modes_apply_active_adapter_overrides_before_validating_saved_options(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog, "is_downloaded", lambda *args, **kwargs: tmp_path)
+    monkeypatch.setattr(settings, "load_options", lambda _model_id: {"adapter": 3, "mlx_forward": True})
+
+    app, fleet = app_for(tmp_path, [MINI])
+    needed = catalog.assess(MINI, HW).est_memory_bytes
+    active = SimpleNamespace(
+        options={"adapter": None, "mlx_forward": "basal"},
+        loaded_path=str(tmp_path),
+        state="ready",
+        lock=threading.RLock(),
+        est_memory_bytes=needed,
+        status=lambda: {"state": "ready"},
+    )
+    with fleet.lock:
+        fleet.runners[MINI.id] = active
+    started_options = []
+
+    def start(*args):
+        assert fleet.lock._is_owned()
+        started_options.append(args[-1])
+        return {"running": True}
+
+    monkeypatch.setattr(fleet.jobs, "start", start)
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        try:
+            assert client.get("/api/modes", params={"id": MINI.id}).status_code == 200
+            response = client.post("/api/benchmark", json={"id": MINI.id, "kind": "modes", "modes": ["eager"]})
+            assert response.status_code == 202
+            assert started_options[0]["adapter"] is None
+            assert started_options[0]["mlx_forward"] == "basal"
+            fleet.release("modes")
+
+            def fail(*args):
+                assert fleet.lock._is_owned()
+                raise RuntimeError("start rejected")
+
+            monkeypatch.setattr(fleet.jobs, "start", fail)
+            refused = client.post("/api/benchmark", json={"id": MINI.id, "kind": "modes", "modes": ["eager"]})
+            assert refused.status_code == 409
+            assert "modes" not in fleet.reserved
+        finally:
+            fleet.release("modes")
+            with fleet.lock:
+                fleet.runners.pop(MINI.id)
 
 
 def test_inspection_rejects_boolean_orders(tmp_path, monkeypatch):
@@ -241,6 +295,29 @@ def test_calibration_rejects_invalid_tilde_username_as_bad_request(tmp_path, mon
             response = client.post("/api/calibrate", json={"id": MINI.id, "input": "~unknownuser/labels.jsonl"})
         assert response.status_code == 400
         assert "no such user" in response.json()["detail"]
+    finally:
+        fleet.shutdown()
+
+
+def test_calibration_import_rejects_invalid_tilde_username_as_bad_request(tmp_path, monkeypatch):
+    expanduser = Path.expanduser
+
+    def expand(path):
+        if str(path).startswith("~unknownuser"):
+            raise RuntimeError("no such user")
+        return expanduser(path)
+
+    monkeypatch.setattr(Path, "expanduser", expand)
+    monkeypatch.setattr(catalog, "is_downloaded", lambda *args, **kwargs: tmp_path)
+    app, fleet = app_for(tmp_path, [MINI])
+
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            response = client.post(
+                "/api/calibrations/import", json={"id": MINI.id, "path": "~unknownuser/calibration.json"}
+            )
+        assert response.status_code == 400
+        assert response.json()["detail"] == "no such user"
     finally:
         fleet.shutdown()
 
@@ -2286,18 +2363,27 @@ def test_attached_directory_cleanup_does_not_block_status_requests(tmp_path, mon
         return real_rmtree(path)
 
     monkeypatch.setattr(app_module.shutil, "rmtree", held_rmtree)
+    deleting = status = None
     try:
         with TestClient(app, base_url="http://127.0.0.1") as client:
-            deleting = threading.Thread(target=lambda: responses.append(client.delete(f"/api/attach/{model}")))
-            deleting.start()
-            assert entered.wait(5)
-            status = threading.Thread(target=lambda: (client.get("/api/status"), status_done.set()))
-            status.start()
-            assert status_done.wait(2)
-            release.set()
-            deleting.join(5)
-            status.join(5)
-        assert responses[0].status_code == 200
+            try:
+                deleting = threading.Thread(target=lambda: responses.append(client.delete(f"/api/attach/{model}")))
+                deleting.start()
+                assert entered.wait(5)
+                status = threading.Thread(
+                    target=lambda: (responses.append(client.get("/api/status")), status_done.set())
+                )
+                status.start()
+                assert status_done.wait(2)
+            finally:
+                release.set()
+                if deleting is not None:
+                    deleting.join(5)
+                if status is not None:
+                    status.join(5)
+            assert not deleting.is_alive()
+            assert not status.is_alive()
+            assert [response.status_code for response in responses] == [200, 200]
         assert not out.exists()
     finally:
         release.set()
@@ -2348,6 +2434,20 @@ def test_attached_calibration_selection_requires_matching_fitted_model(tmp_path,
         assert client.post("/api/calibrations/select", json={"id": model, "file": str(selected)}).status_code == 200
         listed = next(m for m in client.get("/api/models").json()["models"] if m["id"] == model)
         assert listed["uncalibrated"]
+
+        for metadata in (None, "{invalid", "[]"):
+            metadata_path = out / "basal.json"
+            if metadata is None:
+                metadata_path.unlink()
+            else:
+                metadata_path.write_text(metadata)
+            for path, payload in (
+                ("/api/calibrations/select", {"id": model, "file": str(selected)}),
+                ("/api/load", {"id": model}),
+            ):
+                refused = client.post(path, json=payload)
+                assert refused.status_code == 400
+                assert refused.json()["code"] == "attached_calibration_metadata"
 
 
 def test_attached_record_survives_engine_without_attach(tmp_path, monkeypatch):

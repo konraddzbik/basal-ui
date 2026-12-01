@@ -453,5 +453,7 @@ def test_addon_busy_guard_covers_attach_cascade_and_manual_schedule_run(tmp_path
                 response = client.post(path, json=body)
                 assert response.status_code == 409
                 assert response.json()["code"] == "addon_busy"
+            creation = client.post("/api/cascades", json={"name": "demo"})
+            assert creation.json().get("code") != "addon_busy"
     finally:
         fleet.shutdown()

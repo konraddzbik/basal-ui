@@ -181,7 +181,9 @@ recorded separately; stable versioning does not certify untested hardware or mod
   shutdown cancels jobs, ends their private children and waits up to 30 s for them, while leaving the event loop free
   to finish inspection workers; a process-group member that ignores SIGTERM is killed; a full disk no longer fails an
   answered decision (it is logged instead); resetting statistics discards older unflushed counts from other instances
-  without losing Decisions recorded after the reset; invalid settings JSON is never overwritten.
+  without losing Decisions recorded after the reset; invalid settings JSON is never overwritten. Attached-model download
+  cancellation is prompt; malformed route inputs return 400, job reservations hand off atomically, and add-on maintenance
+  blocks conflicting model actions.
 - **State and UI correctness:** revoked API keys stop working even when the settings filename contains glob characters;
   History preserves structured context during media redaction and preserves its live records when clearing fails;
   delayed calibration responses cannot replace another model's controls or apply its selection to the wrong model.

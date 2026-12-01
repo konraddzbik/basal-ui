@@ -228,6 +228,7 @@ const PL = {
   "code:attach_format": "Wybierz format 1 lub 2.",
   "code:attach_error": "Nie można dołączyć ani usunąć modelu: {message}",
   "code:attach_unavailable": "Dołączone modele wymagają Engine 2.5",
+  "code:attached_calibration_metadata": "Metadane kalibracji dołączonego modelu są niedostępne lub nieprawidłowe.",
   "attached models cannot be inspected": "Dołączonych modeli nie można analizować w Inspect",
   "Linked weights: {size}": "Współdzielone wagi: {size}",
   "Attach a chat model": "Dołącz model czatu",

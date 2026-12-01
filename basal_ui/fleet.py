@@ -989,6 +989,7 @@ class Fleet:
         self.stopping = False
         self.temporary: dict[str, Runner] = {}  # private children of jobs (basal-calibrate's uncalibrated server)
         self.reserved: dict[str, int] = {}  # memory of models a job loads into basal-ui's own process
+        self.reservation_replacements: dict[str, str] = {}
         self._lan_ip = None
         self.retiring: dict[Runner, int | None] = {}  # unloaded runners whose child is still being terminated
         self._rss_cache = (0.0, {})
@@ -1167,7 +1168,15 @@ class Fleet:
             sum(r.est_memory_bytes or 0 for r in self.runners.values() if r.state not in ("idle", "error"))
             + sum(r.est_memory_bytes or 0 for r in self.temporary.values() if r.state not in ("idle", "error"))
             + sum(est or 0 for est in self.retiring.values())
-            + sum(self.reserved.values())
+            + sum(
+                est or 0
+                for key, est in self.reserved.items()
+                if key not in self.reservation_replacements and key not in self.reservation_replacements.values()
+            )
+            + sum(
+                max(self.reserved.get(new, 0), self.reserved.get(old, 0))
+                for new, old in self.reservation_replacements.items()
+            )
         )
         return {
             "budget_bytes": budget,
@@ -1179,13 +1188,14 @@ class Fleet:
             "over": committed > budget - config["reserve_bytes"],
         }
 
-    def check_budget(self, needed):
-        """RuntimeError when `needed` more bytes would go over the memory budget (call under the fleet lock)."""
-        memory = self._memory()  # an errored load being replaced has no process and does not count
+    def check_budget(self, needed, *, excluding=()):
+        """RuntimeError when `needed` bytes go over budget (call under the fleet lock)."""
+        memory = self._memory()
         limit = memory["budget_bytes"] - memory["reserve_bytes"]
-        if memory["committed_bytes"] + (needed or 0) > limit:
+        committed = memory["committed_bytes"] - sum(self.reserved.get(key, 0) for key in excluding)
+        if committed + (needed or 0) > limit:
             raise RuntimeError(
-                f"over memory budget: {_fmt(memory['committed_bytes'])} loaded + {_fmt(needed or 0)} needed > "
+                f"over memory budget: {_fmt(committed)} loaded + {_fmt(needed or 0)} needed > "
                 f"{_fmt(limit)} ({_fmt(memory['budget_bytes'])} budget − {_fmt(memory['reserve_bytes'])} kept "
                 "free); unload a model or raise the budget"
             )
@@ -1241,20 +1251,27 @@ class Fleet:
             with self.lock:
                 self.retiring.pop(runner, None)
 
-    def reserve(self, kind, needed):
-        """Count `needed` bytes for a job that loads a model into basal-ui's own process (RuntimeError over the
-        budget); release(kind) frees them."""
+    def reserve(self, kind, needed, *, replacing=None):
+        """Count `needed` bytes for a job; `replacing` accounts old and new reservations as a handoff."""
         with self.lock:
             self._check_addon_maintenance()
             self._check_finetune_delete()
             if kind in self.reserved:
                 raise RuntimeError(f"a {kind} job already holds memory")
-            self.check_budget(needed)
+            if replacing not in self.reserved:
+                replacing = None
+            self.check_budget(needed, excluding=(replacing,) if replacing is not None else ())
             self.reserved[kind] = needed or 0
+            if replacing is not None:
+                self.reservation_replacements[kind] = replacing
 
     def release(self, kind):
         with self.lock:
             self.reserved.pop(kind, None)
+            self.reservation_replacements.pop(kind, None)
+            for new, old in list(self.reservation_replacements.items()):
+                if old == kind:
+                    del self.reservation_replacements[new]
 
     def load(self, assessment, media=False, options=None, _reservation=None, **runner_options):
         """_reservation: the memory restart() reserved; that restart also holds the model in maintenance."""

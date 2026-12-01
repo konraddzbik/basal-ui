@@ -160,7 +160,7 @@ def test_inspector_serves_basal_viz_for_a_bf16_model_and_stops(client):
     assert client.get("/viz/api/info").json()["model"] == "mini"  # the variant's id
     explained = client.post("/viz/api/explain", json={"state": "s", "questions": {}})
     assert explained.json() == {"questions": [], "state": "s", "served": {}}
-    assert client.fleet.reserved["inspect"] == catalog.assess(BF16, HW).est_memory_bytes
+    assert sum(client.fleet.reserved.values()) == catalog.assess(BF16, HW).est_memory_bytes
     assert client.delete("/api/inspect").json()["state"] == "idle"
     assert client.get("/viz/api/info").status_code == 503 and client.fleet.reserved == {}
 
@@ -187,12 +187,109 @@ def test_an_mlx_port_is_inspected_with_basal_viz_mlx_mode_on_apple_silicon(tmp_p
         assert (state["model"], state["state"], state["mode"], state["device"]) == ("mini-mlx", "ready", "mlx", "mlx")
         (a,) = created
         assert (a.mode, a.device, a.model) == ("mlx", None, str(tmp_path))  # basal-viz refuses --device with mlx
-        assert c.fleet.reserved["inspect"] == catalog.assess(MLX, APPLE).est_memory_bytes
+        assert sum(c.fleet.reserved.values()) == catalog.assess(MLX, APPLE).est_memory_bytes
         assert c.post("/api/inspect", json={"id": "mini"}).status_code == 202  # bf16: the PyTorch path on MPS
         state = wait_ready(c)
         assert (state["model"], state["mode"], state["device"]) == ("mini", "eager", "mps")
         assert (created[-1].mode, created[-1].device) == (None, "mps")
         assert c.delete("/api/inspect").json()["state"] == "idle"
+
+
+def test_inspection_replacement_waits_for_old_worker_and_reserves_post_replacement_budget(tmp_path, monkeypatch):
+    worker_entered, worker_draining, release_worker = threading.Event(), threading.Event(), threading.Event()
+    created = []
+
+    original_sleep = asyncio.sleep
+
+    async def hold_worker_drain(delay, *args, **kwargs):
+        if delay == 3600:
+            worker_entered.set()
+            try:
+                await original_sleep(delay, *args, **kwargs)
+            finally:
+                worker_draining.set()
+                await asyncio.to_thread(release_worker.wait)
+        else:
+            await original_sleep(delay, *args, **kwargs)
+
+    monkeypatch.setattr(inspect.asyncio, "sleep", hold_worker_drain)
+
+    class Recording(StubExplainer):
+        def __init__(self, args):
+            super().__init__(args)
+            created.append(self)
+
+    monkeypatch.setattr(inspect, "Explainer", Recording)
+    needed = catalog.assess(BF16, HW).est_memory_bytes
+    with make_client(tmp_path, monkeypatch, HW) as c:
+        settings.update_memory({"budget_bytes": max(1024**3, needed), "reserve_bytes": 0})
+        monkeypatch.setattr(inspect, "Explainer", Recording)
+        assert c.post("/api/inspect", json={"id": "mini"}).status_code == 202
+        assert wait_ready(c)["state"] == "ready"
+        old_job = c.fleet.jobs.get("inspect")
+        old_job.thread.join(5)
+        assert not old_job.thread.is_alive()
+        assert worker_entered.wait(3)
+        stop_entered = threading.Event()
+        original_stop = inspect.Inspector.stop
+
+        def stop_after_reserving(inspector_instance):
+            stop_entered.set()
+            return original_stop(inspector_instance)
+
+        monkeypatch.setattr(inspect.Inspector, "stop", stop_after_reserving)
+        responses = []
+        replacement = threading.Thread(target=lambda: responses.append(c.post("/api/inspect", json={"id": "mini"})))
+        try:
+            replacement.start()
+            assert stop_entered.wait(3)
+            assert worker_draining.wait(3)
+            with c.fleet.lock:
+                assert len(c.fleet.reserved) == 2
+                assert c.fleet._memory()["committed_bytes"] == needed
+            assert len(created) == 1
+        finally:
+            release_worker.set()
+            replacement.join(5)
+        assert not replacement.is_alive()
+        assert responses[0].status_code == 202
+        assert wait_ready(c)["state"] == "ready"
+        assert len(created) == 2
+        assert sum(c.fleet.reserved.values()) == needed
+        assert c.delete("/api/inspect").json()["state"] == "idle"
+
+
+def test_inspection_stop_failure_cancels_the_accepted_replacement_before_it_starts(client, monkeypatch):
+    created = []
+
+    class Recording(StubExplainer):
+        def __init__(self, args):
+            created.append(self)
+            super().__init__(args)
+
+    monkeypatch.setattr(inspect, "Explainer", Recording)
+    assert client.post("/api/inspect", json={"id": "mini"}).status_code == 202
+    assert wait_ready(client)["state"] == "ready"
+    old_job = client.fleet.jobs.get("inspect")
+    old_job.thread.join(5)
+    assert not old_job.thread.is_alive()
+    old_reservation = next(iter(client.fleet.reserved))
+
+    def fail_stop(_inspector):
+        raise RuntimeError("inspector stop failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inspect.Inspector, "stop", fail_stop)
+        refused = client.post("/api/inspect", json={"id": "mini"})
+    assert refused.status_code == 409
+    job = client.fleet.jobs.get("inspect")
+    job.thread.join(5)
+    assert not job.thread.is_alive()
+    assert job.state()["phase"] == "cancelled", job.error
+    assert len(created) == 1
+    assert list(client.fleet.reserved) == [old_reservation]
+    assert client.get("/api/inspect").json()["state"] == "ready"
+    assert client.delete("/api/inspect").json()["state"] == "idle"
 
 
 def test_stopping_during_explainer_construction_never_publishes_ready(client, monkeypatch):

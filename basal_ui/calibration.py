@@ -558,7 +558,13 @@ def run_calibration(
         else:
             job.progress("starting model")
             runner = fleet.start_temporary(
-                "calibrate", assessment, job.log, options, extra_args=["--no-calibration"], model_path=local_dir
+                "calibrate",
+                assessment,
+                job.log,
+                options,
+                extra_args=["--no-calibration"],
+                model_path=local_dir,
+                reservation="calibrate" if advanced.get("reserve") else None,
             )
             try:
                 while (state := runner.status())["state"] != "ready":
@@ -616,7 +622,7 @@ def run_calibration(
             if private_dir is not None:
                 private_dir.cleanup()
         finally:
+            if (advanced or {}).get("reserve"):
+                fleet.release("calibrate")
             if in_process and not (advanced or {}).get("from_rows"):
-                if (advanced or {}).get("reserve", True):
-                    fleet.release("calibrate")
                 free_engine_memory()
