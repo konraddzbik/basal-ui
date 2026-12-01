@@ -72,9 +72,9 @@ def contains_redacted_media(value):
 def audio_paths(value, context=None, path=()):
     """Yield audio payload paths and values using the shared context traversal."""
     for media_path, media_context, kind, item in walk_media(value, context, path):
-        if (media_context == "native" and kind == "audio" and media_path[-1] == "data") or (
-            media_context == "alias" and media_path[0] == "audio"
+        if (
+            (media_context == "native" and kind == "audio" and media_path[-1] == "data")
+            or (media_context == "alias" and media_path[0] == "audio")
+            or media_context == "audio_payload"
         ):
-            yield media_path, item
-        elif media_context == "audio_payload":
             yield media_path, item
