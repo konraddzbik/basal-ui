@@ -127,7 +127,13 @@ def test_attach_decide_accounting_gateway_and_detach(app_client, child, tmp_path
 def test_consent_and_refusals_precede_upstream(app_client, child):
     client, _ = app_client
     rejected = client.post("/api/decision-servers", json={"name": "X", "url": "https://remote.example"})
-    assert rejected.status_code == 400 and rejected.json()["detail"]["code"] == "CONSENT_REQUIRED"
+    assert rejected.status_code == 400
+    assert rejected.json() == {
+        "detail": {
+            "code": "CONSENT_REQUIRED",
+            "detail": "Consent is required to send requests to remote.example",
+        }
+    }
     server, model = attach(client, child)
     model_id = model["id"]
     for body in [
@@ -545,7 +551,13 @@ def test_link_local_requires_consent(app_client, monkeypatch):
     )
     body = {"name": "Link local", "url": "http://169.254.1.2:9000"}
     refusal = client.post("/api/decision-servers", json=body)
-    assert refusal.status_code == 400 and refusal.json()["detail"]["code"] == "CONSENT_REQUIRED"
+    assert refusal.status_code == 400
+    assert refusal.json() == {
+        "detail": {
+            "code": "CONSENT_REQUIRED",
+            "detail": "Consent is required to send requests to 169.254.1.2",
+        }
+    }
     response = client.post("/api/decision-servers", json={**body, "consent": True})
     assert response.status_code == 201
     server_id = response.json()["servers"][0]["id"]
