@@ -34,3 +34,5 @@ class AppContext:
     downloaded: object = None
     calibration_fit_settings: object = None
     calibrations_response: object = None
+    schedules: object = None
+    validate_schedule: object = None

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from .. import catalog, engine
+from .. import catalog, engine, paths
 from .. import options as load_options
 
 FAMILY_ORDER = {f"basal-{n}": i for i, n in enumerate(("2.0", "omni-1.1", "omni-1.0", "omni", "1.5", "1.0"))}
@@ -383,3 +383,15 @@ def calibrations_response(context, variant):
         "calibrate_layout": engine.feature("calibrate_layout"),
         "default_layout": default_layout,
     }
+
+
+def schedule_definition(context, body):
+    try:
+        spec = context.validate_schedule(body)
+        for key in ("input_dir", "output_dir"):
+            result = paths.check(spec[key], key)
+            if not result["ok"]:
+                raise ValueError(f"{key}: {result['code']}")
+        return spec
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc

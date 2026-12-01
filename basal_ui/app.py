@@ -46,6 +46,7 @@ from .routes.server_tools import create_router as create_server_tools_router
 from .routes.servers import create_router as create_servers_router
 from .routes.system import create_memory_router
 from .routes.workflows import create_router as create_workflows_router
+from .routes.schedules import create_router as create_schedules_router
 from .routes._shared import adapter_calibration_summary as shared_adapter_calibration_summary
 from .routes._shared import calibration_fit_settings as shared_calibration_fit_settings
 from .routes._shared import calibration_settings as shared_calibration_settings
@@ -928,88 +929,6 @@ def create_app(
             return JSONResponse({"detail": str(exc), "code": exc.code}, status_code=exc.status)
 
 
-    def schedule_definition(body):
-        try:
-            spec = validate(body)
-            for key in ("input_dir", "output_dir"):
-                result = paths.check(spec[key], key)
-                if not result["ok"]:
-                    raise ValueError(f"{key}: {result['code']}")
-            return spec
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    @app.get("/api/schedules")
-    def list_schedules():
-        return {"schedules": schedules.list()}
-
-    @app.post("/api/schedules", status_code=201)
-    def create_schedule(body: dict = Body(...)):
-        try:
-            return schedules.create(schedule_definition(body))
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    @app.put("/api/schedules/{schedule_id}")
-    def update_schedule(schedule_id: str, body: dict = Body(...)):
-        try:
-            validator = validate if set(body) <= {"paused", "paused_reason"} else schedule_definition
-            return schedules.update(schedule_id, body, validator)
-        except KeyError as exc:
-            raise HTTPException(404, "schedule not found") from exc
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    @app.delete("/api/schedules/{schedule_id}")
-    def delete_schedule(schedule_id: str):
-        try:
-            schedules.delete(schedule_id)
-            return {"deleted": schedule_id}
-        except KeyError as exc:
-            raise HTTPException(404, "schedule not found") from exc
-
-    @app.post("/api/schedules/{schedule_id}/pause")
-    def pause_schedule(schedule_id: str):
-        try:
-            return schedules.update(schedule_id, {"paused": True}, validate)
-        except KeyError as exc:
-            raise HTTPException(404, "schedule not found") from exc
-
-    @app.post("/api/schedules/{schedule_id}/resume")
-    def resume_schedule(schedule_id: str):
-        try:
-            return schedules.update(schedule_id, {"paused": False, "paused_reason": None}, validate)
-        except KeyError as exc:
-            raise HTTPException(404, "schedule not found") from exc
-
-    @app.post("/api/schedules/{schedule_id}/run")
-    def run_schedule(schedule_id: str):
-        try:
-            return schedules.run_now(schedule_id)
-        except SchedulerBusy as exc:
-            raise HTTPException(409, {"code": "schedule_owned", "detail": str(exc)}) from exc
-        except KeyError as exc:
-            raise HTTPException(404, "schedule not found") from exc
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    @app.get("/api/schedules/{schedule_id}/preview")
-    def preview_schedule(schedule_id: str):
-        try:
-            return schedules.preview(schedule_id)
-        except KeyError as exc:
-            raise HTTPException(404, "schedule not found") from exc
-        except (OSError, ValueError) as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    @app.get("/api/schedules/{schedule_id}/runs")
-    def schedule_runs(schedule_id: str, cursor: int = 0):
-        if cursor < 0:
-            raise HTTPException(400, "cursor must be non-negative")
-        try:
-            return schedules.runs(schedule_id, cursor)
-        except KeyError as exc:
-            raise HTTPException(404, "schedule not found") from exc
 
 
 
@@ -1091,9 +1010,12 @@ def create_app(
     route_context.calibration_fit_settings = partial(shared_calibration_fit_settings, route_context)
     route_context.calibrations_response = partial(shared_calibrations_response, route_context)
     route_context.decision_server_lock = decision_server_lock
+    route_context.schedules = schedules
+    route_context.validate_schedule = validate
     app.include_router(create_models_router(route_context))
     app.include_router(create_servers_router(route_context))
     app.include_router(create_workflows_router(route_context))
+    app.include_router(create_schedules_router(route_context))
 
     return host_middleware(app, allowed_hosts)
 
