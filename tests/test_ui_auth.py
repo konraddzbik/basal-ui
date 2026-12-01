@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import os
@@ -45,7 +46,6 @@ def test_open_and_health(tmp_path):
     client, _, _, _ = fixture(tmp_path, keys=False)
     assert client.get("/data").status_code == 200
     assert client.get("/health").status_code == 200
-    assert client.get("/v1/keys").json() == {"keys": []}
 
 
 def test_keys_authenticate_health_and_stream(tmp_path):
@@ -59,12 +59,8 @@ def test_keys_authenticate_health_and_stream(tmp_path):
     assert client.get("/mcp", headers={"X-API-Key": key}).content == b"ab"
 
 
-def test_revocation_live_and_admin_usage(tmp_path):
-    client, path, key, admin = fixture(tmp_path)
-    assert client.get("/v1/keys", headers={"X-API-Key": key}).status_code == 403
-    assert client.get("/v1/keys", headers={"X-API-Key": key}).json()["code"] == "FORBIDDEN"
-    usage = client.get("/v1/keys", headers={"X-API-Key": admin}).json()["keys"]
-    assert next(item for item in usage if item["name"] == "user")["last_used"] is not None
+def test_revoked_key_is_refused_after_key_file_changes(tmp_path):
+    client, path, key, _ = fixture(tmp_path)
     path.write_text('{"keys": []}')
     assert client.get("/data", headers={"X-API-Key": key}).status_code == 401
 
@@ -110,4 +106,50 @@ def test_cors_preflight_only_allowed_origin(tmp_path):
     request_id = client.options("/data", headers={**headers, "Access-Control-Request-Headers": "X-Request-Id"})
     assert "x-request-id" in request_id.headers["access-control-allow-headers"].lower()
     response = client.options("/data", headers={**headers, "Origin": "https://other.example"})
+    assert response.status_code == 400
     assert "access-control-allow-origin" not in response.headers
+
+
+def test_duplicate_origin_headers_are_refused(tmp_path):
+    client, _, _, _ = fixture(tmp_path, cors=("https://allowed.example",))
+    response = client.get(
+        "/data",
+        headers=[("Origin", "https://allowed.example"), ("Origin", "")],
+    )
+    assert response.status_code == 403
+    assert response.json()["code"] == "ORIGIN_REFUSED"
+
+
+def test_whitespace_only_origin_is_refused(tmp_path):
+    client, _, _, _ = fixture(tmp_path, cors=("https://allowed.example",))
+    for method, extra_headers in (
+        ("GET", []),
+        ("OPTIONS", [(b"access-control-request-method", b"GET")]),
+    ):
+        messages = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message, messages=messages):
+            messages.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": "/data",
+            "raw_path": b"/data",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"host", b"testserver"), (b"origin", b" \t"), *extra_headers],
+            "client": ("testclient", 50000),
+            "server": ("testserver", 80),
+        }
+        asyncio.run(client.app(scope, receive, send))
+        response = next(message for message in messages if message["type"] == "http.response.start")
+        body = b"".join(message.get("body", b"") for message in messages if message["type"] == "http.response.body")
+        assert response["status"] == 403
+        assert json.loads(body)["code"] == "ORIGIN_REFUSED"

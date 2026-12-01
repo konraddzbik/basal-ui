@@ -80,27 +80,16 @@ def protect(app, keys, cors_origins=()):
     an origin outside cors_origins is refused before it reaches a model: CORS alone would only hide the answer, and a
     keyless server would still run the decision for any web page."""
     allowed_origins = set(cors_origins)
+    downstream = app
 
     async def auth_app(scope, receive, send):
         if scope["type"] != "http":
-            await app(scope, receive, send)
+            await downstream(scope, receive, send)
             return
         path, method = scope["path"], scope["method"]
         open_health = path == "/health" and method == "GET"
         record = None
         headers = dict(scope.get("headers", ()))
-        origin = headers.get(b"origin", b"").decode("latin1")
-        refused = origin and origin not in allowed_origins and "*" not in allowed_origins
-        if refused and method != "OPTIONS" and not open_health:  # preflights are CORSMiddleware's
-            message = "browser origin not allowed; add it to the API server's CORS origins"
-            if path in ("/v1/decisions", "/decisions"):
-                body = {
-                    "error": {"message": message, "type": "permission_error", "param": None, "code": "ORIGIN_REFUSED"}
-                }
-            else:
-                body = {"error": message, "code": "ORIGIN_REFUSED"}
-            await _json(send, 403, body)
-            return
         if not open_health and keys is not None:
             authorization = headers.get(b"authorization", b"").decode("latin1")
             secret = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
@@ -122,18 +111,12 @@ def protect(app, keys, cors_origins=()):
                 return
             keys.touch(record["name"])
             scope["basal.api_key"] = record  # routes behind protect() may check admin rights
-        if path == "/v1/keys" and method == "GET":
-            if record is not None and not record.get("admin", False):
-                await _json(send, 403, {"error": "admin key required", "code": "FORBIDDEN"})
-                return
-            await _json(send, 200, {"keys": keys.usage() if keys else []})
-            return
-        await app(scope, receive, send)
+        await downstream(scope, receive, send)
 
     if cors_origins:
         from starlette.middleware.cors import CORSMiddleware
 
-        return CORSMiddleware(
+        app = CORSMiddleware(
             auth_app,
             allow_origins=list(cors_origins),
             allow_methods=["GET", "POST", "OPTIONS"],
@@ -147,7 +130,45 @@ def protect(app, keys, cors_origins=()):
             ],
             expose_headers=["Mcp-Session-Id", "x-request-id", "x-typesafe-request-id"],
         )
-    return auth_app
+    else:
+        app = auth_app
+
+    async def origin_guard(scope, receive, send):
+        if scope["type"] == "http":
+            headers = scope.get("headers", ())
+            origins = [value for name, value in headers if name.lower() == b"origin"]
+            origin = origins[0].decode("latin1") if len(origins) == 1 else None
+            multiple_or_empty = len(origins) > 1 or (len(origins) == 1 and not origins[0].strip(b" \t"))
+            preflight = scope["method"] == "OPTIONS" and any(
+                name.lower() == b"access-control-request-method" for name, _ in headers
+            )
+            open_health = scope["path"] == "/health" and scope["method"] == "GET"
+            refused = multiple_or_empty or (
+                origin is not None
+                and not open_health
+                and not (preflight and cors_origins)
+                and origin not in allowed_origins
+                and "*" not in allowed_origins
+            )
+            if refused:
+                path = scope["path"]
+                message = "browser origin not allowed; add it to the API server's CORS origins"
+                if path in ("/v1/decisions", "/decisions"):
+                    body = {
+                        "error": {
+                            "message": message,
+                            "type": "permission_error",
+                            "param": None,
+                            "code": "ORIGIN_REFUSED",
+                        }
+                    }
+                else:
+                    body = {"error": message, "code": "ORIGIN_REFUSED"}
+                await _json(send, 403, body)
+                return
+        await app(scope, receive, send)
+
+    return origin_guard
 
 
 def request_ids(app):

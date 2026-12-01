@@ -101,9 +101,45 @@ def ui_version():
         return "0"
 
 
+def _canonical_hostname(host):
+    try:
+        return ipaddress.IPv6Address(host).compressed
+    except ValueError:
+        return host.lower()
+
+
+def _trusted_host_allowlist(allowed_hosts):
+    """Canonicalize literal IPv6 hosts and bracket them for TrustedHostMiddleware."""
+    hosts = []
+    for host in allowed_hosts:
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            hosts.append(host)
+        else:
+            hosts.append(f"[{address.compressed}]" if address.version == 6 else host)
+    return hosts
+
+
+def _origin_authority_has_valid_port(authority):
+    if authority.startswith("["):
+        closing = authority.find("]")
+        if closing < 0:
+            return False
+        suffix = authority[closing + 1 :]
+        if not suffix:
+            return True
+        port = suffix[1:] if suffix.startswith(":") else ""
+        return bool(suffix.startswith(":") and port.isascii() and port.isdigit())
+    if authority.count(":") > 1:
+        return False
+    _, delimiter, port = authority.rpartition(":")
+    return not delimiter or bool(port.isascii() and port.isdigit())
+
+
 def host_middleware(app, allowed_hosts):
     """Apply basal-ui's Host-header allowlist to an ASGI app."""
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(allowed_hosts))
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=_trusted_host_allowlist(allowed_hosts))
     return app
 
 
@@ -325,7 +361,7 @@ def create_app(
         stats.close()
         settings_mod.remove_keys_file()
 
-    app = host_middleware(FastAPI(title="basal-ui", lifespan=lifespan), allowed_hosts)
+    app = FastAPI(title="basal-ui", lifespan=lifespan)
     app.state.addons = addon_manager
     app.state.finetune = finetune_manager
 
@@ -385,27 +421,53 @@ def create_app(
 
     @app.middleware("http")
     async def refuse_cross_origin(request: Request, call_next):
-        origin = request.headers.get("origin")
-        if request.method in ("POST", "PUT", "PATCH", "DELETE") and origin and "*" not in allowed_hosts:
-            try:
-                parsed = urlsplit(origin)
-                origin_host = parsed.hostname
-                origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
-                request_port = request.url.port or (443 if request.url.scheme == "https" else 80)
-            except ValueError:
-                parsed, origin_host = None, None
-                origin_port = request_port = None
-            if (
-                origin_host is None
-                or origin_host.lower() not in {host.lower() for host in allowed_hosts}
-                or parsed.scheme != request.url.scheme
-                or parsed.path
-                or parsed.query
-                or parsed.fragment
-                or parsed.username is not None
-                or parsed.password is not None
-                or origin_port != request_port
-            ):
+        origins = [value for name, value in request.scope.get("headers", ()) if name.lower() == b"origin"]
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") and origins:
+            wildcard = "*" in allowed_hosts
+            refused = len(origins) != 1 or not origins[0].strip(b" \t")
+            if not refused:
+                origin = origins[0].decode("latin1")
+                try:
+                    parsed = urlsplit(origin)
+                    origin_host = parsed.hostname
+                    origin_port = parsed.port
+                    request_port = request.url.port
+                    request_host = request.url.hostname
+                except ValueError:
+                    parsed, origin_host = None, None
+                    origin_port = request_port = None
+                    request_host = None
+                if parsed is not None:
+                    origin_port = origin_port if origin_port is not None else (443 if parsed.scheme == "https" else 80)
+                    request_port = (
+                        request_port if request_port is not None else (443 if request.url.scheme == "https" else 80)
+                    )
+                    authority = origin.partition("://")[2]
+                    refused = (
+                        origin_host is None
+                        or not parsed.netloc
+                        or not _origin_authority_has_valid_port(parsed.netloc)
+                        or any(char in authority for char in "/?#")
+                        or (
+                            wildcard
+                            and (
+                                request_host is None
+                                or _canonical_hostname(origin_host) != _canonical_hostname(request_host)
+                            )
+                        )
+                        or (
+                            not wildcard
+                            and _canonical_hostname(origin_host)
+                            not in {_canonical_hostname(host) for host in allowed_hosts}
+                        )
+                        or parsed.scheme != request.url.scheme
+                        or parsed.username is not None
+                        or parsed.password is not None
+                        or origin_port != request_port
+                    )
+                else:
+                    refused = True
+            if refused:
                 return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
         return await call_next(request)
 
@@ -2902,7 +2964,7 @@ def create_app(
         changed = generation is not None and generation != buffer.generation
         return {"sources": sources, "generation": buffer.generation, "lines": buffer.since(0 if changed else after)}
 
-    return app
+    return host_middleware(app, allowed_hosts)
 
 
 def main():
