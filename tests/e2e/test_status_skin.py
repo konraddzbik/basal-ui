@@ -73,15 +73,8 @@ def test_status_skin(ui, tmp_path, skin, theme):
             assert item["ratio"] >= (3 if "status-dot" in item["name"] else 4.5), item
         color = ratios[0]["fg"]
         assert "ready" in ratios[0]["name"]
-        assert (
-            color
-            == {
-                ("green", "light"): "rgb(50, 100, 80)",
-                ("green", "dark"): "rgb(163, 211, 181)",
-                ("orange", "light"): "rgb(165, 71, 39)",
-                ("orange", "dark"): "rgb(239, 176, 139)",
-            }[(skin, theme)]
-        )
+        # Status color is semantic: the orange skins restyle accents only, never the ready/error hues (#193).
+        assert color == {"light": "rgb(50, 100, 80)", "dark": "rgb(163, 211, 181)"}[theme]
         page.screenshot(path=str(tmp_path / f"{skin}-{theme}.png"), animations="disabled")
         page.evaluate("""() => {const s=structuredClone(statusCache); s.models=[{id:'synthetic/model',state:'error'}];
           s.jobs={}; window.syntheticRender(s); clearTimeout(pollTimer)}""")
