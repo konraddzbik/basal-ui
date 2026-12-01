@@ -19,12 +19,12 @@ async function loadAddons(){
 function renderAddons(){
   if(!addonInventory)return;
   const env=addonInventory.environment||{}, job=statusCache?.jobs?.['engine-addon'];
-  $('#addonEnvironment').textContent=env.python?`${t('Python environment')}: ${env.python}`:'';
-  $('#addonInventory').innerHTML=addonInventory.error?`<p class="error-box">${esc(ts(addonInventory.error,addonInventory.error_code,addonInventory.error_params))}</p>`:(addonInventory.extras||[]).map(x=>{
+  const html=addonInventory.error?`<p class="error-box">${esc(ts(addonInventory.error,addonInventory.error_code,addonInventory.error_params))}</p>`:(addonInventory.extras||[]).map(x=>{
     const restartRequired=Boolean(x.installed&&!job?.running&&job?.result?.restart_required&&job.result.extra===x.id);
     const name=t(x.name),status=x.installed?(restartRequired?t('Installed; restart to use'):t('Installed')):x.compatible?t('Available to install'):t('Unavailable');
     return `<article class="backend-card"><div class="section-head"><h4>${esc(name)}</h4><span class="badge ${x.installed?'fit-fits':x.compatible?'fit-tight':'fit-unknown'}">${esc(status)}</span></div><p>${esc(ts(x.reason,x.reason_code,x.reason_params)||'')}</p><p class="muted">${t('Engine {version} · source {source}',{version:x.version,source:x.source})}</p>${x.command?`<details><summary>${t('Install command')}</summary><pre>${esc(x.command)}</pre></details>`:''}${x.compatible&&!x.installed?`<button type="button" data-addon-install="${esc(x.id)}" ${job?.running?'disabled':''}>${t('Install {name}',{name})}</button>`:''}</article>`;
   }).join('');
+  if($('#addonInventory').innerHTML!==html)$('#addonInventory').innerHTML=html;
 }
 async function addonAction(e){
   const install=e.target.closest('[data-addon-install]');
@@ -55,7 +55,7 @@ async function renderAddonJob(state=statusCache){
     addonInventoryCheckedSignature=signature;
     try{addonInventory=await api('/api/addons');}catch{}
   }
-  if(!addonLogFetching){
+  if(job.running&&!addonLogFetching){
     addonLogFetching=true;
     try{
       const logs=await api(`/api/logs?source=${encodeURIComponent('job:engine-addon')}&after=${addonLogAfter}${addonLogGeneration?`&generation=${encodeURIComponent(addonLogGeneration)}`:''}`);
@@ -153,10 +153,10 @@ $('#backendTests').onclick=e=>{
   if(cancel)act(async()=>{await api(`/api/backends/tests/${encodeURIComponent(cancel.dataset.backendCancel)}`,{method:'DELETE'});await pollBackendTests();});
   if(restore)act(async()=>{await api(`/api/backends/tests/${encodeURIComponent(restore.dataset.backendRestore)}/restore`,{method:'POST'});await pollBackendTests();});
 };
-function scheduleBackendTests(){clearTimeout(backendTimer);if(!$('#backends').hidden)backendTimer=setTimeout(pollBackendTests,2000);}
+function scheduleBackendTests(){}
 async function pollBackendTests(){
-  try{const data=await api('/api/backends/tests');renderBackendTests(data.tests);}catch(e){$('#backendError').textContent=e.message;$('#backendError').hidden=false;}
-  scheduleBackendTests();
+  try{const data=await api('/api/backends/tests');renderBackendTests(data.tests);if(backendInventory)backendInventory.tests=data.tests;}catch(e){$('#backendError').textContent=e.message;$('#backendError').hidden=false;}
 }
+document.addEventListener('app:status',()=>{if(!$('#backends').hidden&&backendInventory?.tests?.some(test=>test.status==='starting'||test.restoring))pollBackendTests();});
 window.addEventListener('backends:view',()=>backendInventory?Promise.all([pollBackendTests(),loadAddons()]):loadBackends());
 if(!$('#backends').hidden)loadBackends();

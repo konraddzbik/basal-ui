@@ -177,3 +177,17 @@ def test_translation_plural_counts_in_browser(options_page):
             {"pairs": pairs, "counts": counts},
         )
         assert rendered == expected[language]
+
+
+def test_batch_stop_help_is_in_batch(options_page):
+    page = options_page
+    assert page.locator("#batch #batchStopHelp").count() == 1
+    assert page.locator("#playground #batchStopHelp").count() == 0
+
+
+def test_global_shortcuts_ignore_open_dialog(options_page):
+    page = options_page
+    page.evaluate("() => document.querySelector('#shortcutsDialog').showModal()")
+    page.keyboard.press("Alt+3")
+    assert page.evaluate("() => location.hash") == "#models"
+    sync_api.expect(page.locator("#shortcutsDialog")).to_be_visible()

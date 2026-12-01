@@ -51,13 +51,15 @@ function openElementsEditor(index) {
   const point=e=>{const r=canvas.getBoundingClientRect();return [Math.max(0,Math.min(width,(e.clientX-r.left)*width/r.width)),Math.max(0,Math.min(height,(e.clientY-r.top)*height/r.height))];};
   const hit=(p)=>{const tol=Math.max(6,width/canvas.clientWidth*8);for(let i=boxes.length-1;i>=0;i--){const [x,y,w,h]=boxes[i].rect;for(const [corner,cx,cy] of [['nw',x,y],['ne',x+w,y],['sw',x,y+h],['se',x+w,y+h]])if(Math.hypot(p[0]-cx,p[1]-cy)<tol)return {i,corner};if(p[0]>=x&&p[0]<=x+w&&p[1]>=y&&p[1]<=y+h)return {i,move:true};}return null;};
   canvas.onpointerdown=e=>{const p=point(e),h=hit(p);if(h){selected=h.i;gesture={...h,start:p,rect:[...boxes[h.i].rect]};}else if(boxes.length>=26){error.textContent=t('You can mark up to 26 elements.');return;}else{selected=boxes.length;boxes.push({rect:[p[0],p[1],0,0],label:''});gesture={draw:true,start:p,rect:[p[0],p[1],0,0]};renderList();}canvas.setPointerCapture(e.pointerId);draw();};
-  canvas.onpointermove=e=>{if(!gesture)return;const p=point(e),[sx,sy]=gesture.start;let [x,y,w,h]=gesture.rect;if(gesture.draw){x=Math.min(sx,p[0]);y=Math.min(sy,p[1]);w=Math.abs(p[0]-sx);h=Math.abs(p[1]-sy);}else if(gesture.move){x=Math.max(0,Math.min(width-w,x+p[0]-sx));y=Math.max(0,Math.min(height-h,y+p[1]-sy));}else{if(gesture.corner.includes('w')){w=Math.max(0,x+w-p[0]);x=Math.max(0,p[0]);}else w=Math.max(0,Math.min(width-x,p[0]-x));if(gesture.corner.includes('n')){h=Math.max(0,y+h-p[1]);y=Math.max(0,p[1]);}else h=Math.max(0,Math.min(height-y,p[1]-y));}boxes[selected].rect=[x,y,w,h];draw();};
-  canvas.onpointerup=()=>{if(gesture?.draw&&Math.min(boxes[selected].rect[2],boxes[selected].rect[3])<6){boxes.splice(selected,1);selected=-1;renderList();}gesture=null;draw();};
+  canvas.onpointermove=e=>{if(!gesture)return;const p=point(e),[sx,sy]=gesture.start;let [x,y,w,h]=gesture.rect;if(gesture.draw){x=Math.min(sx,p[0]);y=Math.min(sy,p[1]);w=Math.abs(p[0]-sx);h=Math.abs(p[1]-sy);}else if(gesture.move){x=Math.max(0,Math.min(width-w,x+p[0]-sx));y=Math.max(0,Math.min(height-h,y+p[1]-sy));}else{if(gesture.corner.includes('w')){const right=x+w;x=Math.max(0,Math.min(right-6,p[0]));w=right-x;}else w=Math.max(6,Math.min(width-x,p[0]-x));if(gesture.corner.includes('n')){const bottom=y+h;y=Math.max(0,Math.min(bottom-6,p[1]));h=bottom-y;}else h=Math.max(6,Math.min(height-y,p[1]-y));}boxes[selected].rect=[x,y,w,h];draw();};
+  const finishGesture=()=>{if(gesture?.draw&&Math.min(boxes[selected].rect[2],boxes[selected].rect[3])<6){boxes.splice(selected,1);selected=-1;renderList();}gesture=null;draw();};
+  canvas.onpointerup=finishGesture;
+  canvas.onpointercancel=finishGesture;
   const ARROWS={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]};
   dialog.onkeydown=e=>{
-    if(selected<0||['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName))return;
-    if(e.key==='Delete'||e.key==='Backspace'){boxes.splice(selected,1);selected=-1;renderList();draw();e.preventDefault();return;}
-    const arrow=ARROWS[e.key];if(!arrow)return;
+    if(['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName))return;
+    if(e.key==='Delete'||e.key==='Backspace'){gesture=null;canvas.onpointerup=null;canvas.onpointercancel=null;if(selected>=0){boxes.splice(selected,1);selected=-1;renderList();draw();}e.preventDefault();return;}
+    const arrow=ARROWS[e.key];if(!arrow||selected<0)return;
     const step=Math.max(1,width/100);let [x,y,w,h]=boxes[selected].rect;
     if(e.shiftKey){w=Math.max(6,Math.min(width-x,w+arrow[0]*step));h=Math.max(6,Math.min(height-y,h+arrow[1]*step));}  // resize, like a corner drag
     else{x=Math.max(0,Math.min(width-w,x+arrow[0]*step));y=Math.max(0,Math.min(height-h,y+arrow[1]*step));}  // move, like a drag
@@ -67,6 +69,9 @@ function openElementsEditor(index) {
   $('.elements-clear',dialog).onclick=()=>{boxes.splice(0);selected=-1;error.textContent='';renderList();draw();};
   $('.elements-cancel',dialog).onclick=()=>dialog.close();dialog.addEventListener('close',()=>dialog.remove());
   $('.elements-save',dialog).onclick=async()=>{
+    if(save.disabled)return;
+    save.disabled=true;
+    try{
     if(!boxes.length){removeElementQuestion(item);dialog.close();return;}
     const img=new Image();img.src=imageData();await img.decode();const out=document.createElement('canvas');out.width=width;out.height=height;const c=out.getContext('2d');c.drawImage(img,0,0);const [annotationColor,annotationForeground]=annotationColors();
     boxes.forEach(({rect:[x,y,w,h]},i)=>{c.strokeStyle=annotationColor;c.lineWidth=Math.max(2,width/500);c.strokeRect(x,y,w,h);const s=Math.max(20,Math.min(32,width/28));const bx=x,by=Math.max(0,y-s);c.fillStyle=annotationColor;c.beginPath();c.roundRect(bx,by,s,s,4);c.fill();c.fillStyle=annotationForeground;c.font=`bold ${s*.68}px sans-serif`;c.textAlign='center';c.textBaseline='middle';c.fillText(String(i+1),bx+s/2,by+s/2);});
@@ -76,10 +81,11 @@ function openElementsEditor(index) {
     let question=item.elements?.question;
     if(!question){question='element';for(let suffix=2;occupied.has(question);suffix++)question=`element${suffix}`;}
     oldCard?.remove();item.originalData=originalData;item.originalFile=item.originalFile||new File([originalBytes],item.file.name,{type:originalMime});const baseName=item.originalFile.name;const file=new File([Uint8Array.from(atob(data),x=>x.charCodeAt(0))],`${baseName.replace(/\.[^.]+$/,'')}-marked.png`,{type:'image/png'});item.data=data;item.file=file;URL.revokeObjectURL(item.url);item.url=URL.createObjectURL(file);
-    item.elements={question,image:index,size:[width,height],boxes:Object.fromEntries(boxes.map((b,i)=>[String(i+1),b.rect.map(Math.round)])),labels:Object.fromEntries(boxes.map((b,i)=>[String(i+1),b.label.trim()]))};
+    item.elements={question,image:index,size:[width,height],boxes:Object.fromEntries(boxes.map((b,i)=>{const [x,y,w,h]=b.rect.map(Math.round),left=Math.max(0,Math.min(width,x)),top=Math.max(0,Math.min(height,y));return [String(i+1),[left,top,Math.max(0,Math.min(width-left,w)),Math.max(0,Math.min(height-top,h))]];})),labels:Object.fromEntries(boxes.map((b,i)=>[String(i+1),b.label.trim()]))};
     addQuestion(question,{type:'choice',instructions:oldModel?.instructions??t('Which element should be acted on next?'),criteria:Object.fromEntries(boxes.map((b,i)=>[String(i+1),optionOf(b,i)]))});
     const card=[...document.querySelectorAll('.question')].find(q=>$('.q-name',q).value===question);card._elementOwner=index;card._elementItem=item;card.dataset.elementOwner=index;$('.q-type',card).disabled=true;const options=$('[data-f="criteria"]',card);options.disabled=true;ChoiceEditor.setReadOnly(card);const note=document.createElement('small');note.className='muted';note.textContent=t('Edit options in Mark elements.');(card.querySelector('.choice-editor')||options).after(note);
     card.querySelector('.q-name').addEventListener('input',e=>{item.elements.question=e.target.value;});renderSelectedMedia();syncRequest();dialog.close();
+    }catch(cause){error.textContent=cause.message;save.disabled=false;}
   };
   source.onload=()=>{width=canvas.width=source.naturalWidth;height=canvas.height=source.naturalHeight;canvas.style.aspectRatio=`${width}/${height}`;canvas.hidden=false;save.disabled=false;renderList();draw();};source.src=imageData();dialog.showModal();
 }

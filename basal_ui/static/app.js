@@ -34,11 +34,12 @@ async function api(path, options={}) {
     const nested=data?.detail&&typeof data.detail==='object'&&!Array.isArray(data.detail)?data.detail:null;
     const detail = typeof data?.detail === 'string' ? data.detail : typeof nested?.detail === 'string' ? nested.detail : typeof data?.error === 'string' ? data.error : Array.isArray(data?.detail) ? data.detail.map(d => d?.msg).filter(Boolean).join('; ') : null;
     const raw=detail||data?.error?.message||(typeof data==='string'?data:JSON.stringify(data,null,2))||response.statusText;
-    const code=data?.code||nested?.code||data?.error?.code;
+    const code=data?.code||nested?.code||nested?.error?.code||data?.error?.code;
+    const params=data?.params??nested?.params??nested?.error?.params??data?.error?.params;
     const upstream=raw.match(/^Comparison server returned HTTP (\d+)$/);
-    const message=code==='UNSUPPORTED_FOR_COMPARISON'?comparisonFailure(raw):code==='CONSENT_REQUIRED'?t('Consent is required to send requests to {host}',{host:raw.split(' ').at(-1)}):upstream?t('Comparison server returned HTTP {status}',{status:upstream[1]}):code?ts(t(raw),code,data.params??nested?.params):t(raw);
+    const message=code==='UNSUPPORTED_FOR_COMPARISON'?comparisonFailure(raw):code==='CONSENT_REQUIRED'?t('Consent is required to send requests to {host}',{host:raw.split(' ').at(-1)}):upstream?t('Comparison server returned HTTP {status}',{status:upstream[1]}):code?ts(t(raw),code,params):t(raw);
     const id=response.headers.get('x-request-id');
-    const error=new Error(`${httpFailure(response.status,message,code)}${id?` [request ${id}]`:''}`); error.code=data?.code; error.status=response.status; error.detail=raw; throw error;
+    const error=new Error(`${httpFailure(response.status,message,code)}${id?` [request ${id}]`:''}`); error.code=code; error.params=params; error.status=response.status; error.detail=raw; throw error;
   }
   return data;
 }
@@ -124,8 +125,9 @@ document.addEventListener('keydown',event=>{
   }
 });
 document.addEventListener('keydown',e=>{
+  if(document.querySelector('dialog[open]'))return;
   const typing=e.target.matches('input,textarea,select,[contenteditable=true]');
-  if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&!$('#playground').hidden&&!document.querySelector('dialog[open]')){e.preventDefault();$('#sendButton').click();}
+  if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&!$('#playground').hidden){e.preventDefault();$('#sendButton').click();}
   else if(!typing&&e.key==='?'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault();$('#shortcutsDialog').showModal();}
   else if(e.altKey&&!e.ctrlKey&&!e.metaKey&&/^Digit[0-9]$/.test(e.code)){const target=document.querySelector(`.side-nav [data-shortcut="${e.code.slice(5)}"]`);if(target){e.preventDefault();showView(target.dataset.view,true);}}
 });
@@ -449,9 +451,8 @@ async function loadModels(refresh=false) {
 }
 async function loadModel(id, media=false, mode=null) {
   if(mode)return openLoadOptions(id,media,'load',mode);
-  statusSequence++;
   try { await api('/api/load', {method:'POST', body:JSON.stringify({id,...(media?{media:true}:{})})}); toast(t('Model load started')); await refreshStatus(); }
-  catch (e) { showStatusError(e.message); }
+  catch (e) { showStatusError(e.message); await refreshStatus(); }
 }
 function showStatusError(text) { if(text)toast(text,'error'); }
 function mediaTitle(kinds) { return kinds.map(kind => kind === 'image' ? t('images') : kind === 'audio' ? t('audio') : kind).join(` ${t('and')} `); }
@@ -1922,8 +1923,7 @@ $('#copyMcpConnect').onclick=()=>copyText($('#connectMcp').textContent,t('Snippe
 // Several models: status rows, memory bar, statistics, benchmarks, History and Logs views.
 let statsData={models:{},benchmarks:{}}, statsSignature='', benchSignature='', benchRunning=false;
 let historyAfter=null, historyBefore=null, historySource='', historyTimer=null, historyDebounce=null, historyRows=new Map(), historyBrowsingOlder=false;
-const historyOpen=new Map(), HISTORY_LIVE_MAX=500;  // rows the live History view keeps while it polls
-let logSource='basal-ui', logAfter=0, logGeneration=null, logTimer=null, shownHash=null;
+let logSource='basal-ui', logAfter=0, logGeneration=null, logTimer=null, logSequence=0, shownHash=null;
 const readyModels=()=>(statusCache?.models||[]).filter(m=>m.state==='ready');
 const pct=v=>v==null?'—':`${(Number(v)*100).toFixed(1)}%`;
 const num=(v,digits=1)=>v==null?'—':Number(v).toFixed(digits);
@@ -2086,7 +2086,8 @@ function renderInference(s) {
   $('#inferenceNow').innerHTML=rows.length?rows.join(''):`<div class="inference-row idle"><span class="status-dot"></span><span class="muted">${esc(idle)}</span></div>`;
 }
 function renderLoadedRows(models) {
-  if ($('#loadedModels').contains(document.activeElement)) return;
+  const active=document.activeElement, focused=active?.closest('#loadedModels [data-unload],#loadedModels [data-restart]');
+  const focusKey=focused?`${focused.hasAttribute('data-unload')?'unload':'restart'}:${focused.dataset.unload||focused.dataset.restart}`:null;
   $('#loadedModels').innerHTML=models.length?models.map(m=>{
     const stats=statsAvailable?statsData.models?.[m.id]:null, p=m.progress;
     const progress=p?`<div class="progress-wrap"><div class="progress"><span style="width:${p.total_bytes?Math.min(100,p.done_bytes/p.total_bytes*100):0}%"></span></div><small>${gb(p.done_bytes)} / ${gb(p.total_bytes)}</small></div>`:'';
@@ -2098,6 +2099,7 @@ function renderLoadedRows(models) {
     return `<div class="model-row${m.kind==='comparison'?' comparison-model':''}"><div class="model-row-main"><span class="status-dot${m.state==='ready'?' ready':m.state==='error'?' error':''}${answering(m)?' active':''}"></span><span class="state-pill">${esc(t(m.state))}${answering(m)?` · ${esc(t("running"))}`:""}</span><strong>${esc(modelLabel(m))}</strong>${chips}${optionChips}${['comparison','cascade'].includes(m.kind)?'':`<button type="button" class="model-card-open" data-id="${esc(m.id)}" aria-label="${t('Model information')}">ⓘ</button>`}<span class="chip model-load">${esc(load)}</span></div><div class="muted model-row-meta">${m.kind==='comparison'?t('Reported server memory: {memory} (outside the basal budget)',{memory:m.reported_memory_bytes==null?t('Not reported'):gb(m.reported_memory_bytes)}):stats?t('{estimated} estimated → {resident} resident · {requests} · avg prob {prob}',{estimated:m.est_memory_bytes==null?t('unknown'):gb(m.est_memory_bytes),resident:m.rss_bytes==null?'—':gb(m.rss_bytes),requests:tp(stats.requests,'{n} request','{n} requests'),prob:pct(stats.avg_best_prob)}):t('{estimated} estimated → {resident} resident',{estimated:m.est_memory_bytes==null?t('unknown'):gb(m.est_memory_bytes),resident:m.rss_bytes==null?'—':gb(m.rss_bytes)})}</div>${progress}${warning}${m.error?`<div class="reason">${esc(m.error)}</div>`:''}<div class="model-row-actions">${actions}</div></div>`;
   }).join(''):`<div class="empty">${t('No model loaded · {link}',{link:`<a href="#manager/library">${t('Load a model')}</a>`})}</div>`;
   $('#loadedModels').querySelectorAll('[data-restart]').forEach(b=>b.onclick=()=>act(()=>restartOne(b.dataset.restart)));
+  if(focusKey){const [action,id]=focusKey.split(':');const replacement=[...$('#loadedModels').querySelectorAll(`[data-${action}]`)].find(b=>b.dataset[action]===id);if(replacement)replacement.focus();else{$('#loadedModels').tabIndex=-1;$('#loadedModels').focus();}}
   $('#loadedModels').querySelectorAll('[data-unload]').forEach(b=>b.onclick=()=>act(()=>unloadOne(b.dataset.unload)));
   if(statusCache?.router_available && Date.now()-cascadeRefreshAt>3000){cascadeRefreshAt=Date.now();renderCascadeDefinitions();}
 }
@@ -2284,7 +2286,9 @@ function renderBenchmarkState(bench, ready) {
   const signature=JSON.stringify([kind,ids]);
   if(signature!==benchModelsSignature){
     benchModelsSignature=signature;
-    select.innerHTML=ready.map(m=>`<option value="${esc(m.id)}">${esc(modelLabel(m))}${m.kind==='comparison'?` · ${t('Comparison')}`:''}</option>`).join('');
+    const catalog=new Map(modelData.map(m=>[m.id,m]));
+    const options=ids.map(id=>catalog.get(id)||ready.find(m=>m.id===id)).filter(Boolean);
+    select.innerHTML=options.map(m=>`<option value="${esc(m.id)}">${esc(modelLabel(m))}${m.kind==='comparison'?` · ${t('Comparison')}`:''}</option>`).join('');
     if(ids.includes(current))select.value=current;
     updateBenchmarkForm(); if(kind==='modes'){comparisonFor='';loadComparisonModes();}
   }
@@ -2718,7 +2722,7 @@ $('#optionsApply').onclick=async()=>{
       else{statusSequence++;await api('/api/load',{method:'POST',body:JSON.stringify({id,...(media?{media:true}:{}),options})});}
       $('#loadOptions').close(); toast(restart?t('Restarting {model}',{model:shortName(id)}):t('Model load started')); await refreshStatus();
     });
-  }catch(e){$('#optionsError').textContent=e.message;$('#optionsError').hidden=false;}
+  }catch(e){$('#optionsError').textContent=e.message;$('#optionsError').hidden=false;await refreshStatus();}
   finally{$('#optionsApply').disabled=false;}
 };
 function syncHistoryModels(models) {
@@ -2784,9 +2788,13 @@ function renderHistory(items) {
 }
 async function toggleHistory(row) {
   const id=row.dataset.history, next=row.nextElementSibling, open=$('.history-open',row);
-  if(next?.classList.contains('history-detail')){next.remove();historyOpen.delete(id);open.setAttribute('aria-expanded','false');return;}
-  const record=await api(`/api/history/${encodeURIComponent(id)}`);
-  historyOpen.set(id,record); row.after(historyDetailRow(record)); open.setAttribute('aria-expanded','true');
+  if(row.dataset.loading)return;
+  row.dataset.loading='true';
+  try{
+    const record=await api(`/api/history/${encodeURIComponent(id)}`);
+    if(!row.isConnected)return;
+    historyOpen.set(id,record); row.after(historyDetailRow(record)); open.setAttribute('aria-expanded','true');
+  }finally{delete row.dataset.loading;}
 }
 function historyDetailRow(x) {
   const tr=document.createElement('tr'); tr.className='history-detail';
@@ -2832,12 +2840,12 @@ $('#clearHistory').onclick=async()=>{
   await act(async()=>{const d=await api('/api/history',{method:'DELETE'}); toast(tp(d.cleared,'{n} decision deleted','{n} decisions deleted')); await resetHistory();});
 };
 async function loadLogs() {
-  clearTimeout(logTimer);
+  clearTimeout(logTimer);logTimer=null;
   if($('#logs').hidden)return;
-  const out=$('#logOutput'), source=logSource;
+  const sequence=++logSequence,out=$('#logOutput'), source=logSource;
   try{
     const d=await api(`/api/logs?source=${encodeURIComponent(source)}&after=${logAfter}${logGeneration?`&generation=${encodeURIComponent(logGeneration)}`:''}`);
-    if(source!==logSource)return;  // the user switched tabs meanwhile: that tab's own fetch renders
+    if(sequence!==logSequence||source!==logSource||$('#logs').hidden)return;
     if(logGeneration&&d.generation!==logGeneration){out.textContent='';logAfter=0;}
     logGeneration=d.generation;
     $('#logSources').innerHTML=d.sources.map(x=>`<button type="button" data-logsource="${esc(x.id)}" class="${x.id===logSource?'active':''}" title="${esc(x.id)}">${esc(x.id==='basal-ui'?'basal-ui':shortName(x.id))}${x.state==='gone'?` <span class="chip">${t('gone')}</span>`:x.id.startsWith('job:')&&x.state==='running'?` <span class="chip">${t('running')}</span>`:''}</button>`).join('');
@@ -2845,14 +2853,16 @@ async function loadLogs() {
     if(d.lines.length){
       out.append(document.createTextNode(d.lines.map(x=>source==='basal-ui'?`${clock(x.ts)} ${x.text}`:x.text).join('\n')+'\n'));
       logAfter=d.lines.at(-1).seq;
+      const lines=out.textContent.split('\n');
+      if(lines.length>1001)out.textContent=lines.slice(-1001).join('\n');
     }
     $('#logEmpty').hidden=Boolean(out.textContent);
     if($('#logFollow').checked&&atBottom)out.scrollTop=out.scrollHeight;
   }catch(e){
-    if(source!==logSource)return;
+    if(sequence!==logSequence||source!==logSource)return;
     if(source!=='basal-ui'){toast(e.message,'error');showView('logs/basal-ui',true);return;}
   }
-  if(!$('#logs').hidden&&source===logSource)logTimer=setTimeout(loadLogs,2000);
+  if(!$('#logs').hidden&&source===logSource&&sequence===logSequence){clearTimeout(logTimer);logTimer=setTimeout(loadLogs,2000);}
 }
 $('#logSources').onclick=e=>{const b=e.target.closest('[data-logsource]');if(b)showView(`logs/${encodeURIComponent(b.dataset.logsource)}`,true);};
 $('#copyLogs').onclick=()=>copyText($('#logOutput').textContent,t('Log copied'));
@@ -2888,6 +2898,7 @@ loadBatchPresets();
 $('#batchInput').value=localStorage.getItem('basal-ui.batchInput')||'';
 $('#batchInput').oninput=()=>localStorage.setItem('basal-ui.batchInput',$('#batchInput').value);
 api('/api/batch/capabilities').then(c=>{const input=$('#batchStopAfter'); input.disabled=!c.stop_after; $('#batchStopHelp').textContent=c.stop_after?t('Stop after consecutive unanswered lines; 0 records per-line errors.'):t('Requires an Engine with Batch stop support');}).catch(()=>{});
+$('#batchStopAfter').closest('label').after($('#batchStopHelp'));
 function chooseBatch() {
   return new Promise(resolve=>{
     const dialog=$('#batchChoiceDialog');
@@ -3056,14 +3067,14 @@ function showView(hash, updateHash=false) {
   $('.nav-tools').open=false;
   $('.appearance-controls details').open=false;
   StudioShell.onView(name,arg);
+  if(name==='batch')window.dispatchEvent(new Event('batch:view'));
   if(name!=='dashboard'){trafficGeneration++;trafficPending=false;if(changed)scheduleStatusPoll();}
   else if(!wasDashboard)refreshStatus();
   const target=`#${name}${arg?`/${arg}`:''}`;
   if(updateHash&&location.hash!==target)history.pushState(null,'',target);
   else if(!raw&&!location.hash)history.replaceState(null,'',target);
   shownHash=location.hash;
-  clearTimeout(historyTimer); clearTimeout(logTimer);
-  if(name==='manager'&&arg)selectManagerTab(arg);
+  clearTimeout(historyTimer); clearTimeout(logTimer);logTimer=null;logSequence++;
   if(name==='backends')window.dispatchEvent(new Event('backends:view'));
   if(name==='history')loadHistory('reset');
   if(name==='logs'){

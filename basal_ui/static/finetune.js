@@ -27,7 +27,7 @@
     <p id="finetuneProgress" role="status" aria-live="polite"></p><p id="finetuneError" class="reason" role="alert"></p><p id="finetuneCleanup" class="reason" role="alert"></p><p id="finetuneValidation" class="muted"></p>
     <h4>${t('Fine-tune results')}</h4><div id="finetuneResults"></div>`;
   const select=$('#finetuneModel'), results=$('#finetuneResults'), progress=$('#finetuneProgress');
-  let known=[], available=false, loading=false, seq=0, signature='', jobSignature='', pending=false;
+  let known=[], available=false, loading=false, seq=0, signature='', wasRunning=false, pending=false;
   const eligible=m=>m?.downloaded&&m.port==='bf16'&&(m.family==='attached'||m.family?.startsWith('basal-'));
   function renderModels() {
     const current=select.value||localStorage.getItem('basal-ui.finetuneModel')||'';
@@ -95,9 +95,10 @@
   document.addEventListener('app:models',()=>renderModels());
   document.addEventListener('app:status',event=>{
     const job=event.detail?.jobs?.finetune, addon=event.detail?.jobs?.['engine-addon'];
-    const next=JSON.stringify([job?.started,job?.running,job?.phase,addon?.started,addon?.running,addon?.phase]);
     status(job);
-    if(next!==jobSignature){jobSignature=next;if(!job?.running||!addon?.running)load();}
+    const running=Boolean(job?.running||addon?.running);
+    if(wasRunning&&!running)load();
+    wasRunning=running;
   });
-  renderModels();load();
+  renderModels();
 })();

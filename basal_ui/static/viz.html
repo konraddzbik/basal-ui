@@ -369,8 +369,9 @@ function pushHistory(req, res, gold) {
 $("#clearh").onclick = () => { store.set("basal-viz-history", []); renderHistory(); };
 
 // ---- decide -----------------------------------------------------------------------------------------------------
-let currentGold = null, postedRequest = null;
+let currentGold = null, postedRequest = null, deciding = false;
 async function decide(gold, requestOverride) {
+  if(deciding)return;
   currentGold = gold === undefined ? currentGold : gold;
   const out = $("#out");
   let req;
@@ -381,15 +382,15 @@ async function decide(gold, requestOverride) {
     out.prepend(h("div", { class: "err" }, tr("Error: ") + tr("Invalid question JSON.")));
     return;
   }
-  if (!Object.keys(req.questions).length) return;
-  const btn = $("#go"); btn.disabled = true;
+  if (!req.questions || typeof req.questions !== 'object' || !Object.keys(req.questions).length) return;
+  const btn = $("#go"); deciding=true; btn.disabled = true;
   [...out.querySelectorAll(".result")].forEach(r => r.classList.add("stale"));
   out.querySelector(".err")?.remove(); out.querySelector(".empty")?.remove();
   const ld = h("div", { class: "loading" }, h("div", { class: "spin" }), tr("Running the model — a forward pass per option order, with every layer recorded…"));
   out.prepend(ld);
   try {
     const r = await fetch("api/explain", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(req) });
-    const res = await r.json();
+    const text=await r.text();let res;try{res=text?JSON.parse(text):{};}catch{res={error:text||r.statusText};}
     if (!r.ok || res.error) throw new Error(res.error || r.statusText);
     last = { res, req, gold: currentGold };
     render(res, req, currentGold);
@@ -398,14 +399,14 @@ async function decide(gold, requestOverride) {
     ld.remove();
     out.prepend(h("div", { class: "err" }, tr("Error: ") + e.message));
     [...out.querySelectorAll(".result")].forEach(r => r.classList.remove("stale"));
-  } finally { btn.disabled = false; }
+  } finally { deciding=false;btn.disabled = false; }
 }
 $("#go").onclick = () => decide(undefined, postedRequest);
 $("#addq").onclick = () => { postedRequest = null; $("#qs").append(questionEditor("q" + ($("#qs").children.length + 1), { type: "choice" })); };
 $("#state").addEventListener("input", () => { postedRequest = null; });
 $("#qs").addEventListener("input", () => { postedRequest = null; });
 $("#qs").addEventListener("change", () => { postedRequest = null; });
-document.addEventListener("keydown", e => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") decide(); });
+document.addEventListener("keydown", e => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); $("#go").click(); } });
 $("#ex").onchange = e => {
   const ex = EXAMPLES[+e.target.value]; if (!ex) return;
   currentGold = ex.gold || null; loadRequest(ex.request); decide(currentGold);
@@ -646,7 +647,7 @@ function averageView(q) {
 function decisionView(q, v) {
   const th = q.thresholds, conf = q.answer.confidence, t1 = th["0.01"], t5 = th["0.05"];
   const lo = 1 / q.options.length;  // confidence can never be below 1/k
-  const X = p => ((p - lo) / (1 - lo) * 100).toFixed(2) + "%";
+  const X = p => `${Math.max(0,Math.min(100,(p - lo) / (1 - lo) * 100)).toFixed(2)}%`;
   const m = h("div", { class: "meter", role: "img", "aria-label": tr("confidence {confidence}; thresholds {t5} and {t1}", {confidence: pct(conf), t5, t1}) },
     h("div", { class: "track" }), h("div", { class: "fill", style: { width: X(conf), background: v.color, opacity: .35 } }),
     t5 != null ? h("div", { class: "tick", style: { insetInlineStart: X(t5) } }, h("span", {}, tr("5% error · {value}", {value: t5.toFixed(2)}))) : null,
@@ -687,7 +688,7 @@ function explainPosted(req) {
       const txt = typeof q.instructions === "string" ? q.instructions : "";
       groups[e.file].append(h("option", { value: i }, `${e.id} — ${txt.slice(0, 60)}${Object.keys(e.request.questions).length > 1 ? tr(" (+{n} more)", {n: Object.keys(e.request.questions).length - 1}) : ""}`));
     });
-    loadRequest(EXAMPLES[0].request); currentGold = EXAMPLES[0].gold || null;
+    if(EXAMPLES.length){loadRequest(EXAMPLES[0].request); currentGold = EXAMPLES[0].gold || null;}
   } catch (e) { $("#modelchip").textContent = tr("server not reachable: {error}", {error: e.message}); }
   booted = true;
   if (posted) explainPosted(posted);

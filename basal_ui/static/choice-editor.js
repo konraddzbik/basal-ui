@@ -120,6 +120,7 @@
           originalValue: old && old.description === description ? old.originalValue : undefined };
       });
       render();
+      updateErrors();
       if (!errors.length) {
         remapCostColumns();
         validOutcomes = rows.map(item => item.key);
