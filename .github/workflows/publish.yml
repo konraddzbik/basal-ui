@@ -75,12 +75,12 @@ jobs:
           uv pip install --python "$smoke/wheel/bin/python" dist/*.whl
           mkdir "$smoke/wheel-outside"
           cd "$smoke/wheel-outside"
-          "$smoke/wheel/bin/python" -I -c "import basal_ui.app; import importlib.resources as r; assert (r.files('basal_ui')/'static/index.html').is_file()"
+          "$smoke/wheel/bin/python" -I "$GITHUB_WORKSPACE/scripts/check_package_data.py" --installed
           uv venv --python 3.13 "$smoke/sdist"
           uv pip install --python "$smoke/sdist/bin/python" "$GITHUB_WORKSPACE"/dist/*.tar.gz
           mkdir "$smoke/sdist-outside"
           cd "$smoke/sdist-outside"
-          "$smoke/sdist/bin/python" -I -c "import basal_ui.app; import importlib.resources as r; assert (r.files('basal_ui')/'static/index.html').is_file()"
+          "$smoke/sdist/bin/python" -I "$GITHUB_WORKSPACE/scripts/check_package_data.py" --installed
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: dist

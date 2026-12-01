@@ -8,6 +8,7 @@ and ffmpeg on PATH. Exits non-zero on any failure.
 """
 
 import contextlib
+import json
 import os
 import shutil
 import signal
@@ -20,6 +21,8 @@ from pathlib import Path
 
 import httpx
 from playwright.sync_api import sync_playwright
+
+from basal_ui.jobs import _group_alive, terminate
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "docs" / "images"
@@ -47,7 +50,10 @@ def start(tmp):
     while GATEWAY_PORT == PORT:
         GATEWAY_PORT = free_port()
     URL = f"http://127.0.0.1:{PORT}"
-    env = {**os.environ, "BASAL_UI_CONFIG": str(Path(tmp) / "settings.json"), "HF_HUB_OFFLINE": "1"}
+    settings_path = Path(tmp) / "settings.json"
+    readiness_models_dir = Path(tmp) / "readiness-models"
+    settings_path.write_text(json.dumps({"models_dir": str(readiness_models_dir)}), encoding="utf-8")
+    env = {**os.environ, "BASAL_UI_CONFIG": str(settings_path), "HF_HUB_OFFLINE": "1"}
     proc = subprocess.Popen([sys.executable, "-m", "basal_ui", "--port", str(PORT)], env=env, start_new_session=True)
     try:
         deadline = time.monotonic() + 60
@@ -56,12 +62,24 @@ def start(tmp):
                 raise SystemExit(f"basal-ui exited ({proc.returncode})")
             try:
                 api("GET", "/api/status")
+                settings = api("GET", "/api/settings")
             except httpx.HTTPError:
                 time.sleep(0.5)
                 continue
-            api("PUT", "/api/serve", json={"port": GATEWAY_PORT})
+            if not isinstance(settings, dict) or settings.get("models_dir") != str(readiness_models_dir.resolve()):
+                time.sleep(0.5)
+                continue
+            default_models_dir = settings.get("default_models_dir")
+            if not isinstance(default_models_dir, str) or not default_models_dir:
+                raise SystemExit("basal-ui did not return its default models directory")
+            configured = api("PUT", "/api/settings", json={"models_dir": default_models_dir})
+            if not isinstance(configured, dict) or configured.get("models_dir") != str(
+                Path(default_models_dir).resolve()
+            ):
+                raise SystemExit("basal-ui did not restore its default models directory")
+            api("PUT", "/api/serve", json={"enabled": True, "port": GATEWAY_PORT, "require_key": True})
             gateway = api("POST", "/api/serve/restart")
-            if not gateway.get("running") or gateway.get("port") != GATEWAY_PORT:
+            if not isinstance(gateway, dict) or not gateway.get("running") or gateway.get("port") != GATEWAY_PORT:
                 raise SystemExit(f"API server did not start on {GATEWAY_PORT}")
             return proc
         raise SystemExit("basal-ui did not answer /api/status within 60 s")
@@ -86,55 +104,30 @@ def _descendant_groups(pid):
     return {groups[process] for process in descendants if process in groups}
 
 
-def _group_alive(pgid):
+def stop(proc):
+    if os.name != "posix":
+        terminate(proc)
+        return
     try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    return True
-
-
-def _wait_groups(groups, timeout):
-    deadline = time.monotonic() + timeout
+        groups = _descendant_groups(proc.pid) - {proc.pid}
+    except (OSError, subprocess.SubprocessError):
+        groups = set()
+    for group in groups:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(group, signal.SIGTERM)
+    terminate(proc)
+    deadline = time.monotonic() + 5
     while any(_group_alive(group) for group in groups):
         if time.monotonic() >= deadline:
-            return False
+            break
         time.sleep(0.1)
-    return True
-
-
-def stop(proc):
-    if os.name == "posix":
-        try:
-            groups = {proc.pid, *_descendant_groups(proc.pid)}
-        except (OSError, subprocess.SubprocessError):
-            groups = {proc.pid}
-        for group in groups:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(group, signal.SIGTERM)
-    else:
-        proc.terminate()
-        groups = ()
-    try:
-        proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        if os.name == "posix":
-            for group in groups:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(group, signal.SIGKILL)
-        else:
-            proc.kill()
-        proc.wait()
-        if os.name == "posix":
-            _wait_groups(groups, 5)
-        return
-    if os.name == "posix" and not _wait_groups(groups, 5):
-        for group in groups:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(group, signal.SIGKILL)
-        _wait_groups(groups, 5)
+    remaining = [group for group in groups if _group_alive(group)]
+    for group in remaining:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(group, signal.SIGKILL)
+    deadline = time.monotonic() + 5
+    while any(_group_alive(group) for group in remaining) and time.monotonic() < deadline:
+        time.sleep(0.1)
 
 
 MODEL = "Remek/basal-2.0-mini"
@@ -314,8 +307,7 @@ def main():
             second_model = min(alternatives, key=lambda model: model.get("weights_bytes") or float("inf"))["id"]
             api("POST", "/api/load", json={"id": second_model})
             wait_ready(second_model)
-            api("PUT", "/api/serve", json={"enabled": True, "port": 8878, "require_key": True})
-            api("POST", "/api/serve/restart")
+
             with sync_playwright() as p:
                 browser = p.chromium.launch()
                 try:

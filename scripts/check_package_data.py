@@ -1,5 +1,6 @@
 """Check that every declared setuptools package-data file is present in a built wheel."""
 
+import importlib.resources
 import sys
 import zipfile
 from pathlib import Path
@@ -31,12 +32,24 @@ def check_package_data(root: Path, wheel: Path) -> None:
         raise ValueError(f"wheel is missing package-data files: {', '.join(sorted(missing))}")
 
 
+def check_installed_package_data(root: Path) -> None:
+    expected = package_data_files(root)
+    package = importlib.resources.files("basal_ui")
+    missing = [path for path in expected if not package.joinpath(*Path(path).parts[1:]).is_file()]
+    if missing:
+        raise ValueError(f"installed basal_ui is missing package-data files: {', '.join(sorted(missing))}")
+
+
 def main() -> None:
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: python scripts/check_package_data.py WHEEL")
+    root = Path(__file__).resolve().parents[1]
     try:
-        check_package_data(Path(__file__).resolve().parents[1], Path(sys.argv[1]))
-    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        if sys.argv[1:] == ["--installed"]:
+            check_installed_package_data(root)
+        elif len(sys.argv) == 2:
+            check_package_data(root, Path(sys.argv[1]))
+        else:
+            raise SystemExit("usage: python scripts/check_package_data.py WHEEL | --installed")
+    except (ImportError, OSError, ValueError, zipfile.BadZipFile) as exc:
         raise SystemExit(str(exc)) from exc
 
 

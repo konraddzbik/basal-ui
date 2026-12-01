@@ -452,30 +452,144 @@ def _screenshot_script(monkeypatch):
     return script
 
 
-def test_screenshot_start_uses_distinct_loopback_ports(tmp_path, monkeypatch):
+def test_screenshot_main_reaches_capture_with_child_settings(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
     script = _screenshot_script(monkeypatch)
-    ports = iter([32100, 32101])
+    state = {
+        "settings_reads": 0,
+        "settings_seen": [],
+        "events": [],
+        "loaded": [],
+        "serve": {},
+        "restarts": 0,
+        "captured": [],
+    }
+    default_models_dir = str((tmp_path / "default-models").resolve())
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def respond(self, value):
+            body = json.dumps(value).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def body(self):
+            return json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+
+        def do_GET(self):
+            if self.path == "/api/status":
+                state["events"].append("status")
+                self.respond({"models": [{"id": model, "state": "ready"} for model in state["loaded"]]})
+            elif self.path == "/api/settings":
+                state["settings_reads"] += 1
+                saved = json.loads(state["settings_path"].read_text())
+                actual = str(Path(saved["models_dir"]).resolve())
+                state.setdefault("expected_marker", actual)
+                marker = str(tmp_path / "another-server") if state["settings_reads"] == 1 else actual
+                state["settings_seen"].append(marker)
+                state["events"].append(("settings", marker))
+                self.respond({"models_dir": marker, "default_models_dir": default_models_dir})
+            elif self.path == "/api/models":
+                self.respond(
+                    {
+                        "models": [
+                            {"id": script.MODEL, "downloaded": True, "runnable": True, "weights_bytes": 100},
+                            {"id": "fake-second", "downloaded": True, "runnable": True, "weights_bytes": 10},
+                        ]
+                    }
+                )
+            else:
+                self.send_error(404)
+
+        def do_PUT(self):
+            body = self.body()
+            if self.path == "/api/settings":
+                saved = json.loads(state["settings_path"].read_text())
+                saved.update(body)
+                state["settings_path"].write_text(json.dumps(saved))
+                state["events"].append(("settings-update", body))
+                self.respond({"models_dir": str(Path(saved["models_dir"]).resolve())})
+            elif self.path == "/api/serve":
+                state["serve"] = body
+                state["events"].append(("serve-update", body))
+                self.respond({"settings": body})
+            else:
+                self.send_error(404)
+
+        def do_POST(self):
+            body = self.body() if int(self.headers.get("Content-Length", "0")) else {}
+            if self.path == "/api/serve/restart":
+                state["restarts"] += 1
+                self.respond({"running": True, "port": state["serve"]["port"]})
+            elif self.path == "/api/load":
+                state["loaded"].append(body["id"])
+                self.respond({})
+            elif self.path == "/api/unload":
+                state["loaded"].clear()
+                self.respond({})
+            else:
+                self.send_error(404)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    gateway_port = script.free_port()
+    ports = iter([server.server_port, gateway_port])
     monkeypatch.setattr(script, "free_port", lambda: next(ports))
-    process = SimpleNamespace(pid=1234, poll=lambda: None)
-    command = []
-    monkeypatch.setattr(script.subprocess, "Popen", lambda args, **kwargs: command.extend(args) or process)
-    calls = []
+    process = SimpleNamespace(pid=987654321, poll=lambda: None, returncode=None, wait=lambda timeout=None: None)
 
-    def api(method, path, **kwargs):
-        calls.append((method, path, kwargs))
-        if path == "/api/serve/restart":
-            return {"running": True, "port": script.GATEWAY_PORT}
-        return {}
+    real_popen = script.subprocess.Popen
 
-    monkeypatch.setattr(script, "api", api)
-    assert script.start(tmp_path) is process
-    assert script.PORT == 32100 and script.GATEWAY_PORT == 32101
-    assert command[command.index("--port") + 1] == "32100"
-    assert calls == [
-        ("GET", "/api/status", {}),
-        ("PUT", "/api/serve", {"json": {"port": 32101}}),
-        ("POST", "/api/serve/restart", {}),
-    ]
+    def popen(args, **kwargs):
+        if args[1:3] != ["-m", "basal_ui"]:
+            return real_popen(args, **kwargs)
+        state["settings_path"] = Path(kwargs["env"]["BASAL_UI_CONFIG"])
+        state["initial_settings"] = json.loads(state["settings_path"].read_text())
+        return process
+
+    monkeypatch.setattr(script.subprocess, "Popen", popen)
+    monkeypatch.setattr(script, "terminate", lambda proc: state.setdefault("terminated", []).append(proc.pid))
+    monkeypatch.setattr(script, "time", SimpleNamespace(monotonic=time.monotonic, sleep=lambda _delay: None))
+    monkeypatch.setattr(script.shutil, "which", lambda _name: "/bin/true")
+    monkeypatch.setattr(script, "screenshots", lambda _browser, model: state["captured"].append(model))
+    monkeypatch.setattr(script, "tour", lambda _browser, directory: Path(directory) / "tour.webm")
+    monkeypatch.setattr(script, "gif", lambda _webm: None)
+
+    class Browser:
+        def close(self):
+            pass
+
+    class Playwright:
+        def __enter__(self):
+            return SimpleNamespace(chromium=SimpleNamespace(launch=Browser))
+
+        def __exit__(self, *_args):
+            pass
+
+    monkeypatch.setattr(script, "sync_playwright", Playwright)
+    try:
+        script.main()
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=3)
+
+    assert set(state["initial_settings"]) == {"models_dir"}
+    assert Path(state["initial_settings"]["models_dir"]).resolve() == Path(state["expected_marker"])
+    assert state["settings_seen"] == [str(tmp_path / "another-server"), state["expected_marker"]]
+    assert state["settings_seen"][0] != state["settings_seen"][1]
+    assert state["serve"] == {"enabled": True, "port": gateway_port, "require_key": True}
+    assert state["restarts"] == 1
+    assert state["captured"] == ["fake-second"]
+    assert state["events"].index(("serve-update", state["serve"])) > state["events"].index(
+        ("settings", state["expected_marker"])
+    )
 
 
 def test_screenshot_start_timeout_cleans_process_groups(tmp_path, monkeypatch):
@@ -483,42 +597,26 @@ def test_screenshot_start_timeout_cleans_process_groups(tmp_path, monkeypatch):
         pytest.skip("process-group lifecycle is POSIX-specific")
 
     script = _screenshot_script(monkeypatch)
-    process = SimpleNamespace(pid=1234, poll=lambda: None, wait=lambda timeout=None: None)
-    command = []
-    monkeypatch.setattr(script.subprocess, "Popen", lambda args, **kwargs: command.extend(args) or process)
-    monkeypatch.setattr(script.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout=""))
+    process = SimpleNamespace(pid=1234, poll=lambda: None, returncode=None, wait=lambda timeout=None: None)
+    monkeypatch.setattr(script.subprocess, "Popen", lambda *_args, **_kwargs: process)
+    monkeypatch.setattr(script.subprocess, "run", lambda *_args, **_kwargs: SimpleNamespace(stdout=""))
     monotonic = iter([0.0, 61.0])
-    monkeypatch.setattr(script, "time", SimpleNamespace(monotonic=lambda: next(monotonic, 62.0)))
-
-    signals = []
-
-    def kill_group(pid, signum):
-        signals.append(signum)
-        raise ProcessLookupError
-
-    monkeypatch.setattr(script, "os", SimpleNamespace(name="posix", environ=os.environ, killpg=kill_group))
+    monkeypatch.setattr(script, "time", SimpleNamespace(monotonic=lambda: next(monotonic, 62.0), sleep=lambda _: None))
+    terminated = []
+    monkeypatch.setattr(script, "terminate", lambda proc: terminated.append(proc))
     with pytest.raises(SystemExit, match="did not answer /api/status"):
         script.start(tmp_path)
-    assert command[command.index("--port") + 1] == str(script.PORT)
-    assert f"http://127.0.0.1:{script.PORT}" == script.URL
-    assert signals[0] == signal.SIGTERM
+    assert terminated == [process]
 
-    waits = [subprocess.TimeoutExpired("basal-ui", 10), 0]
-
-    def wait(timeout=None):
-        result = waits.pop(0)
-        if isinstance(result, subprocess.TimeoutExpired):
-            raise result
-        return result
-
-    process.wait = wait
     script.stop(process)
-    assert signals[-3:] == [signal.SIGTERM, signal.SIGKILL, 0]
+    assert terminated == [process, process]
 
 
 def test_screenshot_stop_kills_descendant_process_groups(monkeypatch):
     if os.name != "posix":
         pytest.skip("process-group lifecycle is POSIX-specific")
+
+    import select
 
     script = _screenshot_script(monkeypatch)
     child = (
@@ -537,13 +635,25 @@ def test_screenshot_stop_kills_descendant_process_groups(monkeypatch):
         text=True,
         start_new_session=True,
     ) as process:
-        child_pid = int(process.stdout.readline())
+        child_pid = None
         try:
+            ready, _, _ = select.select([process.stdout], [], [], 5)
+            assert ready, "descendant did not report its PID within 5 seconds"
+            child_pid = int(process.stdout.readline())
             script.stop(process)
             assert not script._group_alive(child_pid)
         finally:
+            groups = set()
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                groups.update(script._descendant_groups(process.pid))
+            if child_pid is not None:
+                groups.add(child_pid)
+            for group in groups:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(group, signal.SIGKILL)
             if process.poll() is None:
-                script.stop(process)
+                process.kill()
+                process.wait(timeout=3)
 
 
 def test_startup_timeout_kills_child_process_group(tmp_path, monkeypatch):
