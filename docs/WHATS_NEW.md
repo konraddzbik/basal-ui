@@ -2,6 +2,8 @@
 
 This release adds model orchestration, scheduled inference, and new ways to build, serve and revisit Decisions.
 
+- Keep persistence primitives in `basal_ui.storage`, share History's media-context walker, and retain key digests in Gateway-owned state.
+
 ## Interface
 
 - Restore high-contrast keyboard focus, complete tab and toggle accessibility states, and preserve focus across editor updates.

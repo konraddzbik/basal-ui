@@ -4,81 +4,16 @@
 import contextlib
 import json
 import os
-import re
 import threading
 import time
 import uuid
 from collections import deque
 from pathlib import Path
 
-from . import history_audio
+from . import history_audio, history_media, storage
 from .stats import answer_items, best_probability
 
 PREVIEW = 160
-
-
-def _strip_media(value, context=None, root=False):
-    """Replace media payload strings with their character count, without changing ordinary request data."""
-    if isinstance(value, dict):
-        kind = value.get("type")
-        decision = context == "decision" and kind in ("input_image", "input_audio")
-        out = {}
-        for key, item in value.items():
-            media_value = isinstance(item, str) and (
-                (context == "native" and key == "data")
-                or (context == "alias" and key == "data")
-                or (context == "payload" and key in ("data", "url"))
-                or (decision and key in ("data", "image_url", "audio_url", "content"))
-            )
-            if media_value:
-                out[key] = f"<{len(item)} bytes>"
-            elif root and key == "media":
-                out[key] = _strip_media(item, "native")
-            elif root and key in ("images", "audio"):
-                out[key] = _strip_media(item, "alias")
-            elif root and key == "input":
-                out[key] = _strip_media(item, "decision")
-            elif decision and key in ("input_audio", "image_url", "audio_url"):
-                out[key] = _strip_media(item, "payload")
-            else:
-                out[key] = _strip_media(item, "decision" if context == "decision" else None)
-        return out
-    if isinstance(value, list):
-        return [_strip_media(item, context) for item in value]
-    if context == "alias" and isinstance(value, str):
-        return f"<{len(value)} bytes>"
-    return value
-
-
-def _contains_redacted_media(value, context=None, root=False):
-    if isinstance(value, dict):
-        kind = value.get("type")
-        decision = context == "decision" and kind in ("input_image", "input_audio")
-        for key, item in value.items():
-            relevant = (
-                (context == "native" and key == "data")
-                or (context == "alias" and key == "data")
-                or (context == "payload" and key in ("data", "url"))
-                or (decision and key in ("data", "image_url", "audio_url", "content"))
-            )
-            if relevant and isinstance(item, str) and re.fullmatch(r"<\d+ bytes>", item):
-                return True
-            child_context = None
-            if root and key == "media":
-                child_context = "native"
-            elif root and key in ("images", "audio"):
-                child_context = "alias"
-            elif root and key == "input":
-                child_context = "decision"
-            elif decision and key in ("input_audio", "image_url", "audio_url"):
-                child_context = "payload"
-            next_context = child_context if child_context is not None else "decision" if context == "decision" else None
-            if _contains_redacted_media(item, next_context):
-                return True
-        return False
-    if isinstance(value, list):
-        return any(_contains_redacted_media(item, context) for item in value)
-    return context == "alias" and isinstance(value, str) and re.fullmatch(r"<\d+ bytes>", value) is not None
 
 
 def _best(answer: dict):
@@ -116,13 +51,13 @@ def make_record(model, source, body, status, response_json, latency_ms) -> dict:
         "latency_ms": round(latency_ms, 2),
         "input_tokens": usage.get("input_tokens") if isinstance(usage, dict) else None,
         "questions": len(questions) if isinstance(questions, (dict, list)) else None,
-        "state_preview": _preview(_strip_media(body, root=True)),
+        "state_preview": _preview(history_media.strip_media(body)),
         "answers": {
             name: {"type": a.get("type"), "best": _best(a), "confidence": best_probability(a)} for name, a in items
         },
         "deferred": any(a.get("deferred") is True for _, a in items),
         "truncated": usage.get("truncated", False) if isinstance(usage, dict) else False,
-        "request": _strip_media(body, root=True),
+        "request": history_media.strip_media(body),
         "response": response_json,
     }
 
@@ -140,7 +75,7 @@ def replay_fields(request: dict) -> dict:
             "replay_request": None,
             "replay_error": "This recorded request is not a JSON object and cannot be replayed.",
         }
-    if _contains_redacted_media(request, root=True):
+    if history_media.contains_redacted_media(request):
         return {
             "replay_request": None,
             "replay_error": "History removed the original media attachments. Add them again before sending this request.",
@@ -224,7 +159,7 @@ class History:
         from . import settings
 
         def write():
-            capture_audio = body is not None and history_audio.supported() and any(history_audio.audio_paths(body))
+            capture_audio = body is not None and history_audio.supported() and any(history_media.audio_paths(body))
             if capture_audio:
                 try:
                     capture_audio = keep_audio() if callable(keep_audio) else keep_audio
@@ -271,10 +206,9 @@ class History:
                     history_audio.close_reservation(self.path, record, reservation, committed)
 
         with self.lock:
-            settings._locked(write)()
+            storage.locked(write)()
 
     def _append_record(self, record, candidate, existing, evicted):
-        from . import settings
 
         records = [*candidate, record]
         expired = []
@@ -284,7 +218,7 @@ class History:
             records = records[-self.keep :]
         history_audio.journal_add(self.path, [*evicted, *expired])
         if evicted or rotate:
-            settings._write_private(self.path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records))
+            storage.write_private(self.path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records))
             self.lines = len(records)
         else:
             self._append_line(record)
@@ -308,7 +242,6 @@ class History:
         self.lines += 1
 
     def detail(self, record_id, replay=False):
-        from . import settings
 
         def read():
             record = None
@@ -332,12 +265,12 @@ class History:
                 return {**public, **replay_fields(request)}
             # Mask audio placeholders to check for independently missing images.
             masked = json.loads(json.dumps(request))
-            for path, _ in history_audio.audio_paths(masked):
+            for path, _ in history_media.audio_paths(masked):
                 target = masked
                 for part in path[:-1]:
                     target = target[part]
                 target[path[-1]] = "audio retained"
-            if _contains_redacted_media(masked, root=True):
+            if history_media.contains_redacted_media(masked):
                 return {**public, **replay_fields(request)}
             available, restored = history_audio.for_replay(self.path, record, replay)
             if available and not replay:
@@ -352,7 +285,7 @@ class History:
             return {**public, **replay_fields(restored)}
 
         with self.lock:
-            return settings._locked(read)()
+            return storage.locked(read)()
 
     def _refresh_locked(self):
         stamp = self._file_stamp()
@@ -361,10 +294,9 @@ class History:
             self._stamp = stamp
 
     def _refresh(self):
-        from . import settings
 
         with contextlib.suppress(OSError):
-            settings._locked(self._refresh_locked)()
+            storage.locked(self._refresh_locked)()
 
     def list(self, model=None, source=None, q=None, limit=100, before=None, after=None, order="desc") -> list[dict]:
         with self.lock:
@@ -401,13 +333,12 @@ class History:
             return sorted({r["model"] for r in self.records if isinstance(r.get("model"), str)})
 
     def clear(self) -> int:
-        from . import settings
 
         def clear_disk():
             records = self._read_file(strict=True, recover_rows=True)
             history_audio.cleanup(self.path, records)
             history_audio.journal_add(self.path, records)
-            settings._write_private(self.path, "")
+            storage.write_private(self.path, "")
             self.records.clear()
             self.lines = 0
             self._stamp = None
@@ -415,7 +346,7 @@ class History:
             return min(len(records), self.keep)
 
         with self.lock:
-            n = settings._locked(clear_disk)()
+            n = storage.locked(clear_disk)()
             self.records.clear()
             self.lines = 0
             return n

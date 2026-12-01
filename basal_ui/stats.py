@@ -336,9 +336,9 @@ class Stats:
     def record(
         self, model_id: str, response_json, latency_ms: float, ok: bool = True, endpoint=None, method="POST"
     ) -> None:
-        from . import settings
+        from . import storage
 
-        @settings._locked
+        @storage.locked
         def record():
             data = _read(self.path)
             generation = _generation(data, model_id)
@@ -408,7 +408,7 @@ class Stats:
 
     def _update_file(self, change) -> None:
         """Under the settings lock: merge pending counters and histories, apply change, then write atomically."""
-        from . import settings
+        from . import storage
 
         def go():
             with self.lock:
@@ -423,7 +423,7 @@ class Stats:
                 _merge_traffic(data, traffic_delta)
                 _merge_memory(data, memory_delta)
                 change(data)
-                settings._write_private(self.path, json.dumps(data))
+                storage.write_private(self.path, json.dumps(data))
             except BaseException:
                 with self.lock:
                     for model_id, entry in delta.items():
@@ -455,7 +455,7 @@ class Stats:
                 self.data = data
 
         with self.write_lock:
-            settings._locked(go)()
+            storage.locked(go)()
 
     def add_benchmark(self, model_id: str, result: dict) -> None:
         def change(data):
@@ -465,7 +465,7 @@ class Stats:
         self._update_file(change)
 
     def snapshot(self) -> dict:
-        from . import settings
+        from . import storage
 
         def read():
             data = _read(self.path)
@@ -477,7 +477,7 @@ class Stats:
                         _merge(merged["models"].setdefault(model_id, _empty()), entry)
             return merged
 
-        merged = settings._locked(read)()
+        merged = storage.locked(read)()
 
         def avg(total, n):
             return total / n if n else None
@@ -498,7 +498,7 @@ class Stats:
         return {"models": models, "benchmarks": merged["benchmarks"]}
 
     def reset(self, model_id: str | None = None) -> None:
-        from . import settings
+        from . import storage
 
         def go():
             with self.lock:
@@ -535,7 +535,7 @@ class Stats:
                         generations = _reset_generations(data)["models"]
                         generations[model_id] = generations.get(model_id, 0) + 1
                         data["reset_at"][model_id] = time.time()
-                    settings._write_private(self.path, json.dumps(data))
+                    storage.write_private(self.path, json.dumps(data))
                 except BaseException:
                     if model_id is None:
                         self.delta, self.traffic_delta = previous
@@ -548,13 +548,13 @@ class Stats:
                 self.traffic.reset(model_id, now=time.time())
 
         with self.write_lock:
-            settings._locked(go)()
+            storage.locked(go)()
 
     def traffic_snapshot(self, minutes: int) -> dict:
         return self.traffic.snapshot(minutes)
 
     def traffic_history(self, time_range: str) -> dict:
-        from . import settings
+        from . import storage
 
         if time_range not in ("1h", "24h", "7d", "30d", "all"):
             raise ValueError("range must be 1h, 24h, 7d, 30d, or all")
@@ -571,7 +571,7 @@ class Stats:
                 self.data = data
             return data
 
-        data = settings._locked(read)()
+        data = storage.locked(read)()
         history = _history(data)
         collection_started = history["collection_started"]
         window_start = (
@@ -622,7 +622,7 @@ class Stats:
         }
 
     def memory_history(self, time_range: str) -> dict:
-        from . import settings
+        from . import storage
 
         if time_range not in ("1h", "24h", "7d", "30d", "all"):
             raise ValueError("range must be 1h, 24h, 7d, 30d, or all")
@@ -635,7 +635,7 @@ class Stats:
                 delta = json.loads(json.dumps(self.memory_delta))
             return data, delta
 
-        data, delta = settings._locked(read)()
+        data, delta = storage.locked(read)()
         _merge_memory(data, delta)
         history = _memory_history(data)
         collection_started = history["collection_started"]

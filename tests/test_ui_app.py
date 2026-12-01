@@ -89,7 +89,7 @@ def make_fleet(tmp_path, hw=HW):
     )
 
 
-def app_for(tmp_path, items, hw=HW, fleet=None, memory_providers=None, allowed_hosts=None):
+def app_for(tmp_path, items, hw=HW, fleet=None, memory_providers=None, allowed_hosts=None, gateway=None):
     fleet = fleet or make_fleet(tmp_path, hw)
     app = create_app(
         catalog_fn=lambda **_: (items, "hub"),
@@ -99,6 +99,7 @@ def app_for(tmp_path, items, hw=HW, fleet=None, memory_providers=None, allowed_h
         history=fleet.history,
         memory_providers=memory_providers,
         allowed_hosts=allowed_hosts or ("127.0.0.1", "localhost", "::1"),
+        gateway=gateway,
     )
     return app, fleet
 
@@ -1321,7 +1322,11 @@ def test_runner_restart_required_tracks_only_child_settings():
 
 
 def test_api_serve_routes_validate_settings_and_hide_secrets(tmp_path, monkeypatch):
-    app, _ = app_for(tmp_path, [])
+    from basal_ui.gateway import Gateway
+
+    fleet = make_fleet(tmp_path)
+    gateway = Gateway(fleet, settings, fleet.stats)
+    app, _ = app_for(tmp_path, [], fleet=fleet, gateway=gateway)
     with TestClient(app, base_url="http://127.0.0.1") as client:
         response = client.get("/api/serve")
         assert response.status_code == 200
@@ -1352,7 +1357,7 @@ def test_api_serve_routes_validate_settings_and_hide_secrets(tmp_path, monkeypat
         assert listing["keys"][0]["name"] == "desk"
         assert "sha256" not in str(listing) and secret not in str(listing)
         assert client.delete("/api/serve/keys/missing").status_code == 404
-        key_file = settings.keys_file("a" * 64)
+        key_file = settings.keys_file("a" * 64, owner=gateway.key_file_owner)
         api_keys = __import__("json").loads(key_file.read_text())["keys"]
         assert {entry["name"] for entry in api_keys} == {"desk", "basal-ui"}
         assert key_file.stat().st_mode & 0o777 == 0o600
@@ -1360,6 +1365,21 @@ def test_api_serve_routes_validate_settings_and_hide_secrets(tmp_path, monkeypat
         revoked = __import__("json").loads(key_file.read_text())["keys"]
         assert [entry["name"] for entry in revoked] == ["basal-ui"]
     assert not key_file.exists()  # basal-ui removes its own key file when it exits
+
+
+def test_key_routes_work_with_an_injected_gateway_without_owner_attribute(tmp_path):
+    class GatewayStub:
+        def start(self):
+            return None
+
+        def stop(self):
+            return True
+
+    app, _ = app_for(tmp_path, [], gateway=GatewayStub())
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        created = client.post("/api/serve/keys", json={"name": "desk"})
+        assert created.status_code == 201
+        assert client.delete("/api/serve/keys/desk").status_code == 200
 
 
 def test_restart_requires_a_loaded_model_and_keeps_media(tmp_path, monkeypatch):
