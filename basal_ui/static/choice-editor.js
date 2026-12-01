@@ -102,6 +102,11 @@
         host.classList.add('choice-editor-read-only');
         host.querySelectorAll('input,button').forEach(control => { control.disabled = true; });
       }
+      updateErrors();
+      if (Number.isInteger(focusIndex)) {
+        const target = host.querySelectorAll('.choice-editor-key')[focusIndex] ?? host.querySelector('.choice-editor-add');
+        target?.focus();
+      }
     };
     const syncFromSource = () => {
       const lines = source.value.split('\n').map(line => line.trim()).filter(Boolean);
@@ -145,10 +150,10 @@
         rows.push({ id: nextRowId++, key: '', originalKey: '', description: '', originalValue: undefined });
         render(rows.length - 1); syncSource();
       } else if (event.target.closest('.choice-editor-remove') && rowEl) {
-        rows.splice(Number(rowEl.dataset.row), 1); render(); syncSource();
+        rows.splice(Number(rowEl.dataset.row), 1); render(Math.min(Number(rowEl.dataset.row), rows.length - 1)); syncSource();
       } else if (event.target.matches('.choice-editor-move') && rowEl) {
         const index = Number(rowEl.dataset.row), next = index + Number(event.target.dataset.direction);
-        if (next >= 0 && next < rows.length) { [rows[index], rows[next]] = [rows[next], rows[index]]; render(); syncSource(); }
+        if (next >= 0 && next < rows.length) { [rows[index], rows[next]] = [rows[next], rows[index]]; render(next); syncSource(); }
       }
     });
     source.addEventListener('input', () => { if (!writingSource) syncFromSource(); });

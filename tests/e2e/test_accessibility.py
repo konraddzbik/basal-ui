@@ -1,0 +1,252 @@
+"""Browser regressions for focus, ARIA state, and focus retention without model weights."""
+
+import socket
+import threading
+import time
+
+import pytest
+import uvicorn
+
+from basal_ui import catalog, settings
+from basal_ui.app import create_app
+
+sync_api = pytest.importorskip("playwright.sync_api")
+
+
+@pytest.fixture
+def accessibility_page(tmp_path, monkeypatch):
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    settings.set_check_updates(False)
+    settings.set_auto_load(False)
+    variants = [
+        catalog.Variant(name, "Remek/basal-2.0-mini", "basal-2.0", "mini", "bf16", "bf16", None, 3190000000, False)
+        for name in ("mini", "other")
+    ]
+    app = create_app(catalog_fn=lambda **_: (variants, "test"))
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen()
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 20
+        while not server.started and thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert server.started
+        base = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        with sync_api.sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            context = browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
+            context.route_web_socket("**/*", lambda ws: ws.close())
+            context.route(
+                "**/*", lambda route: route.continue_() if route.request.url.startswith(base + "/") else route.abort()
+            )
+            page = context.new_page()
+            page.set_default_timeout(5000)
+            page.route(
+                "**/api/serve",
+                lambda route: route.fulfill(
+                    json={
+                        "settings": {
+                            "enabled": False,
+                            "host": "127.0.0.1",
+                            "port": 8000,
+                            "require_key": False,
+                            "max_len": 2048,
+                            "cors_origins": [],
+                            "log_decisions": "",
+                            "mcp": False,
+                        },
+                        "mcp_available": False,
+                        "mcp_hint": "",
+                        "keys": [],
+                        "auto_load": False,
+                    }
+                ),
+            )
+            page.route(
+                "**/api/mcp/tools",
+                lambda route: route.fulfill(json={"tools": [{"name": "conflict", "description": "A test tool"}]}),
+            )
+            page.route(
+                "**/api/logs*",
+                lambda route: route.fulfill(
+                    json={"sources": [{"id": "basal-ui", "state": "running"}], "lines": [], "generation": "test"}
+                ),
+            )
+            page.goto(base + "/#api")
+            page.locator("#connectTabs [data-connect]").first.wait_for()
+            yield page
+            context.close()
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(20)
+        sock.close()
+        assert not thread.is_alive()
+
+
+def test_connect_tabs_follow_roving_tab_keyboard_pattern(accessibility_page):
+    page = accessibility_page
+    tabs = page.locator("#connectTabs [role=tab]")
+    tabs.first.focus()
+    page.keyboard.press("ArrowRight")
+    assert page.evaluate("document.activeElement.dataset.connect") == "python"
+    assert page.evaluate("document.activeElement.tabIndex") == 0
+    assert page.locator("#connectPanelPython").get_attribute("role") == "tabpanel"
+    assert page.locator("#connectTabPython").get_attribute("aria-controls") == "connectPanelPython"
+    page.keyboard.press("End")
+    assert page.evaluate("document.activeElement.dataset.connect") == "litellm"
+    page.keyboard.press("Home")
+    assert page.evaluate("document.activeElement.dataset.connect") == "curl"
+
+
+def test_theme_focus_ring_and_password_time_control_borders(accessibility_page):
+    page = accessibility_page
+    for theme, skin in (("light", "green"), ("dark", "green"), ("dark", "orange")):
+        page.evaluate(
+            "([theme, skin]) => { document.documentElement.dataset.theme = theme; document.documentElement.dataset.skin = skin; }",
+            [theme, skin],
+        )
+        for view, selector in (("api", "#servePort"), ("history", "#historySearch")):
+            page.evaluate("view => showView(view)", view)
+            page.locator(selector).focus()
+            result = page.evaluate("""() => {
+              const style = getComputedStyle(document.activeElement);
+              const color = value => { const node = document.createElement('span'); node.style.color = value; document.body.append(node); const resolved = getComputedStyle(node).color; node.remove(); return resolved.match(/[\\d.]+/g).slice(0, 3).map(Number); };
+              const lum = value => color(value).map(x => { x /= 255; return x <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4; }).reduce((sum, x, i) => sum + x * [.2126, .7152, .0722][i], 0);
+              const ring = lum(style.outlineColor), surfaces = ['--paper', '--white'].map(token => lum(getComputedStyle(document.documentElement).getPropertyValue(token)));
+              return { visible: style.outlineStyle === 'solid' && parseFloat(style.outlineWidth) >= 2, ratios: surfaces.map(surface => (Math.max(ring, surface) + .05) / (Math.min(ring, surface) + .05)) };
+            }""")
+            assert result["visible"]
+            assert min(result["ratios"]) >= 3
+        page.evaluate("document.querySelector('.mcp-dialog').showModal()")
+        page.locator("#mcp-url").focus()
+        focus = page.evaluate("""() => {
+          const style = getComputedStyle(document.activeElement);
+          const color = value => { const node = document.createElement('span'); node.style.color = value; document.body.append(node); const resolved = getComputedStyle(node).color; node.remove(); return resolved.match(/[\\d.]+/g).slice(0, 3).map(Number); };
+          const lum = value => color(value).map(x => { x /= 255; return x <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4; }).reduce((sum, x, i) => sum + x * [.2126, .7152, .0722][i], 0);
+          const ring = lum(style.outlineColor), surfaces = ['--paper', '--white'].map(token => lum(getComputedStyle(document.documentElement).getPropertyValue(token)));
+          return { visible: style.outlineStyle === 'solid' && parseFloat(style.outlineWidth) >= 2, ratios: surfaces.map(surface => (Math.max(ring, surface) + .05) / (Math.min(ring, surface) + .05)) };
+        }""")
+        assert focus["visible"] and min(focus["ratios"]) >= 3
+        borders = page.evaluate("""() => {
+          const swatch = document.createElement('span'); swatch.style.color = 'var(--control-border)'; document.body.append(swatch);
+          const border = getComputedStyle(swatch).color; swatch.remove();
+          return ['#mcp-token', '#scheduleDaily'].map(selector => getComputedStyle(document.querySelector(selector)).borderTopColor === border);
+        }""")
+        assert all(borders)
+        page.emulate_media(forced_colors="active")
+        page.locator("#mcp-url").focus()
+        assert page.evaluate("getComputedStyle(document.activeElement).outlineColor !== 'rgba(0, 0, 0, 0)'")
+        page.emulate_media(forced_colors="none")
+        page.keyboard.press("Escape")
+
+
+def test_exposure_history_and_switch_states_are_announced(accessibility_page):
+    page = accessibility_page
+    page.locator("#serveLan").click()
+    assert page.locator("#serveLan").get_attribute("aria-pressed") == "true"
+    assert page.locator("#serveLoopback").get_attribute("aria-pressed") == "false"
+    page.evaluate("showView('history')")
+    page.locator('#historySource [data-source="api"]').click()
+    assert page.locator('#historySource [data-source="api"]').get_attribute("aria-pressed") == "true"
+    page.evaluate("showView('logs')")
+    page.locator('#logSources [data-logsource="basal-ui"]').wait_for()
+    assert page.locator("#logSources").get_attribute("role") == "group"
+    assert page.locator('#logSources [data-logsource="basal-ui"]').get_attribute("aria-pressed") == "true"
+    page.evaluate("showView('models')")
+    page.locator("#allModelsTab").click()
+    toggle = page.locator("#olderToggle")
+    toggle.check()
+    assert toggle.get_attribute("role") == "switch"
+    assert toggle.get_attribute("aria-checked") == "true"
+
+
+def test_choice_editor_add_remove_and_move_keep_focus(accessibility_page):
+    page = accessibility_page
+    page.evaluate("showView('playground')")
+    page.locator("#playgroundForm").evaluate("form => { form.disabled = false; }")
+    page.evaluate(
+        "addQuestion('focus-choice', {type: 'choice', instructions: '', criteria: {first: 'First', second: 'Second'}})"
+    )
+    editor = page.locator(".choice-editor").last
+    first_move = editor.locator(".choice-editor-row").nth(0).locator('[data-direction="1"]')
+    first_move.click()
+    assert page.evaluate("document.activeElement.classList.contains('choice-editor-key')")
+    assert page.evaluate("document.activeElement.value") == "first"
+    page.locator("#addQuestion").focus()
+    editor.locator(".choice-editor-add").click()
+    assert page.evaluate("document.activeElement.classList.contains('choice-editor-key')")
+    assert page.evaluate("document.activeElement.getAttribute('aria-invalid')") == "true"
+    editor.locator(".choice-editor-row").last.locator(".choice-editor-remove").click()
+    assert page.evaluate("document.activeElement.classList.contains('choice-editor-key')")
+
+
+def test_mcp_checkbox_toggle_keeps_node_and_clears_name_clash(accessibility_page):
+    page = accessibility_page
+    page.evaluate("showView('playground')")
+    page.locator("#playgroundForm").evaluate("form => { form.disabled = false; }")
+    page.evaluate("""() => {
+      addQuestion('mcp-focus', {type: 'tool', instructions: 'test', tools: []});
+      const extra = document.querySelector('.question:last-child [data-extra]');
+      extra.dataset.extra = 'conflict'; extra.checked = true;
+    }""")
+    page.locator(".question:last-child .mcp-open").click()
+    page.locator("#mcp-import").click()
+    checkbox = page.locator('#mcp-list input[type="checkbox"]')
+    checkbox.wait_for()
+    sync_api.expect(page.locator("#mcp-error")).to_contain_text("clashes")
+    page.evaluate("window.mcpCheckbox = document.querySelector('#mcp-list input[type=checkbox]')")
+    status_before = page.locator("#mcp-status").inner_text()
+    assert page.locator("#mcp-apply").is_disabled()
+    checkbox.uncheck()
+    assert page.evaluate("document.activeElement === document.querySelector('#mcp-list input[type=checkbox]')")
+    assert page.evaluate("window.mcpCheckbox === document.querySelector('#mcp-list input[type=checkbox]')")
+    assert page.locator("#mcp-status").inner_text() != status_before
+    assert page.locator("#mcp-apply").is_enabled()
+    sync_api.expect(page.locator("#mcp-error")).to_be_empty()
+
+
+def test_backend_status_updates_keep_disclosures_and_focused_actions(accessibility_page):
+    page = accessibility_page
+    page.evaluate("showView('backends')")
+    page.evaluate("""() => {
+      ensureAddonSection();
+      addonInventoryMarkup = null;
+      addonInventory = {environment: {}, extras: [{id:'test-extra', name:'Test extra', installed:false, compatible:true, reason:'Available', version:'1', source:'test', command:'install'}]};
+      renderAddons();
+      const details = document.querySelector('#addonInventory details'); details.open = true;
+      document.querySelector('[data-addon-install]').focus();
+      addonInventory.extras[0].reason = 'Still available'; renderAddons();
+    }""")
+    assert page.evaluate("document.activeElement.matches('[data-addon-install]')")
+    assert page.locator("#addonInventory details").evaluate("node => node.open")
+    page.evaluate(
+        "renderBackendTests([{id:'job-1',backend:'Backend',mode:'local',model:'model',status:'starting',stopped_models:[],restoring:false}])"
+    )
+    page.locator('[data-backend-cancel="job-1"]').focus()
+    page.evaluate(
+        "renderBackendTests([{id:'job-1',backend:'Backend',mode:'local',model:'model',status:'restoring',stopped_models:[],restoring:true}])"
+    )
+    assert page.evaluate("document.activeElement.matches('[data-backend-cancel]')")
+
+
+def test_element_box_selection_and_deletion_keep_focus_and_pressed_state(accessibility_page):
+    page = accessibility_page
+    page.evaluate("showView('playground')")
+    page.evaluate("""() => {
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+      selectedMedia = [{kind:'image', file:new File([], 'test.png', {type:'image/png'}), data:`data:image/png;base64,${png}`}];
+      openElementsEditor(0);
+    }""")
+    page.locator(".elements-dialog canvas:not([hidden])").wait_for()
+    add = page.locator(".elements-add")
+    add.click()
+    select = page.locator(".element-label-row [data-select]")
+    assert select.get_attribute("aria-pressed") == "true"
+    select.click()
+    assert select.get_attribute("aria-pressed") == "true"
+    page.locator(".element-label-row [data-delete]").click()
+    assert page.evaluate("document.activeElement.matches('.elements-add')")
