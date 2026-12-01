@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 import pytest
 from fastapi.testclient import TestClient
 
-from basal_ui import engine, settings
+from basal_ui import engine, processes, settings
 from basal_ui.app import create_app
 from basal_ui.fleet import ComparisonRunner, Fleet, Runner
 from basal_ui.gateway import build_app
@@ -765,13 +765,13 @@ def test_comparison_batch_snapshot_removed_on_cancel(app_client, child, tmp_path
         return original(*args, **kwargs)
 
     stopped = threading.Event()
-    terminate = jobs.terminate
+    terminate = processes.terminate
 
     def stop_process(proc):
         terminate(proc)
         stopped.set()
 
-    monkeypatch.setattr(jobs, "terminate", stop_process)
+    monkeypatch.setattr(processes, "terminate", stop_process)
     monkeypatch.setattr(fleet, "start_model_job", capture)
     try:
         assert client.post("/api/batch", json=body).status_code == 202

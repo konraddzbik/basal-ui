@@ -4,21 +4,19 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import json
-import os
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
-from .fleet import ComparisonRunner
-from .jobs import Cancelled, _group_alive, child_environment, terminate
+from .jobs import Cancelled
+from .processes import child_environment, start_cancellable_process
 
 ADDONS = {"media": "Media (image and audio)", "gguf": "GGUF (llama.cpp)", "finetune": "Fine-tuning (LoRA)"}
 ADDON_MODULES = {"media": ("PIL", "scipy", "torchvision"), "gguf": ("llama_cpp",), "finetune": ("peft",)}
@@ -339,20 +337,12 @@ class AddonManager:
             raise RuntimeError("The app is shutting down")
         if getattr(fleet, "engine_addon_installing", False):
             raise RuntimeError("An Engine add-on installation is already running")
-        if (
-            any(not isinstance(runner, ComparisonRunner) for runner in fleet.runners.values())
-            or fleet.temporary
-            or fleet.downloads.any_alive()
-            or fleet.inflight
-            or fleet.reserved
-            or getattr(fleet, "finetune_deleting", False)
-            or fleet.retiring
-            or fleet.leases
-        ):
+        blockers = fleet.maintenance_blockers(include_comparison=False, include_transient=True)
+        if any(value for name, value in blockers.items() if name != "jobs"):
             raise RuntimeError(
                 "Unload all models and wait for active requests, jobs, and downloads before installing an Engine add-on"
             )
-        if fleet.jobs.running():
+        if blockers["jobs"]:
             raise RuntimeError("Wait for running jobs before installing an Engine add-on")
         fleet.engine_addon_installing = True
 
@@ -428,49 +418,22 @@ class AddonManager:
                     job.log.append(
                         f"GGUF build acceleration: CMAKE_ARGS={environment.get('CMAKE_ARGS', '(CPU/default build)')}"
                     )
-                options = (
-                    {"start_new_session": True}
-                    if os.name == "posix"
-                    else {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
-                )
                 job.check()
-                proc = subprocess.Popen(
+                process = start_cancellable_process(
                     command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
                     env=environment,
-                    **options,
+                    cancel=job.cancel,
+                    interval=0.1,
+                    reap_group_on_exit=True,
+                    watcher_name="basal-ui-engine-addon-cancel",
                 )
-                finished = threading.Event()
-
-                def stop_on_cancel():
-                    while not finished.wait(0.1):
-                        if job.cancel.is_set():
-                            terminate(proc)
-                            return
-                        if os.name == "posix" and proc.poll() is not None and _group_alive(proc.pid):
-                            terminate(proc)
-                            return
-
-                watcher = threading.Thread(target=stop_on_cancel, name="basal-ui-engine-addon-cancel", daemon=True)
-                watcher.start()
+                proc = process.proc
                 try:
                     for line in proc.stdout:
                         job.log.append(line.rstrip("\n"))
                     proc.wait()
                 finally:
-                    finished.set()
-                    watcher.join()
-                    close_stdout = getattr(proc.stdout, "close", None)
-                    if close_stdout is not None:
-                        close_stdout()
-                    if proc.poll() is None or (os.name == "posix" and _group_alive(proc.pid)):
-                        terminate(proc)
+                    process.finish()
                 if job.cancel.is_set():
                     raise Cancelled()
                 if proc.returncode:

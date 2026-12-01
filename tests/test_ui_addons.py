@@ -7,7 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from basal_ui import addons
+from basal_ui import addons, processes
+from basal_ui.fleet import ComparisonRunner
 from basal_ui.jobs import Jobs
 
 SOURCE = "git+https://github.com/example/basal.git@" + "a" * 40
@@ -15,8 +16,8 @@ SOURCE = "git+https://github.com/example/basal.git@" + "a" * 40
 
 @pytest.fixture(autouse=True)
 def isolate_fake_process_groups(monkeypatch):
-    monkeypatch.setattr(addons, "_group_alive", lambda _pid: False)
-    monkeypatch.setattr(addons, "terminate", lambda _process: None)
+    monkeypatch.setattr(processes, "group_alive", lambda _pid: False)
+    monkeypatch.setattr(processes, "terminate", lambda _process: None)
 
 
 class Downloads:
@@ -35,9 +36,29 @@ class Fleet:
         self.reserved = {}
         self.retiring = {}
         self.leases = {}
-        self.engine_addon_installing = False
+        self.finetune_deleting = False
         self._engine_addon_job_target = None
         self.jobs = Jobs({}, lambda *args: None, start_lock=self.lock, start_guard=self._guard_job_start)
+
+    def maintenance_blockers(self, *, include_comparison=True, include_transient=False):
+        blockers = {
+            "runners": any(
+                include_comparison or not isinstance(runner, ComparisonRunner) for runner in self.runners.values()
+            ),
+            "temporary": bool(self.temporary),
+            "downloads": self.downloads.any_alive(),
+            "reserved": bool(self.reserved),
+            "finetune_deleting": self.finetune_deleting,
+            "jobs": self.jobs.running(),
+        }
+        if include_transient:
+            blockers.update(
+                stopping=self.stopping,
+                retiring=bool(self.retiring),
+                inflight=bool(self.inflight),
+                leases=bool(self.leases),
+            )
+        return blockers
 
     def _guard_job_start(self, kind, target):
         if self.engine_addon_installing and (kind != "engine-addon" or target != self._engine_addon_job_target):
@@ -338,7 +359,7 @@ def test_cancel_terminates_installer_process_group_and_releases_maintenance(monk
         return proc
 
     monkeypatch.setattr(addons.subprocess, "Popen", popen)
-    monkeypatch.setattr(addons, "terminate", stop)
+    monkeypatch.setattr(processes, "terminate", stop)
     subject = manager()
     subject.install({"extra": "media", "confirmed": True})
     assert started.wait(2)
@@ -356,7 +377,6 @@ def test_cancel_terminates_installer_process_group_and_releases_maintenance(monk
 
 
 def test_comparison_runner_does_not_block_addon_install(monkeypatch):
-    from basal_ui.fleet import ComparisonRunner
 
     subject = manager()
     subject.fleet.runners["comparison:remote/model"] = ComparisonRunner(
@@ -390,7 +410,7 @@ def test_fake_installer_pid_never_reaches_real_group_signals(monkeypatch):
             return self.returncode
 
     monkeypatch.setattr(addons.subprocess, "Popen", lambda *args, **kwargs: Process())
-    monkeypatch.setattr(addons.os, "killpg", lambda *_args: pytest.fail("fake process reached os.killpg"))
+    monkeypatch.setattr(processes.os, "killpg", lambda *_args: pytest.fail("fake process reached os.killpg"))
     subject = manager()
     subject.install({"extra": "media", "confirmed": True})
     job = subject.fleet.jobs.get(addons.ADDON_JOB)
@@ -433,9 +453,9 @@ def test_addon_reaps_live_group_and_joins_cancel_watcher(monkeypatch):
     def verify(*args):
         assert reaped.is_set() and closed.is_set()
 
-    monkeypatch.setattr(addons.subprocess, "Popen", popen)
-    monkeypatch.setattr(addons, "_group_alive", lambda _pid: not reaped.is_set())
-    monkeypatch.setattr(addons, "terminate", lambda _process: reaped.set())
+    monkeypatch.setattr(processes.subprocess, "Popen", popen)
+    monkeypatch.setattr(processes, "group_alive", lambda _pid: not reaped.is_set())
+    monkeypatch.setattr(processes, "terminate", lambda _process: reaped.set())
     monkeypatch.setattr(addons, "_verify_install", verify)
     subject = manager()
     subject.install({"extra": "media", "confirmed": True})

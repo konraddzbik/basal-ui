@@ -81,6 +81,7 @@ This release adds model orchestration, scheduled inference, and new ways to buil
   reports upstream read timeouts as 504, and cancels forwarding on disconnect. The Dashboard reports stalled calls and
   lane counts. Admins can read Prometheus metrics at `/metrics`. [API reference](API.md)
 - Harden API request and media validation, keep gateway metrics and lifecycle status accurate, and bound URL-fetch workers.
+- Centralize process-group startup, cancellation and reaping in `basal_ui.processes`; share Fleet maintenance blockers between directory and Engine add-on guards.
 - Show live host RAM, discrete GPU and Fleet RSS on Dashboard, plus Ollama's locally reported loaded models and memory;
   identify unavailable context and cache breakdowns without treating context token limits as bytes or double-counting
   unified memory.

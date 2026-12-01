@@ -8,7 +8,8 @@ import time
 
 import pytest
 
-from basal_ui.jobs import Job, Jobs, LogBuffer, child_environment, run_tool, terminate
+from basal_ui.jobs import Job, Jobs, LogBuffer, run_tool
+from basal_ui.processes import child_environment, terminate
 
 
 def wait_done(jobs, kind, timeout=3):

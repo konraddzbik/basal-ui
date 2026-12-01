@@ -18,7 +18,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from basal_ui import calibration, catalog, settings
+from basal_ui import calibration, catalog, processes, settings
 from basal_ui.app import create_app
 from basal_ui.catalog import Variant
 from basal_ui.fleet import Fleet, Runner, rss_by_pgid
@@ -829,7 +829,7 @@ def test_screenshot_stop_kills_descendant_process_groups(monkeypatch):
             assert ready, "descendant did not report its PID within 5 seconds"
             child_pid = int(process.stdout.readline())
             script.stop(process)
-            assert not script._group_alive(child_pid)
+            assert not processes.group_alive(child_pid)
         finally:
             groups = set()
             with contextlib.suppress(OSError, subprocess.SubprocessError):
