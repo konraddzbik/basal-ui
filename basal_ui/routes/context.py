@@ -36,3 +36,6 @@ class AppContext:
     calibrations_response: object = None
     schedules: object = None
     validate_schedule: object = None
+    addon_manager: object = None
+    backend_manager: object = None
+    ui_version_fn: object = None

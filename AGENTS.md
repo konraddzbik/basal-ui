@@ -74,7 +74,7 @@ After `make engine`, running `make install` restores the pinned Engine.
 - `basal_ui/__main__.py`: console entry point (`basal-ui`).
 - `basal_ui/app.py`: composition root, lifespan, middleware, static mounting, `/viz`, and router registration.
 - `basal_ui/routes/server_tools.py`: MCP import and tool-shortlisting API router.
-- `basal_ui/routes/context.py` and `system.py`: shared route collaborators and system resource endpoints.
+- `basal_ui/routes/context.py` and `system.py`: shared route collaborators and system, memory, Backend, add-on, settings, and update routes.
 - `basal_ui/routes/models.py`: model lifecycle, attached-model, and model-option API router.
 - `basal_ui/routes/servers.py`: Decision servers, serving keys, Cascades, and Decisions API router.
 - `basal_ui/routes/workflows.py`: presets, benchmarks, calibration, fine-tuning, and batch API router.
