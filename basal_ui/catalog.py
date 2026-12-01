@@ -859,10 +859,7 @@ def is_downloaded(
             meta = json.loads((path / "basal.json").read_text(encoding="utf-8"))
             cal = json.loads((path / "CALIBRATION.json").read_text(encoding="utf-8"))
             config = json.loads((path / "config.json").read_text(encoding="utf-8"))
-            trusted_paths = (
-                _attached_weight_sources(v, cache_dir, trusted_weight_source) if v.family == "attached" else None
-            )
-            weights = _cached_weight_paths(path, v.port, trusted_paths=trusted_paths)
+            weights = _variant_weight_paths(v, path, cache_dir, trusted_weight_source)
             valid = (
                 _attached_weights_complete(path)
                 and meta.get("attached", {}).get("base") == v.repo
@@ -899,6 +896,13 @@ def is_downloaded(
     )
 
 
+def _variant_weight_paths(
+    v: Variant, path: Path, cache_dir: Path, trusted_weight_source: Path | None = None
+) -> list[Path] | None:
+    trusted_paths = _attached_weight_sources(v, cache_dir, trusted_weight_source) if v.family == "attached" else None
+    return _cached_weight_paths(path, v.port, v.gguf_file, trusted_paths=trusted_paths)
+
+
 def _cached_weight_paths(
     path: Path, port: str, gguf_file: str | None = None, *, trusted_paths: set[Path] | None = None
 ) -> list[Path] | None:
@@ -912,11 +916,12 @@ def _cached_weight_paths(
             index = json.loads((path / "model.safetensors.index.json").read_text(encoding="utf-8"))
             names = set(index["weight_map"].values())
             root = path.resolve()
-            blob_directory = path.parent.parent / "blobs"
-            blob_root = blob_directory.resolve()
-            allow_blob_links = not blob_directory.is_symlink() and blob_root.is_relative_to(
-                path.parent.parent.resolve()
-            )
+            repo_root = path.parent.parent.resolve()
+            cache_root = path.parent.parent.parent.resolve()
+            repo_blob_root = (path.parent.parent / "blobs").resolve()
+            shared_blob_root = (cache_root / "blobs").resolve()
+            allow_repo_blobs = repo_root.is_relative_to(cache_root) and repo_blob_root.is_relative_to(repo_root)
+            allow_shared_blobs = shared_blob_root.is_relative_to(cache_root)
             if not names or any(
                 not isinstance(name, str)
                 or Path(name).is_absolute()
@@ -926,14 +931,28 @@ def _cached_weight_paths(
             ):
                 return None
             paths = [path / name for name in names]
-            if any(
-                not (resolved := weight.resolve()).is_relative_to(root)
-                and not (allow_blob_links and resolved.is_relative_to(blob_root))
-                and (trusted_paths is None or resolved not in trusted_paths)
-                for weight in paths
-            ):
-                return None
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            for weight in paths:
+                resolved = weight.resolve()
+                if resolved.is_relative_to(root) or (trusted_paths is not None and resolved in trusted_paths):
+                    continue
+                repo_blob = (
+                    allow_repo_blobs
+                    and resolved.is_relative_to(repo_blob_root)
+                    and len(resolved.relative_to(repo_blob_root).parts) == 1
+                )
+                shared_relative = (
+                    resolved.relative_to(shared_blob_root)
+                    if allow_shared_blobs and resolved.is_relative_to(shared_blob_root)
+                    else None
+                )
+                shared_blob = (
+                    shared_relative is not None
+                    and len(shared_relative.parts) == 2
+                    and shared_relative.parts[0] == shared_relative.parts[1][:2]
+                )
+                if not repo_blob and not shared_blob:
+                    return None
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
             return None
     else:
         paths = [p for p in path.glob("*.safetensors") if not _optional(p.name)]
@@ -963,7 +982,7 @@ def downloaded_bytes(v: Variant, cache_dir: Path) -> int | None:
         return None
     if v.gguf_file:
         return (path / v.gguf_file).stat().st_size
-    weights = _cached_weight_paths(path, v.port, v.gguf_file)
+    weights = _variant_weight_paths(v, path, cache_dir)
     return sum(file.stat().st_size for file in weights) if weights else None
 
 
@@ -992,26 +1011,49 @@ def delete(v: Variant, cache_dir: Path) -> int:
             for revision in repo.revisions
             for file in revision.files
         ]
+        repo_blob_root = Path(cache_dir) / f"models--{v.repo.replace('/', '--')}" / "blobs"
+        try:
+            cache_root = Path(cache_dir).resolve()
+            blob_root = repo_blob_root.resolve()
+            owns_blobs = not repo_blob_root.is_symlink() and blob_root.is_relative_to(cache_root)
+        except (OSError, RuntimeError):
+            owns_blobs = False
+
+        def referenced_elsewhere(file_path, blob_target):
+            for other, _other_name in files:
+                if other.file_path == file_path or not other.file_path.exists():
+                    continue
+                try:
+                    if other.blob_path.resolve() == blob_target:
+                        return True
+                except (OSError, RuntimeError):
+                    return True
+            return False
+
         for file, relative_name in files:
             if relative_name != target_name:
                 continue
             file_path, blob_path = file.file_path, file.blob_path
-            same_path = file_path.resolve() == blob_path.resolve()
             try:
                 size = file_path.stat().st_size
+                file_target, blob_target = file_path.resolve(), blob_path.resolve()
             except FileNotFoundError:
-                size = 0
-            referenced = any(
-                other_name != relative_name
-                and other.blob_path.resolve() == blob_path.resolve()
-                and other.file_path.exists()
-                for other, other_name in files
-            )
+                file_path.unlink(missing_ok=True)
+                continue
+            except (OSError, RuntimeError):
+                continue
+            referenced = referenced_elsewhere(file_path, blob_target)
+            if file_path == blob_path and referenced:
+                continue
             file_path.unlink(missing_ok=True)
-            if not referenced:
-                if not same_path and blob_path.exists():
-                    size = blob_path.stat().st_size
-                    blob_path.unlink()
+            if file_target != blob_target:
+                freed += size
+            elif referenced:
+                continue
+            elif file_path == blob_path:
+                freed += size
+            elif owns_blobs and blob_target.is_relative_to(blob_root):
+                blob_path.unlink(missing_ok=True)
                 freed += size
         remaining_cache = scan_cache_dir(cache_dir)
         remaining_repo = next(

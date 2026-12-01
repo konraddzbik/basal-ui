@@ -25,7 +25,7 @@ def _strip_media(value, context=None, root=False):
         out = {}
         for key, item in value.items():
             media_value = isinstance(item, str) and (
-                (context == "native" and kind in ("image", "audio") and key == "data")
+                (context == "native" and key == "data")
                 or (context == "alias" and key == "data")
                 or (context == "payload" and key in ("data", "url"))
                 or (decision and key in ("data", "image_url", "audio_url", "content"))
@@ -56,7 +56,7 @@ def _contains_redacted_media(value, context=None, root=False):
         decision = context == "decision" and kind in ("input_image", "input_audio")
         for key, item in value.items():
             relevant = (
-                (context == "native" and kind in ("image", "audio") and key == "data")
+                (context == "native" and key == "data")
                 or (context == "alias" and key == "data")
                 or (context == "payload" and key in ("data", "url"))
                 or (decision and key in ("data", "image_url", "audio_url", "content"))

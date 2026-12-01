@@ -190,3 +190,29 @@ def test_exact_line_cap_ignores_blank_padding_across_scan_chunks(tmp_path, monke
     result = paths.check(str(source), "jsonl")
 
     assert result["lines"] == 2 and result.get("lines_capped", False) is False
+
+
+def test_jsonl_counter_keeps_pending_text_across_whitespace_chunk(tmp_path, monkeypatch):
+    source = tmp_path / "pending.jsonl"
+    row = b'{"state":"s","question":"q","options":["a","b"]}'
+    source.write_bytes(row + b" " * 8)
+    monkeypatch.setattr(paths, "CHUNK", len(row))
+    monkeypatch.setattr(paths, "COUNT_CAP", len(row) + 8)
+    monkeypatch.setattr(paths, "LINE_CAP", 1)
+
+    result = paths.check(str(source), "jsonl")
+
+    assert result["lines"] == 1 and not result.get("lines_capped", False)
+
+
+def test_jsonl_counter_does_not_mark_exact_byte_budget_as_capped(tmp_path, monkeypatch):
+    source = tmp_path / "exact-budget.jsonl"
+    row = b'{"state":"s","question":"q","options":["a","b"]}'
+    source.write_bytes(row)
+    monkeypatch.setattr(paths, "CHUNK", len(row))
+    monkeypatch.setattr(paths, "COUNT_CAP", len(row))
+    monkeypatch.setattr(paths, "LINE_CAP", 1)
+
+    result = paths.check(str(source), "jsonl")
+
+    assert result["lines"] == 1 and not result.get("lines_capped", False)

@@ -444,6 +444,23 @@ def test_delete_gguf_keeps_a_blob_another_file_name_still_uses(tmp_path):
     assert (snapshot / other).read_bytes() == b"12345"
 
 
+def test_delete_nested_gguf_unlinks_unreferenced_repo_blob_while_other_variant_remains(tmp_path):
+    blobs, snapshot = _gguf_cache(tmp_path)
+    selected, other = "nested/model.gguf", "other.gguf"
+    selected_blob, other_blob = blobs / ("d" * 64), blobs / ("e" * 64)
+    selected_blob.write_bytes(b"selected")
+    other_blob.write_bytes(b"other")
+    nested, other_path = snapshot / selected, snapshot / other
+    nested.parent.mkdir()
+    nested.symlink_to(selected_blob)
+    other_path.symlink_to(other_blob)
+    variants = _variants("Remek/basal-2.0-mini-GGUF", {selected: 8, other: 5})
+
+    assert delete(variants[0], tmp_path) == 8
+    assert not nested.exists() and not selected_blob.exists()
+    assert other_path.read_bytes() == b"other" and other_blob.exists()
+
+
 def test_delete_gguf_selects_nested_relative_path_with_duplicate_basename(tmp_path):
     _blobs, snapshot = _gguf_cache(tmp_path)
     nested, root = snapshot / "nested" / "model.gguf", snapshot / "model.gguf"
@@ -857,13 +874,38 @@ def test_weight_map_allows_huggingface_blob_symlinks(tmp_path):
     assert catalog._cached_weight_paths(snapshot, "bf16") == [snapshot / "model.safetensors"]
 
 
+def test_weight_map_allows_huggingface_shared_xet_blob_symlinks(tmp_path):
+    cache = tmp_path / "cache"
+    repo = cache / "models--Remek--basal-2.0-mini"
+    snapshot = repo / "snapshots" / ("a" * 40)
+    shared_blob = cache / "blobs" / "bb" / ("b" * 64)
+    snapshot.mkdir(parents=True)
+    shared_blob.parent.mkdir(parents=True)
+    shared_blob.write_bytes(b"weights")
+    (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "model.safetensors"}}))
+    (snapshot / "model.safetensors").symlink_to(shared_blob)
+
+    assert catalog._cached_weight_paths(snapshot, "bf16") == [snapshot / "model.safetensors"]
+
+
 def test_weight_map_rejects_external_symlink_targets(tmp_path):
-    snapshot = tmp_path / "snapshot"
-    snapshot.mkdir()
+    cache = tmp_path / "cache"
+    snapshot = cache / "models--Remek--basal-2.0-mini" / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents=True)
     outside = tmp_path / "outside.safetensors"
     outside.write_bytes(b"external")
     (snapshot / "weights.safetensors").symlink_to(outside)
     (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "weights.safetensors"}}))
+
+    assert catalog._cached_weight_paths(snapshot, "bf16") is None
+
+
+def test_weight_map_rejects_symlink_loops(tmp_path):
+    snapshot = tmp_path / "cache" / "models--Remek--model" / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents=True)
+    loop = snapshot / "weights.safetensors"
+    loop.symlink_to(loop)
+    (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": loop.name}}))
 
     assert catalog._cached_weight_paths(snapshot, "bf16") is None
 

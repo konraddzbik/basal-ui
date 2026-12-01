@@ -625,3 +625,83 @@ def test_left_edge_bucket_and_endpoint_rates_follow_effective_window_start():
     expired = traffic.snapshot(15, now=960.0)
     assert expired["requests"] == 0 and not expired["endpoints"]
     assert not any(row["start"] == 0 for row in expired["series"])
+
+
+def test_directory_fsync_failure_does_not_replay_published_stats(tmp_path, monkeypatch):
+    import stat
+
+    from basal_ui import settings
+
+    monkeypatch.setattr("basal_ui.stats.FLUSH_S", 100)
+    stats = Stats(tmp_path / "stats.json")
+    fsync = settings.os.fsync
+
+    def fail_directory_fsync(fd):
+        if stat.S_ISDIR(settings.os.fstat(fd).st_mode):
+            raise OSError("directory sync failed")
+        fsync(fd)
+
+    monkeypatch.setattr(settings.os, "fsync", fail_directory_fsync)
+    try:
+        stats.record("m", {"answers": {}}, 1)
+
+        stats.add_benchmark("m", {"run": 1})
+        stats.flush()
+
+        saved = json.loads((tmp_path / "stats.json").read_text())
+        assert saved["models"]["m"]["requests"] == 1
+        assert saved["benchmarks"]["m"] == [{"run": 1}]
+    finally:
+        stats.close()
+
+
+def test_failed_flush_compaction_preserves_traffic_generation(stats, monkeypatch):
+    from basal_ui import settings
+
+    now = [1.0]
+    monkeypatch.setattr("basal_ui.stats.time.time", lambda: now[0])
+    stats.record("m", {"answers": {}}, 1, endpoint="/decide")
+    now[0] = 100000.0
+    with monkeypatch.context() as patch:
+        patch.setattr(settings, "_write_private", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError, match="disk full"):
+            stats.flush()
+
+    compacted = stats.traffic_delta["h0"]["m"]
+    assert compacted["_generation"]
+    stats.flush()
+
+    saved = json.loads(stats.path.read_text())
+    assert saved["models"]["m"]["requests"] == 1
+    assert (
+        sum(row["requests"] for bucket in saved["traffic_history"]["buckets"].values() for row in bucket.values()) == 1
+    )
+
+
+@pytest.mark.parametrize("model_id", [None, "m"])
+def test_legacy_reset_timestamp_discards_pending_delta(tmp_path, monkeypatch, model_id):
+    path = tmp_path / "stats.json"
+    monkeypatch.setattr("basal_ui.stats.FLUSH_S", 100)
+    stats = Stats(path)
+    try:
+        stats.reset(model_id)
+        stats.record("m", {"answers": {}}, 1, endpoint="/decide")
+        legacy = json.loads(path.read_text())
+        if model_id is None:
+            legacy["models"].clear()
+            legacy["traffic_history"]["buckets"].clear()
+            legacy["reset_at"]["*"] += 1
+        else:
+            legacy["models"].pop(model_id, None)
+            for bucket in legacy["traffic_history"]["buckets"].values():
+                bucket.pop(model_id, None)
+            legacy["reset_at"][model_id] += 1
+        path.write_text(json.dumps(legacy))
+
+        stats.flush()
+
+        saved = json.loads(path.read_text())
+        assert saved["models"] == {}
+        assert not any("m" in bucket for bucket in saved["traffic_history"]["buckets"].values())
+    finally:
+        stats.close()

@@ -106,15 +106,17 @@ def test_media_redaction_preserves_structured_data_and_redacts_media_contexts():
 
     media_data = "A" * 80
     data_url = "data:audio/wav;base64," + media_data
+    malformed_data = "M" * 80
     actual = {
         "state": {"data": "state text"},
-        "media": [{"type": "image", "data": media_data}],
+        "media": [{"type": "image", "data": media_data}, {"data": malformed_data}],
         "images": [data_url],
         "audio": [data_url],
     }
     redacted = make_record("m", "playground", actual, 200, {}, 1.0)["request"]
     assert redacted["state"] == actual["state"]
     assert redacted["media"][0]["data"] == f"<{len(media_data)} bytes>"
+    assert redacted["media"][1]["data"] == f"<{len(malformed_data)} bytes>"
     assert redacted["images"] == [f"<{len(data_url)} bytes>"]
     assert redacted["audio"] == [f"<{len(data_url)} bytes>"]
     assert "original media attachments" in replay_fields(redacted)["replay_error"]
@@ -826,10 +828,13 @@ def test_nested_audio_payload_is_saved_and_restored_on_replay(tmp_path, monkeypa
     history = History(path)
     nested = {
         "input": [{"type": "input_audio", "input_audio": {"data": "nested-clip", "format": "wav"}}],
+        "media": [{"data": "M" * 80}],
         "questions": [{"type": "predicate", "instructions": "Is this audio?"}],
     }
     nested_record = make_record("m", "api", nested, 200, {}, 1)
     nested_path, nested_data = next(history_audio.audio_paths(nested))
+    assert nested_record["request"]["media"][0]["data"] == "<80 bytes>"
+    assert [path for path, _ in history_audio.audio_paths(nested)] == [nested_path]
     target = nested_record["request"]
     for part in nested_path[:-1]:
         target = target[part]

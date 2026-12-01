@@ -396,6 +396,12 @@ def test_attached_registry_discovery_preserves_missing_files_and_certification(t
     monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
     models = settings.set_models_dir(str(tmp_path / "models"))
     model_id = "attached/qwen-qwen3-4b"
+    revision = catalog.ATTACH_REVISION
+    base_repo = models / "models--Qwen--Qwen3-4B"
+    source = base_repo / "snapshots" / revision
+    source.mkdir(parents=True)
+    (base_repo / "refs").mkdir()
+    (base_repo / "refs" / "main").write_text(revision)
     output = models / model_id
     output.mkdir(parents=True)
     (output / "basal.json").write_text(
@@ -403,7 +409,7 @@ def test_attached_registry_discovery_preserves_missing_files_and_certification(t
             {
                 "prompt": 1,
                 "layout": "canonical",
-                "attached": {"base": "Qwen/Qwen3-4B", "revision": catalog.ATTACH_REVISION},
+                "attached": {"base": "Qwen/Qwen3-4B", "revision": revision},
                 "readout": {"codes": "AB"},
             }
         )
@@ -412,9 +418,12 @@ def test_attached_registry_discovery_preserves_missing_files_and_certification(t
     (output / "config.json").write_text("{}")
     (output / "tokenizer.json").write_text("{}")
     names = [f"model-{i:05d}-of-00003.safetensors" for i in range(1, 4)]
-    (output / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict(enumerate(names))}))
+    index = json.dumps({"weight_map": dict(enumerate(names))})
+    (source / "model.safetensors.index.json").write_text(index)
+    (output / "model.safetensors.index.json").write_text(index)
     for name in names:
-        (output / name).write_bytes(b"synthetic")
+        (source / name).write_bytes(b"synthetic")
+        (output / name).symlink_to(source / name)
     data = settings.load()
     data["attached"] = [
         {

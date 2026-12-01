@@ -35,7 +35,11 @@ def open_input(path):
 def _count(file, lines, pending, budget, decoder):
     while True:
         if budget <= 0:
-            return min(lines + pending, LINE_CAP), True
+            if file.read(1):
+                return min(lines + pending, LINE_CAP), True
+            decoder.decode(b"", final=True)
+            lines += pending
+            return min(lines, LINE_CAP), lines > LINE_CAP
         chunk = file.read(min(CHUNK, budget))
         if not chunk:
             decoder.decode(b"", final=True)
@@ -50,9 +54,7 @@ def _count(file, lines, pending, budget, decoder):
                 if lines > LINE_CAP:
                     return LINE_CAP, True
             pending = False
-        pending = bool(rest.strip())
-        if lines == LINE_CAP and pending:
-            return LINE_CAP, True
+        pending = pending or bool(rest.strip())
 
 
 def row_shape(item, preset=None):

@@ -219,16 +219,15 @@ def _write_private(path: Path, text: str) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
-        if hasattr(os, "O_DIRECTORY"):
-            directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
+        try:
+            if hasattr(os, "O_DIRECTORY"):
+                directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
                 try:
                     os.fsync(directory_fd)
-                except OSError as exc:
-                    if exc.errno not in (errno.EBADF, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
-                        raise
-            finally:
-                os.close(directory_fd)
+                finally:
+                    os.close(directory_fd)
+        except OSError:
+            pass
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise

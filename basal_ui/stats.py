@@ -111,9 +111,15 @@ def _reset_generations(data):
 def _generation(data, model_id):
     generations = _reset_generations(data)
     model_generation = generations["models"].get(model_id, 0)
-    if type(model_generation) is not int or model_generation < 0:
-        model_generation = 0
-    return generations["*"], model_generation
+    reset_at = data.get("reset_at")
+    if not isinstance(reset_at, dict):
+        reset_at = {}
+    return (
+        generations["*"],
+        model_generation,
+        reset_at.get("*", 0),
+        reset_at.get(model_id, 0),
+    )
 
 
 def _history(data):
@@ -236,13 +242,23 @@ def _age_traffic(buckets, now, keep_first_used=False):
             del buckets[key]
             continue
         if start + bucket_seconds <= hourly_cutoff and prefix != "d":
-            target = buckets.setdefault(f"d{start // 86400 * 86400}", {})
+            target_key = f"d{start // 86400 * 86400}"
         elif start + bucket_seconds <= minute_cutoff and prefix not in ("h", "d"):
-            target = buckets.setdefault(f"h{start // 3600 * 3600}", {})
+            target_key = f"h{start // 3600 * 3600}"
         else:
             continue
-        for model_id, row in buckets[key].items():
+        rows = buckets[key]
+        existing = buckets.get(target_key, {})
+        if any(
+            model_id in existing and existing[model_id].get("_generation") != row.get("_generation")
+            for model_id, row in rows.items()
+        ):
+            continue
+        target = buckets.setdefault(target_key, {})
+        for model_id, row in rows.items():
             entry = target.setdefault(model_id, _traffic_row(row.get("first_used")))
+            if "_generation" in row:
+                entry["_generation"] = row["_generation"]
             _add_traffic(entry, row)
             if row.get("first_used") is not None:
                 entry["first_used"] = min(filter(None, (entry["first_used"], row["first_used"])))
@@ -257,12 +273,11 @@ def _age_traffic(buckets, now, keep_first_used=False):
 
 def _merge_traffic(data, delta, now=None):
     history = _history(data)
-    reset_generation = _reset_generations(data)
     eligible = [
         row["first_used"]
         for models in delta.values()
         for model_id, row in models.items()
-        if not _cleared(reset_generation, model_id, row)
+        if not _cleared(data, model_id, row)
     ]
     global_reset = data["reset_at"].get("*", 0)
     if history["collection_started"] is not None:
@@ -273,7 +288,7 @@ def _merge_traffic(data, delta, now=None):
     for start, models in delta.items():
         target = buckets.setdefault(str(start), {})
         for model_id, row in models.items():
-            if not _cleared(reset_generation, model_id, row):
+            if not _cleared(data, model_id, row):
                 entry = target.setdefault(model_id, _traffic_row(row["first_used"]))
                 _add_traffic(entry, row)
                 if entry.get("first_used") is not None and row.get("first_used") is not None:
@@ -281,13 +296,9 @@ def _merge_traffic(data, delta, now=None):
     _age_traffic(buckets, time.time() if now is None else now)
 
 
-def _cleared(reset_generation, model_id: str, entry: dict) -> bool:
-    """Whether the pending delta belongs to an earlier reset generation."""
-    generations = _reset_generations({"reset_generation": reset_generation})
-    return entry.get("_generation") != (
-        generations["*"],
-        generations["models"].get(model_id, 0),
-    )
+def _cleared(data, model_id: str, entry: dict) -> bool:
+    """Whether the pending delta belongs to an earlier reset generation or legacy reset timestamp."""
+    return entry.get("_generation") != _generation(data, model_id)
 
 
 def _merge(into: dict, delta: dict) -> None:
@@ -405,10 +416,9 @@ class Stats:
                 traffic_delta, self.traffic_delta = self.traffic_delta, {}
                 memory_delta, self.memory_delta = self.memory_delta, {}
             data = _read(self.path)
-            reset_generation = _reset_generations(data)
             try:
                 for model_id, entry in delta.items():
-                    if not _cleared(reset_generation, model_id, entry):
+                    if not _cleared(data, model_id, entry):
                         _merge(data["models"].setdefault(model_id, _empty()), entry)
                 _merge_traffic(data, traffic_delta)
                 _merge_memory(data, memory_delta)
@@ -417,7 +427,7 @@ class Stats:
             except BaseException:
                 with self.lock:
                     for model_id, entry in delta.items():
-                        if _cleared(reset_generation, model_id, entry):
+                        if _cleared(data, model_id, entry):
                             continue
                         current = self.delta.get(model_id)
                         if current is None or current.get("_generation") != entry["_generation"]:
@@ -427,7 +437,7 @@ class Stats:
                     for start, models in traffic_delta.items():
                         target = self.traffic_delta.setdefault(start, {})
                         for model_id, row in models.items():
-                            if _cleared(reset_generation, model_id, row):
+                            if _cleared(data, model_id, row):
                                 continue
                             current = target.get(model_id)
                             if current is None or current.get("_generation") != row["_generation"]:
@@ -463,7 +473,7 @@ class Stats:
                 self.data = data
                 merged = json.loads(json.dumps(data))
                 for model_id, entry in self.delta.items():
-                    if not _cleared(_reset_generations(data), model_id, entry):
+                    if not _cleared(data, model_id, entry):
                         _merge(merged["models"].setdefault(model_id, _empty()), entry)
             return merged
 
@@ -556,7 +566,7 @@ class Stats:
             with self.lock:
                 _merge_traffic(data, self.traffic_delta, now)
                 for model_id, entry in self.delta.items():
-                    if not _cleared(_reset_generations(data), model_id, entry):
+                    if not _cleared(data, model_id, entry):
                         _merge(data["models"].setdefault(model_id, _empty()), entry)
                 self.data = data
             return data

@@ -388,6 +388,16 @@ def test_media_options_save_uses_media_startup_mode_before_quant_validation(tmp_
         media=("image", "audio"),
     )
     media_hw = Hardware("cuda", "NVIDIA H100", 80 * 1024**3, None, (9, 0), frozenset({"cuda", "vllm", "media"}))
+    assess = catalog.assess
+    monkeypatch.setattr(
+        catalog, "assess", lambda variant, current: dataclasses.replace(assess(variant, current), mode="fast")
+    )
+    quant_modes = []
+    monkeypatch.setattr(options, "validate_quant", lambda mode, quant: quant_modes.append((mode, quant)))
+    combined_modes = []
+    monkeypatch.setattr(
+        options, "check_combination", lambda _variant, _hw, _merged, mode, media: combined_modes.append((mode, media))
+    )
     monkeypatch.setattr(
         options,
         "available_media_modes",
@@ -413,10 +423,12 @@ def test_media_options_save_uses_media_startup_mode_before_quant_validation(tmp_
         with TestClient(app, base_url="http://127.0.0.1") as client:
             saved = client.put(
                 "/api/models/options",
-                json={"id": omni.id, "media": True, "options": {"eager_attn": "auto"}},
+                json={"id": omni.id, "media": True, "options": {"eager_attn": "auto", "quant": "q8"}},
             )
             assert saved.status_code == 200
-            assert settings.load_options(omni.id) == {"eager_attn": "auto"}
+            assert settings.load_options(omni.id) == {"eager_attn": "auto", "quant": "q8"}
+            assert quant_modes[0] == ("eager", "q8")
+            assert combined_modes == [("eager", True)]
             refused = client.put(
                 "/api/models/options",
                 json={"id": omni.id, "media": True, "options": {"mode": "fast-exit", "quant": "fp8"}},
