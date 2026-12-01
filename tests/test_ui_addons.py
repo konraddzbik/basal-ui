@@ -422,3 +422,36 @@ def test_cancellation_during_installer_preparation_or_verification_is_not_succes
     assert subject.fleet.engine_addon_installing is False
     if boundary == "constraints":
         assert spawned == []  # Cancellation before installation must not start a package-mutating command.
+
+
+def test_addon_busy_guard_covers_attach_cascade_and_manual_schedule_run(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from basal_ui.app import create_app
+    from tests.test_ui_app import HW, make_fleet
+
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    fleet = make_fleet(tmp_path)
+    gateway = SimpleNamespace(start=lambda: None, stop=lambda: True)
+    app = create_app(
+        catalog_fn=lambda **_: ([], "test"),
+        hardware_fn=lambda: HW,
+        fleet=fleet,
+        stats=fleet.stats,
+        history=fleet.history,
+        addons=SimpleNamespace(busy=lambda: True),
+        gateway=gateway,
+    )
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            for path, body in (
+                ("/api/attach", {"base": "Qwen/Qwen3-4B"}),
+                ("/api/cascades/demo/start", {}),
+                ("/api/cascades/demo/stop", {}),
+                ("/api/schedules/demo/run", {}),
+            ):
+                response = client.post(path, json=body)
+                assert response.status_code == 409
+                assert response.json()["code"] == "addon_busy"
+    finally:
+        fleet.shutdown()

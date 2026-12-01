@@ -89,6 +89,8 @@ This release adds model orchestration, scheduled inference, and new ways to buil
   inputs and outputs, and keep Attached models removable after changing the models directory.
 - Keep status snapshots coherent across model unloads, return Cascade error codes at the API top level, and reject
   unsupported text codecs at the Fetch boundary.
+- Keep shutdown responsive while draining workers, delete Attached model files outside the Fleet lock, and return clear
+  client errors for stale Saved load settings and invalid route inputs.
 - Enforce the microphone recording size limit while chunks arrive, before buffering and decoding the full recording.
 - Group the API server's MCP setting with dependency availability, the `/mcp` endpoint and a copy-ready client snippet;
   explain how to install the optional extra when it is missing. [API server](USAGE.md#api-server)

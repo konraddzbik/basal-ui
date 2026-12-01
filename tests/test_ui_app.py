@@ -189,6 +189,89 @@ def test_model_api_sorting_load_validation_and_decide_requires_a_loaded_model(tm
         assert client.post("/api/decide", json={"model": "mini", "state": "x", "questions": {}}).status_code == 404
 
 
+def test_modes_listing_falls_back_for_invalid_saved_options_but_start_returns_400(tmp_path, monkeypatch):
+    from basal_ui import engine
+
+    monkeypatch.setattr(catalog, "is_downloaded", lambda *args, **kwargs: tmp_path)
+    monkeypatch.setattr(settings, "load_options", lambda model_id: {"unsupported": True})
+    monkeypatch.setattr(engine, "feature", lambda name: name != "order_check")
+    app, _ = app_for(tmp_path, [MINI])
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        listing = client.get("/api/modes", params={"id": MINI.id})
+        availability = client.get("/api/benchmark/availability", params={"id": MINI.id})
+        start = client.post("/api/benchmark", json={"id": MINI.id, "kind": "modes"})
+        engine_check = client.post("/api/benchmark", json={"id": MINI.id, "kind": "identity", "dtype": "bf16"})
+    assert listing.status_code == 200
+    assert availability.status_code == 200
+    assert start.status_code == 400
+    assert start.json()["detail"] == "unknown load option: unsupported"
+    assert engine_check.status_code == 400
+    assert engine_check.json()["detail"] == "unknown load option: unsupported"
+
+
+def test_inspection_rejects_boolean_orders(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog, "is_downloaded", lambda *args, **kwargs: tmp_path)
+    app, fleet = app_for(tmp_path, [MINI])
+
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            response = client.post("/api/inspect", json={"id": MINI.id, "orders": True})
+        assert response.status_code == 400
+        assert response.json()["detail"] == "orders must be 1, 2 or null (the model's own)"
+    finally:
+        fleet.shutdown()
+
+
+def test_calibration_rejects_invalid_tilde_username_as_bad_request(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    expanduser = Path.expanduser
+
+    def expand(path):
+        if str(path).startswith("~unknownuser"):
+            raise RuntimeError("no such user")
+        return expanduser(path)
+
+    monkeypatch.setattr(Path, "expanduser", expand)
+    app, fleet = app_for(tmp_path, [MINI])
+
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            response = client.post("/api/calibrate", json={"id": MINI.id, "input": "~unknownuser/labels.jsonl"})
+        assert response.status_code == 400
+        assert "no such user" in response.json()["detail"]
+    finally:
+        fleet.shutdown()
+
+
+def test_batch_rejects_invalid_tilde_input_and_non_string_output(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    expanduser = Path.expanduser
+
+    def expand(path):
+        if str(path).startswith("~unknownuser"):
+            raise RuntimeError("no such user")
+        return expanduser(path)
+
+    monkeypatch.setattr(Path, "expanduser", expand)
+    app, fleet = app_for(tmp_path, [MINI])
+    source = tmp_path / "batch.jsonl"
+    source.write_text('{"state":"x","questions":{}}\n')
+
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            invalid_input = client.post("/api/batch", json={"id": MINI.id, "input": "~unknownuser/data.jsonl"})
+            invalid_output = client.post("/api/batch", json={"id": MINI.id, "input": str(source), "output": 42})
+        assert invalid_input.status_code == 400
+        assert "no such user" in invalid_input.json()["detail"]
+        assert invalid_output.status_code == 400
+        assert invalid_output.json()["detail"] == "output must be a string"
+    finally:
+        fleet.shutdown()
+
+
 def test_model_api_includes_reason_and_suggestion_codes(tmp_path):
     fp8 = Variant("fp8", "Remek/basal-2.0-4.5B-FP8", "basal-2.0", "4.5B", "FP8", "FP8", None, 100, False)
     app, _ = app_for(tmp_path, [MINI, fp8])
@@ -2166,6 +2249,59 @@ def test_attached_removal_waits_for_jobs_and_retains_corrupt_directory(tmp_path,
             assert settings.attached_models() == []
     finally:
         release.set()
+
+
+def test_attached_directory_cleanup_does_not_block_status_requests(tmp_path, monkeypatch):
+    from basal_ui import app as app_module
+    from basal_ui import engine
+
+    models = tmp_path / "models"
+    settings.set_models_dir(str(models))
+    model = "attached/qwen-qwen3-4b"
+    out = models / model
+    out.mkdir(parents=True)
+    (out / "basal.json").write_text(
+        json.dumps({"attached": {"base": "Qwen/Qwen3-4B", "revision": catalog.ATTACH_REVISION}})
+    )
+    (out / "weights").write_bytes(b"weights")
+    settings.add_attached(
+        {
+            "id": model,
+            "base": "Qwen/Qwen3-4B",
+            "revision": catalog.ATTACH_REVISION,
+            "out_dir": str(out),
+            "format": 1,
+            "created": 1,
+        }
+    )
+    monkeypatch.setattr(engine, "feature", lambda name: name == "attach")
+    app, fleet = app_for(tmp_path, [MINI])
+    entered, release, status_done = threading.Event(), threading.Event(), threading.Event()
+    real_rmtree = app_module.shutil.rmtree
+    responses = []
+
+    def held_rmtree(path):
+        entered.set()
+        assert release.wait(5)
+        return real_rmtree(path)
+
+    monkeypatch.setattr(app_module.shutil, "rmtree", held_rmtree)
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            deleting = threading.Thread(target=lambda: responses.append(client.delete(f"/api/attach/{model}")))
+            deleting.start()
+            assert entered.wait(5)
+            status = threading.Thread(target=lambda: (client.get("/api/status"), status_done.set()))
+            status.start()
+            assert status_done.wait(2)
+            release.set()
+            deleting.join(5)
+            status.join(5)
+        assert responses[0].status_code == 200
+        assert not out.exists()
+    finally:
+        release.set()
+        fleet.shutdown()
 
 
 def test_attached_calibration_selection_requires_matching_fitted_model(tmp_path, monkeypatch):
