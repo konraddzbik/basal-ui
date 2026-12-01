@@ -401,9 +401,7 @@ def create_app(
     app.state.finetune = finetune_manager
 
     def feature_refusal(status, message, code, **params):
-        return JSONResponse(
-            {"detail": message, "code": code, "params": {"message": message, **params}}, status_code=status
-        )
+        raise CodedError(status, code, message, params={"message": message, **params})
 
     app.include_router(create_server_tools_router(mcp_importer))
     route_context = AppContext(fleet, settings_mod, stats, hardware_fn, memory_providers)

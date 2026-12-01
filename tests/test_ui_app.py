@@ -26,6 +26,7 @@ from basal_ui.hardware import Hardware
 from basal_ui.history import History
 from basal_ui.jobs import LogBuffer
 from basal_ui.stats import Stats
+from basal_ui.errors import CodedError
 
 HW = Hardware("cpu", "cpu", 1024**4, None, None, frozenset())
 MINI = Variant("mini", "Remek/basal-2.0-mini", "basal-2.0", "mini", "bf16", "bf16", None, 100, False)
@@ -101,6 +102,24 @@ def app_for(tmp_path, items, hw=HW, fleet=None, memory_providers=None, allowed_h
         allowed_hosts=allowed_hosts or ("127.0.0.1", "localhost", "::1"),
     )
     return app, fleet
+
+
+def test_coded_error_handler_preserves_params(tmp_path):
+    app, _ = app_for(tmp_path, [])
+
+    def fail():
+        raise CodedError(409, "test_error", "operation refused", params={"message": "operation refused", "item": "model"})
+
+    app.add_api_route("/_test/coded-error", fail, methods=["GET"])
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.get("/_test/coded-error")
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "operation refused",
+        "code": "test_error",
+        "params": {"message": "operation refused", "item": "model"},
+    }
 
 
 def states(client):

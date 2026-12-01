@@ -4,9 +4,8 @@ from functools import partial
 from pathlib import Path
 
 from fastapi import APIRouter, Body, HTTPException
-from fastapi.responses import JSONResponse
 
-from .. import engine, history_audio, memory
+from ..errors import CodedError
 from ..history_audio import BUDGET as HISTORY_AUDIO_BUDGET
 from ._shared import all_variants as shared_all_variants
 from .context import AppContext
@@ -66,10 +65,12 @@ def create_router(context: AppContext):
         try:
             return addon_manager.install(body)
         except (ValueError, RuntimeError) as exc:
-            return JSONResponse(
-                {"detail": str(exc), "code": "addon_install_refused", "params": {"message": str(exc)}},
-                status_code=400 if isinstance(exc, ValueError) else 409,
-            )
+            raise CodedError(
+                400 if isinstance(exc, ValueError) else 409,
+                "addon_install_refused",
+                str(exc),
+                params={"message": str(exc)},
+            ) from exc
 
     @app.delete("/api/addons")
     def cancel_addon():
@@ -148,13 +149,7 @@ def create_router(context: AppContext):
         if "keep_history_audio" in body and not isinstance(body["keep_history_audio"], bool):
             raise HTTPException(400, "keep_history_audio must be a boolean")
         if body.get("keep_history_audio") and not history_audio.supported():
-            return JSONResponse(
-                {
-                    "detail": "History audio retention is unavailable on this platform.",
-                    "code": "history_audio_unsupported",
-                },
-                status_code=400,
-            )
+            raise CodedError(400, "history_audio_unsupported", "History audio retention is unavailable on this platform.")
         if models_dir is not None and not isinstance(models_dir, str):
             raise HTTPException(400, "models_dir must be a string or null")
         try:

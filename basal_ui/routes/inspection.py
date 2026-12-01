@@ -4,11 +4,11 @@ import threading
 
 import anyio
 from fastapi import APIRouter, Body, HTTPException, Request
-from fastapi.responses import JSONResponse
 
 from .. import calibration, catalog, engine, paths
 from .. import options as load_options
 from ..fetch import FetchError
+from ..errors import CodedError
 from .context import AppContext
 
 
@@ -135,21 +135,17 @@ def create_router(context: AppContext):
         preset = body.get("preset")
         if preset not in (None, ""):
             if not isinstance(preset, str):
-                return JSONResponse({"detail": "preset must be a string", "code": "batch_preset_type"}, status_code=400)
+                raise CodedError(400, "batch_preset_type", "preset must be a string")
             if not engine.feature("presets"):
-                return JSONResponse(
-                    {"detail": "Batch presets need Engine 2.5", "code": "batch_presets_unavailable"}, status_code=400
-                )
+                raise CodedError(400, "batch_presets_unavailable", "Batch presets need Engine 2.5")
             from basal.presets import names
 
             if preset not in names():
-                return JSONResponse(
-                    {
-                        "detail": f"unknown preset {preset!r}",
-                        "code": "batch_preset_unknown",
-                        "params": {"preset": str(preset)},
-                    },
-                    status_code=400,
+                raise CodedError(
+                    400,
+                    "batch_preset_unknown",
+                    f"unknown preset {preset!r}",
+                    params={"params": {"preset": str(preset)}},
                 )
         else:
             preset = None
@@ -166,6 +162,6 @@ def create_router(context: AppContext):
                 raise FetchError("Enter an absolute HTTP or HTTPS URL.", "fetch_address_refused", 400)
             return anyio.from_thread.run(fetch_manager.run, url, request)
         except FetchError as exc:
-            return JSONResponse({"detail": str(exc), "code": exc.code}, status_code=exc.status)
+            raise CodedError(exc.status, exc.code, str(exc)) from exc
 
     return router

@@ -11,9 +11,10 @@ import tempfile
 import time
 
 from fastapi import APIRouter, Body, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse
 
 from .. import batch, bench, calibration, catalog, engine, options as load_options, paths
+from ..errors import CodedError
 from ..fetch import FetchError
 from ..jobs import Cancelled
 from .context import AppContext
@@ -209,14 +210,14 @@ def create_router(context: AppContext):
             result = anyio.from_thread.run(preset_fetch_manager.run, body.get("url"), request)
         except FetchError as exc:
             code = f"preset_{exc.code}" if exc.code.startswith("fetch_") else exc.code
-            return JSONResponse({"detail": str(exc), "code": code}, status_code=exc.status)
+            raise CodedError(exc.status, code, str(exc)) from exc
         pack = result["state"]
         if (
             not isinstance(pack, dict)
             or not any(k in pack for k in ("load", "request"))
             or any(k in pack and not isinstance(pack[k], dict) for k in ("load", "request"))
         ):
-            return JSONResponse({"detail": "Invalid presets pack.", "code": "presets_invalid_pack"}, status_code=400)
+            raise CodedError(400, "presets_invalid_pack", "Invalid presets pack.")
         count = 0
         try:
             for kind in ("load", "request"):
@@ -228,21 +229,17 @@ def create_router(context: AppContext):
                 "count": count,
             }
         except HTTPException as exc:
-            return JSONResponse(
-                {
-                    "detail": f"Import stopped; earlier presets may have been saved: {exc.detail}",
-                    "code": "presets_partial_import",
-                },
-                status_code=400,
-            )
-        except OSError:
-            return JSONResponse(
-                {
-                    "detail": "Import stopped; earlier presets may have been saved. Check storage and retry.",
-                    "code": "presets_partial_import",
-                },
-                status_code=500,
-            )
+            raise CodedError(
+                400,
+                "presets_partial_import",
+                f"Import stopped; earlier presets may have been saved: {exc.detail}",
+            ) from exc
+        except OSError as exc:
+            raise CodedError(
+                500,
+                "presets_partial_import",
+                "Import stopped; earlier presets may have been saved. Check storage and retry.",
+            ) from exc
     @app.get("/api/question-sets")
     def question_sets():
         if not engine.feature("presets"):
@@ -539,16 +536,14 @@ def create_router(context: AppContext):
                 advanced["rows_identity"] = identity
                 advanced["rows_header"] = header
             except ValueError as exc:
-                return JSONResponse({"detail": str(exc), "code": "calibration_rows_layout_unknown"}, status_code=400)
+                raise CodedError(400, "calibration_rows_layout_unknown", str(exc)) from exc
             compare = advanced.get("compare", "shipped")
             baseline = header.get("baseline") if compare == "shipped" else None if compare == "none" else compare
             if baseline:
                 try:
                     calibration.load(baseline)
                 except (OSError, ValueError, TypeError) as exc:
-                    return JSONResponse(
-                        {"detail": str(exc), "code": "calibration_rows_baseline_unavailable"}, status_code=400
-                    )
+                    raise CodedError(400, "calibration_rows_baseline_unavailable", str(exc)) from exc
             advanced["rows_baseline"] = baseline
             advanced["rows_no_baseline"] = compare == "shipped" and not baseline
         try:
@@ -559,12 +554,10 @@ def create_router(context: AppContext):
             default_layout = "canonical"
         layout = options.get("layout") or default_layout
         if (layout != "canonical" or default_layout != layout) and not engine.feature("calibrate_layout"):
-            return JSONResponse(
-                {
-                    "detail": "The installed Engine cannot calibrate this layout",
-                    "code": "calibration_layout_unsupported",
-                },
-                status_code=400,
+            raise CodedError(
+                400,
+                "calibration_layout_unsupported",
+                "The installed Engine cannot calibrate this layout",
             )
         if keep:
             available = calibration.keep_options(
@@ -676,7 +669,7 @@ def create_router(context: AppContext):
         try:
             check_attached_calibration(variant, path, settings_mod.load_options(variant.id))
         except AttachedCalibrationMetadataError as exc:
-            return JSONResponse({"detail": str(exc), "code": "attached_calibration_metadata"}, status_code=400)
+            raise CodedError(400, "attached_calibration_metadata", str(exc)) from exc
         except (ValueError, OSError) as exc:
             raise HTTPException(400, str(exc)) from exc
         settings_mod.select_calibration(variant.id, path)
@@ -756,28 +749,20 @@ def create_router(context: AppContext):
         lang = body.get("lang", "auto")
         if preset is not None:
             if not engine.feature("presets"):
-                return JSONResponse(
-                    {"detail": "Batch presets need Engine 2.5", "code": "batch_presets_unavailable"}, status_code=400
-                )
+                raise CodedError(400, "batch_presets_unavailable", "Batch presets need Engine 2.5")
             from basal.presets import names
 
             if not isinstance(preset, str) or preset not in names():
-                return JSONResponse(
-                    {
-                        "detail": f"unknown preset {preset!r}",
-                        "code": "batch_preset_unknown",
-                        "params": {"preset": str(preset)},
-                    },
-                    status_code=400,
+                raise CodedError(
+                    400,
+                    "batch_preset_unknown",
+                    f"unknown preset {preset!r}",
+                    params={"params": {"preset": str(preset)}},
                 )
         if not isinstance(lang, str) or lang not in ("auto", "pl", "en"):
-            return JSONResponse(
-                {"detail": "lang must be one of auto, pl, en", "code": "batch_language_invalid"}, status_code=400
-            )
+            raise CodedError(400, "batch_language_invalid", "lang must be one of auto, pl, en")
         if lang != "auto" and preset is None:
-            return JSONResponse(
-                {"detail": "lang requires a preset", "code": "batch_language_requires_preset"}, status_code=400
-            )
+            raise CodedError(400, "batch_language_requires_preset", "lang requires a preset")
         source = body.get("input")
         if not isinstance(source, str) or not source.strip():
             raise HTTPException(
@@ -807,13 +792,11 @@ def create_router(context: AppContext):
                     "options) nor a /v1/systemone request",
                 )
             if is_state_only and not isinstance(item.get("state"), str):
-                return JSONResponse(
-                    {
-                        "detail": f"{source.name}: line {n} state must be a string",
-                        "code": "batch_state_invalid",
-                        "params": {"file": source.name, "line": n},
-                    },
-                    status_code=400,
+                raise CodedError(
+                    400,
+                    "batch_state_invalid",
+                    f"{source.name}: line {n} state must be a string",
+                    params={"params": {"file": source.name, "line": n}},
                 )
             items.append((n, item))
         if not lines:
@@ -846,9 +829,7 @@ def create_router(context: AppContext):
         if caps["restart"] and choice and not batch.unfinished(out):
             raise HTTPException(409, "Unfinished Batch no longer exists; start again without a choice")
         if caps["restart"] and batch.unfinished(out) and choice is None:
-            return JSONResponse(
-                {"detail": "Unfinished Batch found; choose Resume or Restart.", "code": "batch_choice"}, status_code=409
-            )
+            raise CodedError(409, "batch_choice", "Unfinished Batch found; choose Resume or Restart.")
         if caps["restart"] and choice == "resume" and not Path(str(out) + ".part").exists():
             raise HTTPException(409, "No partial output to resume; choose Restart to replace the unfinished record")
         concurrency = body.get("concurrency", 16)

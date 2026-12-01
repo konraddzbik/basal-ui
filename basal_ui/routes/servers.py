@@ -6,8 +6,8 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Body, HTTPException
-from fastapi.responses import JSONResponse, Response
 
+from ..errors import CodedError
 from ..fleet import CascadeMemberNotLoaded, upstream_error
 from ._shared import all_variants as shared_all_variants
 from ._shared import full_status as shared_full_status
@@ -57,8 +57,8 @@ def create_router(context: AppContext):
                     local = host.lower() == "localhost"
                 consent = body.get("consent", False)
                 if not local and consent is not True:
-                    raise HTTPException(
-                        400, {"code": "CONSENT_REQUIRED", "detail": f"Consent is required to send requests to {host}"}
+                    raise CodedError(
+                        400, "CONSENT_REQUIRED", f"Consent is required to send requests to {host}"
                     )
                 record = settings_mod.add_decision_server(body.get("name"), url, consent, body.get("key"))
                 try:
@@ -248,10 +248,12 @@ def create_router(context: AppContext):
             from ..fleet import READ_TIMEOUT_S
 
             status, message, code = upstream_error(exc)
-            body = {"detail": message, "code": code}
-            if code == "UPSTREAM_TIMEOUT":
-                body["params"] = {"seconds": getattr(exc, "basal_read_timeout", READ_TIMEOUT_S)}
-            return JSONResponse(body, status_code=status)
+            raise CodedError(
+                status,
+                code,
+                message,
+                **({"params": {"seconds": getattr(exc, "basal_read_timeout", READ_TIMEOUT_S)}} if code == "UPSTREAM_TIMEOUT" else {}),
+            ) from exc
         return Response(
             r.content,
             status_code=r.status_code,
