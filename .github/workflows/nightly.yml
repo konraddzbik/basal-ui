@@ -6,10 +6,13 @@ on:
 
 permissions:
   contents: read
-  issues: write
+
 
 jobs:
   nightly:
+    permissions:
+      contents: read
+      issues: write
     runs-on: ubuntu-latest
     timeout-minutes: 45
     continue-on-error: true  # upstream main may break; the issue below tracks it

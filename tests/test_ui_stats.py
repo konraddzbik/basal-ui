@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from contextlib import closing
 
 import pytest
 
@@ -57,13 +58,13 @@ def test_persistence_round_trip_and_reset_of_one_model(tmp_path, stats):
     stats.record("b", {"answers": {}}, 5.0)
     stats.add_benchmark("a", {"p50_ms": 1.0})
     stats.flush()
-    again = Stats(tmp_path / "stats.json")
-    assert again.snapshot() == stats.snapshot()
-    again.reset("a")
-    assert list(again.snapshot()["models"]) == ["b"]
-    assert again.snapshot()["benchmarks"] == {"a": [{"p50_ms": 1.0}]}  # benchmark results are not statistics
-    again.close()
-    assert list(Stats(tmp_path / "stats.json").snapshot()["models"]) == ["b"]
+    with closing(Stats(tmp_path / "stats.json")) as again:
+        assert again.snapshot() == stats.snapshot()
+        again.reset("a")
+        assert list(again.snapshot()["models"]) == ["b"]
+        assert again.snapshot()["benchmarks"] == {"a": [{"p50_ms": 1.0}]}  # benchmark results are not statistics
+    with closing(Stats(tmp_path / "stats.json")) as persisted:
+        assert list(persisted.snapshot()["models"]) == ["b"]
 
 
 def test_benchmark_results_keep_the_last_twenty(stats):
@@ -74,25 +75,96 @@ def test_benchmark_results_keep_the_last_twenty(stats):
 
 def test_corrupt_file_starts_empty(tmp_path):
     (tmp_path / "stats.json").write_text("{not json")
-    s = Stats(tmp_path / "stats.json")
-    assert s.snapshot() == {"models": {}, "benchmarks": {}}
-    s.close()
+    with closing(Stats(tmp_path / "stats.json")) as stats:
+        assert stats.snapshot() == {"models": {}, "benchmarks": {}}
 
 
 def test_two_instances_on_one_file_add_up(tmp_path):
-    a, b = Stats(tmp_path / "stats.json"), Stats(tmp_path / "stats.json")
-    a.record("m", {"answers": {"q": {"confidence": 0.5}}}, 10.0)
-    b.record("m", {"answers": {"q": {"confidence": 1.0}}}, 30.0)
-    b.record("n", {"answers": {}}, 1.0)
-    a.flush()
-    b.flush()
-    a.reset("n")  # removes n in the file, keeps m's merged counts
-    b.add_benchmark("m", {"p50_ms": 1.0})
-    merged = Stats(tmp_path / "stats.json").snapshot()
-    assert merged["models"]["m"]["requests"] == 2 and merged["models"]["m"]["avg_best_prob"] == 0.75
-    assert "n" not in merged["models"] and merged["benchmarks"] == {"m": [{"p50_ms": 1.0}]}
-    for s in (a, b):
-        s.close()
+    with closing(Stats(tmp_path / "stats.json")) as a, closing(Stats(tmp_path / "stats.json")) as b:
+        a.record("m", {"answers": {"q": {"confidence": 0.5}}}, 10.0)
+        b.record("m", {"answers": {"q": {"confidence": 1.0}}}, 30.0)
+        b.record("n", {"answers": {}}, 1.0)
+        a.flush()
+        b.flush()
+        a.reset("n")  # removes n in the file, keeps m's merged counts
+        b.add_benchmark("m", {"p50_ms": 1.0})
+        with closing(Stats(tmp_path / "stats.json")) as merged:
+            data = merged.snapshot()
+        assert data["models"]["m"]["requests"] == 2 and data["models"]["m"]["avg_best_prob"] == 0.75
+        assert "n" not in data["models"] and data["benchmarks"] == {"m": [{"p50_ms": 1.0}]}
+
+
+def test_snapshot_reads_another_instances_flushed_counters(tmp_path):
+    with closing(Stats(tmp_path / "shared.json")) as a, closing(Stats(tmp_path / "shared.json")) as b:
+        b.record("m", {"answers": {}}, 1.0)
+        b.flush()
+        assert a.snapshot()["models"]["m"]["requests"] == 1
+
+
+def test_reset_discards_another_instances_unflushed_counts(tmp_path):
+    with closing(Stats(tmp_path / "shared.json")) as a, closing(Stats(tmp_path / "shared.json")) as b:
+        b.record("m", {"answers": {}}, 1.0)  # counted before the reset, not flushed yet
+        time.sleep(0.01)
+        a.reset()
+        assert b.snapshot()["models"] == {}
+        b.flush()
+        with closing(Stats(tmp_path / "shared.json")) as persisted:
+            assert persisted.snapshot()["models"] == {}
+        time.sleep(0.01)
+        b.record("m", {"answers": {}}, 1.0)  # after the reset: counted
+        b.flush()
+        with closing(Stats(tmp_path / "shared.json")) as persisted:
+            assert persisted.snapshot()["models"]["m"]["requests"] == 1
+
+
+@pytest.mark.parametrize("model_id", [None, "m"])
+def test_records_after_another_instances_reset_do_not_share_the_old_delta(tmp_path, model_id):
+    with closing(Stats(tmp_path / "shared.json")) as a, closing(Stats(tmp_path / "shared.json")) as b:
+        b.record("m", {"answers": {"q": {"type": "choice", "confidence": 0.2}}, "usage": {"input_tokens": 7}}, 10)
+        b.record("n", {"answers": {}}, 3)
+        a.reset(model_id)
+        b.record("m", {"answers": {"q": {"type": "choice", "confidence": 0.8}}, "usage": {"input_tokens": 11}}, 20)
+        current = b.snapshot()["models"]
+        assert current["m"]["requests"] == 1
+        assert current["m"]["questions"] == 1
+        assert current["m"]["input_tokens"] == 11
+        assert current["m"]["avg_latency_ms"] == 20
+        assert current["m"]["avg_best_prob"] == 0.8
+        assert ("n" in current) == (model_id == "m")
+        b.flush()
+        assert a.snapshot()["models"] == current
+
+
+def test_history_ignores_other_process_pending_rows_after_reset(tmp_path, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("basal_ui.stats.time.time", lambda: now[0])
+    with closing(Stats(tmp_path / "shared.json")) as a, closing(Stats(tmp_path / "shared.json")) as b:
+        b.record("m", {"usage": {"input_tokens": 4}}, 10, endpoint="/api/decide")
+        now[0] = 1001.0
+        a.reset("m")
+        now[0] = 1002.0
+        b.record("m", {"usage": {"input_tokens": 7}}, 20, endpoint="/api/decide")
+
+        history = b.traffic_history("all")
+        assert sum(row["requests"] for row in history["series"]) == 1
+        assert sum(row["input_tokens"] for row in history["series"]) == 7
+        assert history["lifetime"]["requests"] == 1
+        assert history["lifetime"]["input_tokens"] == 7
+        b.flush()
+        assert a.traffic_history("all") == history
+
+
+def test_collection_started_moves_back_to_earlier_flushed_decision(tmp_path, monkeypatch):
+    now = [1200.0]
+    monkeypatch.setattr("basal_ui.stats.time.time", lambda: now[0])
+    with closing(Stats(tmp_path / "shared.json")) as a, closing(Stats(tmp_path / "shared.json")) as b:
+        a.record("a", {"usage": {}}, 1)
+        a.flush()
+        now[0] = 1000.0
+        b.record("b", {"usage": {}}, 1)
+        b.flush()
+
+        assert a.traffic_history("all")["collection_started"] == 1000.0
 
 
 def test_record_during_reset_remains_in_delta_and_is_not_lost(stats, monkeypatch):
@@ -123,55 +195,6 @@ def test_record_during_reset_remains_in_delta_and_is_not_lost(stats, monkeypatch
     stats.flush()
     assert stats.snapshot()["models"]["m"]["requests"] == 1
     assert stats.traffic_snapshot(15)["requests"] == 1
-
-
-def test_snapshot_reads_another_instances_flushed_counters(tmp_path):
-    a, b = Stats(tmp_path / "shared.json"), Stats(tmp_path / "shared.json")
-    b.record("m", {"answers": {}}, 1.0)
-    b.flush()
-    assert a.snapshot()["models"]["m"]["requests"] == 1
-    a.close()
-    b.close()
-
-
-def test_reset_discards_another_instances_unflushed_counts(tmp_path):
-    a, b = Stats(tmp_path / "shared.json"), Stats(tmp_path / "shared.json")
-    try:
-        b.record("m", {"answers": {}}, 1.0)  # counted before the reset, not flushed yet
-        time.sleep(0.01)
-        a.reset()
-        assert b.snapshot()["models"] == {}
-        b.flush()
-        assert Stats(tmp_path / "shared.json").snapshot()["models"] == {}
-        time.sleep(0.01)
-        b.record("m", {"answers": {}}, 1.0)  # after the reset: counted
-        b.flush()
-        assert Stats(tmp_path / "shared.json").snapshot()["models"]["m"]["requests"] == 1
-    finally:
-        a.close()
-        b.close()
-
-
-@pytest.mark.parametrize("model_id", [None, "m"])
-def test_records_after_another_instances_reset_do_not_share_the_old_delta(tmp_path, model_id):
-    a, b = Stats(tmp_path / "shared.json"), Stats(tmp_path / "shared.json")
-    try:
-        b.record("m", {"answers": {"q": {"type": "choice", "confidence": 0.2}}, "usage": {"input_tokens": 7}}, 10)
-        b.record("n", {"answers": {}}, 3)
-        a.reset(model_id)
-        b.record("m", {"answers": {"q": {"type": "choice", "confidence": 0.8}}, "usage": {"input_tokens": 11}}, 20)
-        current = b.snapshot()["models"]
-        assert current["m"]["requests"] == 1
-        assert current["m"]["questions"] == 1
-        assert current["m"]["input_tokens"] == 11
-        assert current["m"]["avg_latency_ms"] == 20
-        assert current["m"]["avg_best_prob"] == 0.8
-        assert ("n" in current) == (model_id == "m")
-        b.flush()
-        assert a.snapshot()["models"] == current
-    finally:
-        a.close()
-        b.close()
 
 
 def test_process_traffic_aggregates_weighted_latency_and_bounded_samples(stats):
@@ -385,46 +408,6 @@ def test_reset_pending_model_removes_empty_history_bucket(stats, monkeypatch):
     assert stats.traffic_delta == {}
     assert stats.traffic_history("all")["series"] == []
     stats.flush()
-
-
-def test_history_ignores_other_process_pending_rows_after_reset(tmp_path, monkeypatch):
-    now = [1000.0]
-    monkeypatch.setattr("basal_ui.stats.time.time", lambda: now[0])
-    a, b = Stats(tmp_path / "shared.json"), Stats(tmp_path / "shared.json")
-    try:
-        b.record("m", {"usage": {"input_tokens": 4}}, 10, endpoint="/api/decide")
-        now[0] = 1001.0
-        a.reset("m")
-        now[0] = 1002.0
-        b.record("m", {"usage": {"input_tokens": 7}}, 20, endpoint="/api/decide")
-
-        history = b.traffic_history("all")
-        assert sum(row["requests"] for row in history["series"]) == 1
-        assert sum(row["input_tokens"] for row in history["series"]) == 7
-        assert history["lifetime"]["requests"] == 1
-        assert history["lifetime"]["input_tokens"] == 7
-        b.flush()
-        assert a.traffic_history("all") == history
-    finally:
-        a.close()
-        b.close()
-
-
-def test_collection_started_moves_back_to_earlier_flushed_decision(tmp_path, monkeypatch):
-    now = [1200.0]
-    monkeypatch.setattr("basal_ui.stats.time.time", lambda: now[0])
-    a, b = Stats(tmp_path / "shared.json"), Stats(tmp_path / "shared.json")
-    try:
-        a.record("a", {"usage": {}}, 1)
-        a.flush()
-        now[0] = 1000.0
-        b.record("b", {"usage": {}}, 1)
-        b.flush()
-
-        assert a.traffic_history("all")["collection_started"] == 1000.0
-    finally:
-        a.close()
-        b.close()
 
 
 def test_twenty_four_hour_window_reports_hourly_bucket_boundary(stats, monkeypatch):
