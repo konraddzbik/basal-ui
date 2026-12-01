@@ -13,6 +13,11 @@ from .. import options as load_options
 FAMILY_ORDER = {f"basal-{n}": i for i, n in enumerate(("2.0", "omni-1.1", "omni-1.0", "omni", "1.5", "1.0"))}
 
 
+def require_router(_context):
+    if not engine.feature("router"):
+        raise HTTPException(409, f"Cascades need engine 2.5 (installed: {engine.installed()[0]})")
+
+
 def all_variants(context, cache_dir=None, refresh=False):
     variants, source = context.catalog_fn(cache_dir=cache_dir or context.settings.models_dir(), refresh=refresh)
     variants = [*variants, *catalog.attached_variants(context.settings.attached_models(), context.settings.models_dir())]

@@ -28,3 +28,4 @@ class AppContext:
     catalog_fn: object = None
     gateway: object = None
     inspector: object = None
+    decision_server_lock: object = None
