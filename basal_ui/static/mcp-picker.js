@@ -1,12 +1,5 @@
 'use strict';
 
-function stripMcpMetadata(request) {
-  const copy = structuredClone(request);
-  if (copy.questions && typeof copy.questions === 'object' && !Array.isArray(copy.questions)) {
-    for (const q of Object.values(copy.questions)) if (q && typeof q === 'object' && !Array.isArray(q)) delete q._mcp_source;
-  }
-  return copy;
-}
 function toolDefinition(tool) { return tool && Object.hasOwn(tool, 'function') ? tool.function : tool; }
 function toolName(tool) { return toolDefinition(tool)?.name; }
 function validTool(tool) {
@@ -19,22 +12,9 @@ function validTool(tool) {
   const props = schema.properties ?? {}, required = schema.required ?? [];
   return props && typeof props === 'object' && !Array.isArray(props) && Object.values(props).every(v => typeof v === 'boolean' || (v && typeof v === 'object' && !Array.isArray(v))) && Array.isArray(required) && required.every(x => typeof x === 'string' && Object.hasOwn(props,x)) && new Set(required).size === required.length;
 }
-function toolLimit(model) {
-  const format = modelEntry(model)?.prompt_format;
-  return format === 1 || format === '1' ? 10 : format === 2 || format === '2' ? 255 : null;
-}
-function toolBudgetError(request, model) {
-  const limit = toolLimit(model);
-  if (!limit || !request?.questions || typeof request.questions !== 'object') return '';
-  for (const q of Object.values(request.questions)) {
-    if (q?.type !== 'tool' || !Array.isArray(q.tools)) continue;
-    const extras = Array.isArray(q.extra) ? q.extra.length : q.multi ? 0 : 3;
-    if (q.tools.length + extras > limit) return t('Tools and other options exceed the active model limit of {limit}.', {limit});
-  }
-  return '';
-}
 
 (() => {
+  const {t, esc, api, $, toast} = window.BasalUI;
   const dialog = document.createElement('dialog');
   dialog.className = 'confirm-dialog mcp-dialog';
   dialog.setAttribute('aria-labelledby', 'mcp-title');
@@ -70,9 +50,25 @@ function toolBudgetError(request, model) {
   function render(updateList=true) {
     if (!state) return;
     const displayed = state.ranked || state.items;
-    if (updateList) get('list').innerHTML = displayed.map((item, i) => {const def=toolDefinition(item), name=toolName(item); return `<label class="mcp-item"><input type="checkbox" data-index="${i}" ${state.selected.has(name) ? 'checked' : ''}><span><strong>${esc(name)}</strong><br>${esc(def.description || '')}</span></label>`;}).join('');
-    else get('list').querySelectorAll('[data-index]').forEach(input=>{const item=displayed[Number(input.dataset.index)];input.checked=state.selected.has(toolName(item));});
-    const total = merged().length, extras = JSON.parse(state.extras).filter(Boolean).length, limit = toolLimit(state.model);
+    if (updateList) {
+      const list = get('list');
+      window.BasalUI.reconcile(list, toolName, displayed, (item) => {
+        const label = document.createElement('label');
+        label.className = 'mcp-item';
+        label.innerHTML = `<input type="checkbox"><span><strong></strong><br></span>`;
+        label.querySelector('span').append(document.createTextNode(''));
+        return label;
+      }, (node, item) => {
+        const index = displayed.indexOf(item);
+        const input = node.querySelector('input');
+        input.dataset.index = String(index);
+        input.checked = state.selected.has(toolName(item));
+        input.toggleAttribute('checked', input.checked);
+        node.querySelector('strong').textContent = toolName(item);
+        node.querySelector('span').lastChild.textContent = toolDefinition(item).description || '';
+      });
+    } else get('list').querySelectorAll('[data-index]').forEach(input=>{const item=displayed[Number(input.dataset.index)];input.checked=state.selected.has(toolName(item));});
+    const total = merged().length, extras = JSON.parse(state.extras).filter(Boolean).length, limit = window.BasalUI.toolLimit(state.model);
     const clashes = merged().some(item => [...state.card.querySelectorAll('[data-extra]:checked')].some(extra => extra.dataset.extra === toolName(item)));
     get('status').textContent = t('{selected} selected, {total} merged tools.', {selected:state.selected.size,total}) + ' ' +
       (limit ? t('{remaining} option slots remaining.', {remaining:limit-total-extras}) : t('Active prompt format is unknown; option limit cannot be checked.')) +
@@ -110,8 +106,8 @@ function toolBudgetError(request, model) {
   get('all').onclick = () => { invalidate(); state.selected = new Set((state.ranked || state.items).map(toolName)); render(false); };
   get('none').onclick = () => { invalidate(); state.selected.clear(); render(false); };
   get('list').onchange = event => { invalidate(); const item=(state.ranked || state.items)[Number(event.target.dataset.index)]; if (!item) return; const name=toolName(item); event.target.checked ? state.selected.add(name) : state.selected.delete(name); render(false); };
-  get('shortlist').onclick = () => { const s=state, k=Number(get('k').value), limit=toolLimit(s.model), extras=JSON.parse(s.extras).filter(Boolean).length; if (!Number.isInteger(k) || k<1 || k>255 || (limit && k>limit-extras)) return error(t('Choose K within the remaining option limit.')); const tools=merged(); operation('/api/tools/shortlist', {tools, query:s.instructions, k}, result => { s.ranked=result.tools; s.selected=new Set(result.tools.map(toolName)); }); };
-  get('apply').onclick = () => { const s=state; if (!current(s)) return error(t('Question changed. Close and reopen the picker.')); const result=merged(), limit=toolLimit(s.model), extras=JSON.parse(s.extras).filter(Boolean).length; if (limit && result.length+extras>limit) return error(t('Tools and other options exceed the active model limit of {limit}.', {limit})); $('[data-f="tools"]',s.card).value=JSON.stringify(result,null,2); const names=new Set(result.map(toolName)); const source=s.imported?{url:s.url,selected:[...s.selected].filter(n=>s.items.some(item=>toolName(item)===n))}:s.remembered; if(source && typeof source.url==='string' && Array.isArray(source.selected)) s.card._extra._mcp_source={url:source.url,selected:source.selected.filter(n=>names.has(n))}; if (s.card._orig?.type === 'tool') { if(s.card._extra._mcp_source) s.card._orig.q._mcp_source=structuredClone(s.card._extra._mcp_source); else delete s.card._orig.q._mcp_source; } syncRequest(); close(); };
+  get('shortlist').onclick = () => { const s=state, k=Number(get('k').value), limit=window.BasalUI.toolLimit(s.model), extras=JSON.parse(s.extras).filter(Boolean).length; if (!Number.isInteger(k) || k<1 || k>255 || (limit && k>limit-extras)) return error(t('Choose K within the remaining option limit.')); const tools=merged(); operation('/api/tools/shortlist', {tools, query:s.instructions, k}, result => { s.ranked=result.tools; s.selected=new Set(result.tools.map(toolName)); }); };
+  get('apply').onclick = () => { const s=state; if (!current(s)) return error(t('Question changed. Close and reopen the picker.')); const result=merged(), limit=window.BasalUI.toolLimit(s.model), extras=JSON.parse(s.extras).filter(Boolean).length; if (limit && result.length+extras>limit) return error(t('Tools and other options exceed the active model limit of {limit}.', {limit})); $('[data-f="tools"]',s.card).value=JSON.stringify(result,null,2); const names=new Set(result.map(toolName)); const source=s.imported?{url:s.url,selected:[...s.selected].filter(n=>s.items.some(item=>toolName(item)===n))}:s.remembered; if(source && typeof source.url==='string' && Array.isArray(source.selected)) s.card._extra._mcp_source={url:source.url,selected:source.selected.filter(n=>names.has(n))}; if (s.card._orig?.type === 'tool') { if(s.card._extra._mcp_source) s.card._orig.q._mcp_source=structuredClone(s.card._extra._mcp_source); else delete s.card._orig.q._mcp_source; } syncRequest(); close(); };
   get('close').onclick = close;
   dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
 })();

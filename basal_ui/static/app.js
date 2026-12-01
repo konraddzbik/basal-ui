@@ -23,6 +23,14 @@ mcpGroup.querySelector('.mcp-connect-hint').append($('#mcpConnectHint'));
 $('#connectTabs [data-connect="mcp"]').remove();
 $('[data-connect-panel="mcp"]').remove();
 let rankAvailable=false;
+Object.assign(window.BasalUI, {api: (...args) => window.api(...args), esc, setChecked, confirmDialog, toast, $, gb, t, ts, tp});
+Object.defineProperties(window.BasalUI, {
+  modelData: {configurable: true, get: () => modelData},
+  statusCache: {configurable: true, get: () => statusCache},
+  serveData: {configurable: true, get: () => serveData, set: value => { serveData = value; }},
+  hw: {configurable: true, get: () => hw},
+  examples: {configurable: true, get: () => examples},
+});
 function httpFailure(status,message,code) {
   const hint={422:t('Invalid request: revise the input.'),503:code==='OVERLOADED'?t('Model is busy. Wait and retry.'):t('Service unavailable: if GPU memory is exhausted, shorten the input or unload another model before retrying manually.'),500:t('Internal server error: inspect model logs and request ID.')}[status];
   return `${status?`HTTP ${status}. `:''}${hint?hint+' ':''}${message}`;
@@ -1710,7 +1718,7 @@ async function sendDecision() {
     const invalid=[...document.querySelectorAll('.question')].filter(card=>card._error);
     if(invalid.length){showDecideError(invalid.map(card=>`${$('.q-name',card).value||t('question')}: ${card._error}`).join('\n'));return;}
   }
-  const limitError=toolBudgetError(request, selectedModel); if(limitError){showDecideError(limitError);return;}
+  const limitError=window.BasalUI.toolBudgetError(request, selectedModel); if(limitError){showDecideError(limitError);return;}
   request.model=selectedModel;
   const unsupported=[...new Set((Array.isArray(request.media)?request.media:[]).map(m=>m?.type))].filter(k=>['image','audio'].includes(k)&&!loadedMedia.includes(k));
   if(unsupported.length){showDecideError(t('{model} does not take {media}. Remove the media, or load a basal-omni model with "Load with media" and select it.',{model:shortName(selectedModel||t('This model')),media:mediaTitle(unsupported)}));return;}
@@ -2103,7 +2111,8 @@ function renderInference(s) {
 function renderLoadedRows(models) {
   const active=document.activeElement, focused=active?.closest('#loadedModels [data-unload],#loadedModels [data-restart]');
   const focusAction=focused?.hasAttribute('data-unload')?'unload':focused?'restart':null, focusId=focused?.dataset[focusAction]??null;
-  $('#loadedModels').innerHTML=models.length?models.map(m=>{
+  const rendered=document.createElement('div');
+  rendered.innerHTML=models.length?models.map(m=>{
     const stats=statsAvailable?statsData.models?.[m.id]:null, p=m.progress;
     const progress=p?`<div class="progress-wrap"><div class="progress"><span style="width:${p.total_bytes?Math.min(100,p.done_bytes/p.total_bytes*100):0}%"></span></div><small>${gb(p.done_bytes)} / ${gb(p.total_bytes)}</small></div>`:'';
     const optionLabels={prompt_format:t('Prompt format'),layout:t('Layout'),orders:t('Option orders'),vllm_preset:t('vLLM preset'),adapter:t('Adapter')}, variant=modelData.find(x=>x.id===m.id), chips=`${m.kind==='comparison'?comparisonBadge():m.kind==='cascade'?'<span class="badge">'+t('Cascade')+'</span>':''}${m.mode?`<span class="chip">${esc(m.mode)}</span>`:''}${variant?.community?`<span class="chip">${t('community')}</span>`:''}${(m.media||[]).map(x=>`<span class="chip media">${esc(x)}</span>`).join('')}${['prompt_format','layout','orders','vllm_preset','adapter'].filter(k=>m.entry?.[k]!=null).map(k=>`<span class="chip">${esc(optionLabels[k])} ${esc(m.entry[k])}</span>`).join('')}${uncalibrated(modelEntry(m.id))?`<span class="badge fit-tight">${t('uncalibrated')}</span>`:''}${m.restart_required?`<span class="badge fit-tight">${t('Restart to apply')}</span>`:''}`;
@@ -2113,6 +2122,12 @@ function renderLoadedRows(models) {
     const optionChips=Object.entries(m.options||{}).filter(([k])=>k!=='mode').map(([k,v])=>`<span class="chip" title="${t('load option')}">${esc(v===true?k:v===false?t('no {option}',{option:k}):`${k} ${Array.isArray(v)?v.join('–'):v}`)}</span>`).join('');
     return `<div class="model-row${m.kind==='comparison'?' comparison-model':''}"><div class="model-row-main"><span class="status-dot${m.state==='ready'?' ready':m.state==='error'?' error':''}${answering(m)?' active':''}"></span><span class="state-pill">${esc(t(m.state))}${answering(m)?` · ${esc(t("running"))}`:""}</span><strong>${esc(modelLabel(m))}</strong>${chips}${optionChips}${['comparison','cascade'].includes(m.kind)?'':`<button type="button" class="model-card-open" data-id="${esc(m.id)}" aria-label="${t('Model information')}">ⓘ</button>`}<span class="chip model-load">${esc(load)}</span></div><div class="muted model-row-meta">${m.kind==='comparison'?t('Reported server memory: {memory} (outside the basal budget)',{memory:m.reported_memory_bytes==null?t('Not reported'):gb(m.reported_memory_bytes)}):stats?t('{estimated} estimated → {resident} resident · {requests} · avg prob {prob}',{estimated:m.est_memory_bytes==null?t('unknown'):gb(m.est_memory_bytes),resident:m.rss_bytes==null?'—':gb(m.rss_bytes),requests:tp(stats.requests,'{n} request','{n} requests'),prob:pct(stats.avg_best_prob)}):t('{estimated} estimated → {resident} resident',{estimated:m.est_memory_bytes==null?t('unknown'):gb(m.est_memory_bytes),resident:m.rss_bytes==null?'—':gb(m.rss_bytes)})}</div>${progress}${warning}${m.error?`<div class="reason">${esc(m.error)}</div>`:''}<div class="model-row-actions">${actions}</div></div>`;
   }).join(''):`<div class="empty">${t('No model loaded · {link}',{link:`<a href="#manager/library">${t('Load a model')}</a>`})}</div>`;
+  const list=$('#loadedModels');
+  if(models.length)window.BasalUI.reconcile(list,model=>model.id,models,model=>rendered.children[models.indexOf(model)],(node,model)=>{
+    const next=rendered.children[models.indexOf(model)];
+    if(node.outerHTML!==next.outerHTML){node.className=next.className;node.innerHTML=next.innerHTML;}
+  });
+  else list.replaceChildren(...rendered.childNodes);
   $('#loadedModels').querySelectorAll('[data-restart]').forEach(b=>b.onclick=()=>act(()=>restartOne(b.dataset.restart)));
   if(focusAction){const replacement=[...$('#loadedModels').querySelectorAll(`[data-${focusAction}]`)].find(b=>b.dataset[focusAction]===focusId&&!b.disabled);if(replacement)replacement.focus();else{$('#loadedModels').tabIndex=-1;$('#loadedModels').focus();}}
   $('#loadedModels').querySelectorAll('[data-unload]').forEach(b=>b.onclick=()=>act(()=>unloadOne(b.dataset.unload)));
@@ -3037,7 +3052,7 @@ function inspectHandoff(request) {
   if(request.media)return {blocked:t('basal-viz reads text only; remove the media to inspect this request')};
   if(st.model!==request.model&&!(sv&&iv&&sv.family===iv.family&&sv.tier===iv.tier))
     return {blocked:t('the inspector runs {inspector}, this decision came from {model}: start the inspector with the bf16 weights of {weights}',{inspector:st.model,model:request.model,weights:sv?`${sv.family} ${sv.tier}`:request.model})};
-  const body=stripMcpMetadata(request), notes=[];
+  const body=window.BasalUI.stripMcpMetadata(request), notes=[];
   for(const key of ['model','think','think_text','early_exit','source_url'])delete body[key];
   const tasks=Object.entries(body.questions||{}).filter(([,q])=>TASK_TYPES.includes(q?.type)).map(([n])=>n);
   tasks.forEach(n=>delete body.questions[n]);
@@ -3165,3 +3180,11 @@ loadMemorySettings();
 loadPresets();refreshUpdates();
 initialLoading=true;updatePendingStatus();
  (async()=>{try{renderHardware(await api('/api/hardware'));}catch(e){$('#deviceName').textContent=t('Hardware unavailable: {message}',{message:e.message});}try{await Promise.all([loadSettings(),loadModels(),loadExamples(),refreshStatus(),loadServe()]);restorePlaygroundLanguageDraft();}finally{initialLoading=false;updatePendingStatus();}})();
+Object.assign(window.BasalUI, {api: (...args) => window.api(...args), esc, setChecked, confirmDialog, toast, $, gb, pct, num, shortName, modelEntry, modelLabel, t, ts, tp});
+Object.defineProperties(window.BasalUI, {
+  modelData: {get: () => modelData},
+  statusCache: {get: () => statusCache},
+  serveData: {get: () => serveData, set: value => { serveData = value; }},
+  hw: {get: () => hw},
+  examples: {get: () => examples},
+});

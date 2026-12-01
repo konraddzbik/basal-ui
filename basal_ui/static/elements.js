@@ -1,3 +1,5 @@
+(() => {
+  const {$, t, esc, setChecked} = window.BasalUI;
 function updateMediaEvidence() {
   const disabled=selectedMedia.length>0;
   document.querySelectorAll('.question').forEach(card=>{
@@ -144,3 +146,9 @@ function restoreElementMarks(records) {
 function syncElementIndices() {
   selectedMedia.forEach((item,index)=>{if(!item.elements)return;item.elements.image=index;const card=[...document.querySelectorAll('.question')].find(q=>$('.q-name',q).value===item.elements.question);if(card){card._elementOwner=index;card._elementItem=item;card.dataset.elementOwner=index;}});
 }
+  Object.assign(window, {
+    updateMediaEvidence, detachElementQuestion, removeElementQuestion, clearElementQuestions,
+    openElementsEditor, validElementGeometry, elementPresetData, restorePresetMediaFallback,
+    restoreElementMarks, syncElementIndices,
+  });
+})();

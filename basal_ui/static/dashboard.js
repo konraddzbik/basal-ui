@@ -1,5 +1,6 @@
 // The Studio dashboard renders server-owned counters. app.js owns fetching and its single poll cycle.
 (() => {
+  const {t, tp, shortName} = window.BasalUI;
   const root = document.getElementById('dashboard');
   const integer = new Intl.NumberFormat(LANG, {maximumFractionDigits:0});
   const decimal = new Intl.NumberFormat(LANG, {maximumSignificantDigits:3});

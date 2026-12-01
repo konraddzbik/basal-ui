@@ -2,6 +2,7 @@
 
 // Studio preferences share the real controls and save handlers; only appearance is browser-local.
 window.StudioShell = (() => {
+  const {t, esc, api, $, toast} = window.BasalUI;
   const categories = ['storage', 'defaults', 'appearance'];
   let category = 'storage';
   let railOpen = matchMedia('(min-width: 1100px)').matches;
@@ -51,7 +52,7 @@ window.StudioShell = (() => {
       const button = $('#saveDefaults'), error = $('#defaultsError');
       button.disabled = autoLoad.disabled = true;
       try {
-        serveData = await api('/api/serve', {method:'PUT', body:JSON.stringify({auto_load:autoLoad.checked})});
+        window.BasalUI.serveData = await api('/api/serve', {method:'PUT', body:JSON.stringify({auto_load:autoLoad.checked})});
         error.hidden = true;
         toast(t('Defaults saved'));
       } catch (reason) { error.textContent = reason.message; error.hidden = false; }

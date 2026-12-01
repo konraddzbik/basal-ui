@@ -81,6 +81,13 @@ After `make engine`, running `make install` restores the pinned Engine.
 - `basal_ui/static/{index.html,app.js,i18n.js}`: SPA shell, fetch/error helpers, translations.
 - `basal_ui/static/dashboard.js`: pure Dashboard renderer; `app.js` owns status/traffic fetching and the existing poll cycle. Keep one polling owner.
 - `basal_ui/static/backends.js`: Backend checks and add-on UI; consume `app:status` for add-on progress rather than creating another status timer. Shared downloaded-model loading and recommendation Backend selection live in `app.js`.
+
+### Frontend
+
+- `static/shared.js` creates `window.BasalUI` before the application scripts. `app.js` publishes shared helpers and read-only state accessors there; feature scripts should consume helpers/state through `BasalUI`, not implicit globals. Keep `RequestCode` and `updateDashboard` as explicit compatibility exports.
+- Use `BasalUI.reconcile(container, keyOf, items, renderNode, updateNode)` for keyed lists when updating existing nodes can preserve their child DOM, focus and disclosure state. Views whose renderers already preserve focus/state should keep their specialized update path rather than replacing it with a behavior-changing generic patch.
+- The shared helper is used by loaded-model rows and MCP tool rows; it moves keyed nodes with `insertBefore`, updating existing contents only when markup changed.
+- Dashboard keeps its richer keyed renderer, and Backends its shape-aware patcher, because both update stable child DOM and disclosures. Choice editor keeps its row-index focus restoration; Scheduled Batch defers list redraw while focus is inside the list and restores action focus after updates.
 - `pyproject.toml`: deps, extras (`mcp`, `e2e`), `dev` group, pytest/ruff/uv config (CPU-only torch index on Linux).
 - `.github/workflows/release-ci.yml`: Engine/OS/Python matrix after merges to `stage` and `main`. Read its `ci-ok` result before promoting or tagging. See `CONTRIBUTING.md` for release and publishing steps. Pin Actions by commit SHA. Dependabot updates the pins.
 - Branches: feature PRs target `dev`. Promote via `dev` → `stage` → `main`. Return release-candidate fixes via `stage` → `dev`.

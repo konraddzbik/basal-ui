@@ -1,6 +1,7 @@
 'use strict';
 
 (() => {
+  const {t, esc, pct, ts, tp, api, $, toast, modelEntry, modelLabel} = window.BasalUI;
   const entryFacts = (entry, answer) => {
     if (entry?.kind === 'comparison') return `<p>${t('Comparison confidence is not calibrated')}</p>`;
     const facts = [];
@@ -132,15 +133,16 @@
     try {
       const jsonMode = $('#editJsonToggle').checked;
       base = jsonMode ? JSON.parse($('#requestJson').value) : buildRequest();
-      if (!base || typeof base !== 'object' || Array.isArray(base)) throw new Error(t('The request must be a JSON object.'));
+      const objectError = window.BasalUI.requestObjectError(base, t('The request must be a JSON object.'));
+      if (objectError) throw objectError;
       if (!jsonMode) {
-        const invalid = [...document.querySelectorAll('.question')].filter(card => card._error);
-        if (invalid.length) throw new Error(invalid.map(card => `${$('.q-name', card).value || t('question')}: ${card._error}`).join('\n'));
+        const cardError = window.BasalUI.requestCardErrors(document.querySelectorAll('.question'), t('question'));
+        if (cardError) throw cardError;
       }
     } catch (error) { setError(error.message); return; }
     const [first, second] = [...document.querySelectorAll('#decisionCompare .dt-model')].map(select => select.value), models = [first, second].map(modelById);
     if (!models[0] || !models[1] || first === second) { setError(t('Choose two different ready models.')); return; }
-    const limitError = toolBudgetError(base, first) || toolBudgetError(base, second); if (limitError) { setError(limitError); return; }
+    const limitError = window.BasalUI.toolBudgetError(base, first) || window.BasalUI.toolBudgetError(base, second); if (limitError) { setError(limitError); return; }
     const mediaTypes = [...new Set(requestMedia(base).map(media => media?.type).filter(type => type === 'image' || type === 'audio'))];
     const unsupported = models.filter(model => model.kind !== 'comparison').map(model => ({id: model.id, types: mediaTypes.filter(type => !(model.media || []).includes(type))})).filter(item => item.types.length);
     if (unsupported.length) {
@@ -150,7 +152,7 @@
     const evidenceQuestions = requestMedia(base).length ? Object.entries(base.questions || {}).filter(([, q]) => q?.evidence).map(([name]) => name) : [];
     if (evidenceQuestions.length) { setError(t('Evidence spans are read from state text and cannot be used with media: {questions}.', {questions: evidenceQuestions.join(', ')})); return; }
     let snapshot;
-    try { snapshot = stripMcpMetadata(base); } catch (error) { setError(error.message); return; }
+    try { snapshot = window.BasalUI.stripMcpMetadata(base); } catch (error) { setError(error.message); return; }
     delete snapshot.model;
     const mediaSnapshot = requestMedia(snapshot).map(media => {
       const item = selectedMedia.find(current => current.data === media?.data);
