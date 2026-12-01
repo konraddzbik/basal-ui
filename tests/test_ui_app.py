@@ -1133,8 +1133,15 @@ def test_logs_route_lists_sources_and_reads_incrementally(tmp_path, instant_star
 def test_mutation_origin_requires_matching_scheme_host_and_port(tmp_path):
     app, _ = app_for(tmp_path, [])
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        accepted = client.post("/api/download", json={"id": "missing"}, headers={"Origin": "http://localhost"})
-        assert accepted.status_code == 400
+        assert client.post("/api/download", json={"id": "missing"}).status_code == 400
+        assert (
+            client.post("/api/download", json={"id": "missing"}, headers={"Origin": "http://localhost"}).status_code
+            == 400
+        )
+        assert (
+            client.post("/api/download", json={"id": "missing"}, headers={"Origin": "http://localhost:80"}).status_code
+            == 400
+        )
         assert (
             client.post(
                 "/api/download", json={"id": "missing"}, headers={"Origin": "http://localhost:12345"}
@@ -1142,9 +1149,44 @@ def test_mutation_origin_requires_matching_scheme_host_and_port(tmp_path):
             == 403
         )
         assert (
+            client.post("/api/download", json={"id": "missing"}, headers={"Origin": "http://localhost:0"}).status_code
+            == 403
+        )
+        assert (
             client.post("/api/download", json={"id": "missing"}, headers={"Origin": "https://localhost"}).status_code
             == 403
         )
+
+
+@pytest.mark.parametrize("origin", ["http://localhost?", "http://localhost#"])
+def test_mutation_origin_rejects_empty_query_and_fragment(tmp_path, origin):
+    app, _ = app_for(tmp_path, [])
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.post("/api/download", json={"id": "missing"}, headers={"Origin": origin})
+    assert response.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [("Origin", "http://evil.example"), ("Origin", "http://localhost")],
+        [("Origin", "http://localhost"), ("Origin", "http://evil.example")],
+        [("Origin", "")],
+    ],
+)
+def test_mutation_origin_rejects_duplicate_and_empty_headers(tmp_path, headers):
+    app, _ = app_for(tmp_path, [])
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.post("/api/download", json={"id": "missing"}, headers=headers)
+    assert response.status_code == 403
+
+
+@pytest.mark.parametrize("allowed_hosts", [("::1",), ("*",)])
+def test_ipv6_loopback_host_is_allowed_explicitly_and_by_wildcard(tmp_path, allowed_hosts):
+    app, _ = app_for(tmp_path, [], allowed_hosts=allowed_hosts)
+    with TestClient(app, base_url="http://[::1]:7860") as client:
+        assert client.get("/api/status").status_code == 200
+        assert client.post("/api/unload", headers={"Origin": "http://[::1]:7860"}).status_code == 200
 
 
 def test_wildcard_hosts_keep_same_origin_csrf_protection(tmp_path):

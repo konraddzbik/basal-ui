@@ -399,7 +399,7 @@ async function loadSettings() {
 }
 async function refreshUpdates() {
   try {
-    const d=await api('/api/updates');
+    const d=await api('/api/updates'),parts=[];
     const releaseUrl=d.newer?externalUrl(d.url):null;
     if(d.newer)parts.push(`<div class="card"><button type="button" data-dismiss-update aria-label="${t('Dismiss')}">×</button><strong>${t('basal-ui {latest} is available — you have {installed}',{latest:esc(d.latest),installed:esc(d.installed)})}</strong> ${releaseUrl?`<a href="${esc(releaseUrl)}" target="_blank" rel="noopener">${t('Release notes')}</a>`:''}</div>`);
     const engine=d.engine||{},engineUrl=engine.newer?externalUrl(engine.url):null;

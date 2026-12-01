@@ -221,15 +221,33 @@ def test_untrusted_markup_and_link_schemes_stay_inert(options_page):
 
     page.locator("#modelCardDialog").evaluate("(dialog) => dialog.close()")
     page.evaluate("showView('overview', true)")
-    page.route(
-        "**/api/updates**",
-        lambda route: route.fulfill(
-            json={"newer": True, "latest": "1", "installed": "0", "url": "javascript:alert(1)"}
-        ),
-    )
+    updates = {
+        "newer": True,
+        "latest": "1",
+        "installed": "0",
+        "url": "javascript:alert(1)",
+        "engine": {
+            "newer": True,
+            "latest_supported": True,
+            "latest": "2.8.1",
+            "version": "2.8.0",
+            "url": "javascript:alert(1)",
+        },
+    }
+    page.route("**/api/updates**", lambda route: route.fulfill(json=updates))
     page.evaluate("refreshUpdates()")
-    assert page.evaluate("externalUrl('javascript:alert(1)')") is None
-    assert page.evaluate("externalUrl('https://models.example/release')") == "https://models.example/release"
+    cards = page.locator("#updatesBanner .card")
+    sync_api.expect(cards).to_have_count(2)
+    assert cards.nth(0).locator("a").count() == 0
+    assert cards.nth(1).locator("a").count() == 0
+    updates["url"] = "https://ui.example/release"
+    updates["engine"]["url"] = "https://engine.example/release"
+    page.evaluate("refreshUpdates()")
+    sync_api.expect(page.locator("#updatesBanner .card a")).to_have_count(2)
+    assert page.locator("#updatesBanner .card a").evaluate_all("nodes => nodes.map(node => node.href)") == [
+        "https://ui.example/release",
+        "https://engine.example/release",
+    ]
 
     page.evaluate(
         """() => renderResults(

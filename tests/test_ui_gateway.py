@@ -135,6 +135,26 @@ def test_gateway_checks_host_before_auth_and_key_usage(fleet):
         assert client.get("/v1/keys").status_code == 200
 
 
+def test_gateway_checks_host_before_required_api_key(fleet, tmp_path):
+    keys_file = tmp_path / "keys.json"
+    keys_file.write_text('{"keys": []}')
+    app = build_app(fleet, fleet.stats, ApiKeys(keys_file))
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        invalid_host = client.get("/v1/keys", headers={"Host": "evil.example"})
+        missing_key = client.get("/v1/keys")
+    assert invalid_host.status_code == 400
+    assert "Invalid host header" in invalid_host.text
+    assert missing_key.status_code == 401
+    assert missing_key.json()["code"] == "UNAUTHORIZED"
+
+
+@pytest.mark.parametrize("host", ["::1", "::"])
+def test_gateway_accepts_ipv6_loopback_with_explicit_or_wildcard_host(fleet, host):
+    app = build_app(fleet, fleet.stats, host=host)
+    with TestClient(app, base_url="http://[::1]:7860") as client:
+        assert client.get("/health").status_code == 200
+
+
 def test_gateway_rejects_duplicate_origin_headers(fleet):
     app = build_app(fleet, fleet.stats, cors_origins=["https://app.example"])
     with TestClient(app, base_url="http://127.0.0.1") as client:
@@ -156,6 +176,15 @@ def test_gateway_rejects_duplicate_origin_headers(fleet):
             ],
         )
         assert preflight.status_code == 403 and preflight.json()["code"] == "ORIGIN_REFUSED"
+        foreign_preflight = client.options(
+            "/v1/models",
+            headers=[
+                ("Origin", "https://foreign.example"),
+                ("Access-Control-Request-Method", "GET"),
+            ],
+        )
+        assert foreign_preflight.status_code == 400
+        assert "access-control-allow-origin" not in foreign_preflight.headers
 
 
 def test_forwarding_counts_and_records_api_decisions(fleet):

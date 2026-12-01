@@ -101,9 +101,21 @@ def ui_version():
         return "0"
 
 
+def _trusted_host_allowlist(allowed_hosts):
+    """Convert literal IPv6 hosts to the bracketed authorities TrustedHostMiddleware compares."""
+    hosts = []
+    for host in allowed_hosts:
+        try:
+            is_ipv6 = ipaddress.ip_address(host).version == 6
+        except ValueError:
+            is_ipv6 = False
+        hosts.append(f"[{host}]" if is_ipv6 else host)
+    return hosts
+
+
 def host_middleware(app, allowed_hosts):
     """Apply basal-ui's Host-header allowlist to an ASGI app."""
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(allowed_hosts))
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=_trusted_host_allowlist(allowed_hosts))
     return app
 
 
@@ -385,32 +397,42 @@ def create_app(
 
     @app.middleware("http")
     async def refuse_cross_origin(request: Request, call_next):
-        origin = request.headers.get("origin")
-        if request.method in ("POST", "PUT", "PATCH", "DELETE") and origin:
+        origins = [value for name, value in request.scope.get("headers", ()) if name.lower() == b"origin"]
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") and origins:
             wildcard = "*" in allowed_hosts
-            try:
-                parsed = urlsplit(origin)
-                origin_host = parsed.hostname
-                origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
-                request_port = request.url.port or (443 if request.url.scheme == "https" else 80)
-                request_host = request.url.hostname
-            except ValueError:
-                parsed, origin_host = None, None
-                origin_port = request_port = None
-                request_host = None
-            allowed_origin_hosts = {host.lower() for host in allowed_hosts} if not wildcard else set()
-            if (
-                origin_host is None
-                or (wildcard and (request_host is None or origin_host.lower() != request_host.lower()))
-                or (not wildcard and origin_host.lower() not in allowed_origin_hosts)
-                or parsed.scheme != request.url.scheme
-                or parsed.path
-                or parsed.query
-                or parsed.fragment
-                or parsed.username is not None
-                or parsed.password is not None
-                or origin_port != request_port
-            ):
+            refused = len(origins) != 1 or not origins[0]
+            if not refused:
+                origin = origins[0].decode("latin1")
+                try:
+                    parsed = urlsplit(origin)
+                    origin_host = parsed.hostname
+                    origin_port = parsed.port
+                    request_port = request.url.port
+                    request_host = request.url.hostname
+                except ValueError:
+                    parsed, origin_host = None, None
+                    origin_port = request_port = None
+                    request_host = None
+                if parsed is not None:
+                    origin_port = origin_port if origin_port is not None else (443 if parsed.scheme == "https" else 80)
+                    request_port = (
+                        request_port if request_port is not None else (443 if request.url.scheme == "https" else 80)
+                    )
+                    authority = origin.partition("://")[2]
+                    refused = (
+                        origin_host is None
+                        or not parsed.netloc
+                        or any(char in authority for char in "/?#")
+                        or (wildcard and (request_host is None or origin_host.lower() != request_host.lower()))
+                        or (not wildcard and origin_host.lower() not in {host.lower() for host in allowed_hosts})
+                        or parsed.scheme != request.url.scheme
+                        or parsed.username is not None
+                        or parsed.password is not None
+                        or origin_port != request_port
+                    )
+                else:
+                    refused = True
+            if refused:
                 return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
         return await call_next(request)
 

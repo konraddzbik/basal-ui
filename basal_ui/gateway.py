@@ -85,6 +85,7 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
     from starlette.responses import JSONResponse, Response
     from starlette.routing import Route
 
+    from .app import _trusted_host_allowlist
     from .auth import protect, request_ids
     from .compat import openai_error
 
@@ -305,7 +306,9 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
         ],
         lifespan=lifespan,
     )
-    return request_ids(TrustedHostMiddleware(protect(app, keys, cors_origins), allowed_hosts=list(allowed_hosts)))
+    return request_ids(
+        TrustedHostMiddleware(protect(app, keys, cors_origins), allowed_hosts=_trusted_host_allowlist(allowed_hosts))
+    )
 
 
 class Gateway:

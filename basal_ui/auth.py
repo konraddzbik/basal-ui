@@ -135,13 +135,22 @@ def protect(app, keys, cors_origins=()):
 
     async def origin_guard(scope, receive, send):
         if scope["type"] == "http":
-            origins = [value.decode("latin1") for name, value in scope.get("headers", ()) if name.lower() == b"origin"]
+            headers = scope.get("headers", ())
+            origins = [value for name, value in headers if name.lower() == b"origin"]
+            origin = origins[0].decode("latin1") if len(origins) == 1 else None
+            multiple_or_empty = len(origins) > 1 or (len(origins) == 1 and not origins[0])
+            preflight = scope["method"] == "OPTIONS" and any(
+                name.lower() == b"access-control-request-method" for name, _ in headers
+            )
             open_health = scope["path"] == "/health" and scope["method"] == "GET"
-            if len(origins) > 1 or (
-                origins
+            refused = multiple_or_empty or (
+                origin is not None
                 and not open_health
-                and (not origins[0] or (origins[0] not in allowed_origins and "*" not in allowed_origins))
-            ):
+                and not (preflight and cors_origins)
+                and origin not in allowed_origins
+                and "*" not in allowed_origins
+            )
+            if refused:
                 path = scope["path"]
                 message = "browser origin not allowed; add it to the API server's CORS origins"
                 if path in ("/v1/decisions", "/decisions"):

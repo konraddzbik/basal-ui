@@ -105,6 +105,7 @@ def test_cors_preflight_only_allowed_origin(tmp_path):
     request_id = client.options("/data", headers={**headers, "Access-Control-Request-Headers": "X-Request-Id"})
     assert "x-request-id" in request_id.headers["access-control-allow-headers"].lower()
     response = client.options("/data", headers={**headers, "Origin": "https://other.example"})
+    assert response.status_code == 400
     assert "access-control-allow-origin" not in response.headers
 
 
