@@ -337,7 +337,7 @@ class AddonManager:
             raise RuntimeError("The app is shutting down")
         if getattr(fleet, "engine_addon_installing", False):
             raise RuntimeError("An Engine add-on installation is already running")
-        blockers = fleet.maintenance_blockers(include_comparison=False, include_transient=True)
+        blockers = fleet.maintenance_blockers(include_transient=True)
         if any(value for name, value in blockers.items() if name != "jobs"):
             raise RuntimeError(
                 "Unload all models and wait for active requests, jobs, and downloads before installing an Engine add-on"

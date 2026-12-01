@@ -393,6 +393,15 @@ def test_comparison_runner_does_not_block_addon_install(monkeypatch):
     assert job.state()["phase"] == "done"
 
 
+def test_comparison_runner_does_not_block_directory_maintenance():
+    """A Comparison model owns no local process, so it never kept models-directory maintenance waiting."""
+    subject = manager()
+    subject.fleet.runners["comparison:remote/model"] = ComparisonRunner(
+        {"id": "remote", "base_url": "http://127.0.0.1:1"}, {"id": "model"}, None
+    )
+    assert subject.fleet.while_idle(lambda: "changed") == "changed"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX-only")
 def test_fake_installer_pid_never_reaches_real_group_signals(monkeypatch):
     monkeypatch.setattr(addons, "_installed_constraints", lambda: "")

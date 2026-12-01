@@ -1799,16 +1799,13 @@ class Fleet:
                 for r in [*self.runners.values(), *self.temporary.values()]
             )
 
-    def maintenance_blockers(self, *, include_comparison=True, include_transient=False):
-        """Return active maintenance blockers while the caller holds ``Fleet.lock``.
-
-        ``include_comparison=False`` is the add-on-install policy: external Comparison models do not own a local
-        process. ``include_transient=True`` adds stopping, retiring, active requests and leases, which add-on installs
-        reject but model-directory maintenance historically allows.
-        """
-        runners = self.runners.values()
+    def maintenance_blockers(self, *, include_transient=False):
+        """The maintenance blockers while the caller holds ``Fleet.lock``: local runners, job children, downloads,
+        reservations and running jobs. Comparison runners (external Decision servers without a local process) never
+        block, as before. ``include_transient=True`` adds stopping, retiring, active requests and leases, which add-on
+        installs reject but model-directory maintenance allows."""
         blockers = {
-            "runners": any(include_comparison or not isinstance(runner, ComparisonRunner) for runner in runners),
+            "runners": any(not isinstance(runner, ComparisonRunner) for runner in self.runners.values()),
             "temporary": bool(self.temporary),
             "downloads": self.downloads.any_alive(),
             "reserved": bool(self.reserved),
