@@ -377,7 +377,8 @@ def create_app(
         try:
             return anyio.from_thread.run(mcp_importer.run, body, request)
         except FetchError as exc:
-            return JSONResponse(status_code=exc.status, content={"detail": str(exc), "code": exc.code})
+            code = f"mcp_{exc.code}" if exc.code.startswith("fetch_") else exc.code
+            return JSONResponse(status_code=exc.status, content={"detail": str(exc), "code": code})
 
     @app.post("/api/tools/shortlist")
     def shortlist_tools(body: dict = Body(...)):
@@ -1411,7 +1412,8 @@ def create_app(
         try:
             result = anyio.from_thread.run(preset_fetch_manager.run, body.get("url"), request)
         except FetchError as exc:
-            return JSONResponse({"detail": str(exc), "code": exc.code}, status_code=exc.status)
+            code = f"preset_{exc.code}" if exc.code.startswith("fetch_") else exc.code
+            return JSONResponse({"detail": str(exc), "code": code}, status_code=exc.status)
         pack = result["state"]
         if (
             not isinstance(pack, dict)

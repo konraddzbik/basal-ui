@@ -34,10 +34,10 @@ window.RequestCode = (() => {
   function decisions(body) {
     const extra = Object.keys(body).filter(key => !['model','state','questions','media','detail'].includes(key));
     if (extra.length) refuse(extra);
-    if (typeof body.state !== 'string') refuse(['state (structured)']);
-    if (body.detail && body.detail !== 'default') refuse(['detail']);
+    if (typeof body.state !== 'string') refuse([`state (${t('structured')})`]);
+    if (body.detail && body.detail !== 'default') refuse([`detail (${t('other than default')})`]);
     const media = body.media || [];
-    if (!Array.isArray(media) || media.some(item => item?.type !== 'image')) refuse(['media (audio or invalid)']);
+    if (!Array.isArray(media) || media.some(item => item?.type !== 'image')) refuse([`media (${t('audio or invalid')})`]);
     const questions = Object.entries(body.questions || {}).map(([name,q]) => {
       const type = q.type || 'choice';
       if (!['choice','noul','score'].includes(type)) refuse([`${name}: ${type}`]);
