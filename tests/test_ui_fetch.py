@@ -665,4 +665,4 @@ def test_preset_import_route_returns_typed_error_for_missing_worker_state(tmp_pa
     with TestClient(app, base_url="http://127.0.0.1") as client:
         response = client.post("/api/presets/import-url", json={"url": "https://example.com/presets.json"})
     assert response.status_code == 502
-    assert response.json()["code"] == "fetch_failed"
+    assert response.json()["code"] == "preset_fetch_failed"  # #191: Preset imports carry their own code family
