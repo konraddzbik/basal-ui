@@ -1341,6 +1341,21 @@ def test_api_serve_routes_validate_settings_and_hide_secrets(tmp_path, monkeypat
     assert not key_file.exists()  # basal-ui removes its own key file when it exits
 
 
+def test_key_routes_work_with_an_injected_gateway_without_owner_attribute(tmp_path):
+    class GatewayStub:
+        def start(self):
+            return None
+
+        def stop(self):
+            return True
+
+    app, _ = app_for(tmp_path, [], gateway=GatewayStub())
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        created = client.post("/api/serve/keys", json={"name": "desk"})
+        assert created.status_code == 201
+        assert client.delete("/api/serve/keys/desk").status_code == 200
+
+
 def test_restart_requires_a_loaded_model_and_keeps_media(tmp_path, monkeypatch):
     starts = []
     monkeypatch.setattr(Runner, "_start", lambda self, assessment, gen, media=False, *_: starts.append(media))

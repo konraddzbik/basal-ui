@@ -314,12 +314,15 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
 class Gateway:
     """Runs build_app with uvicorn in a daemon thread on the configured host and port while serving is enabled."""
 
-    def __init__(self, fleet, settings_mod, stats):
+    def __init__(self, fleet, settings_mod, stats, key_file_owner=None):
         self.fleet, self.settings_mod, self.stats = fleet, settings_mod, stats
         self.lock = threading.RLock()
         self.server = self.thread = self.snapshot = self.keys = None
         self.error = None
-        self.key_file_owner = settings_mod.KeyFileOwner()
+        if key_file_owner is None:
+            owner_factory = getattr(settings_mod, "key_file_owner", None)
+            key_file_owner = owner_factory() if callable(owner_factory) else None
+        self.key_file_owner = key_file_owner
 
     def start(self):
         import uvicorn
@@ -362,7 +365,10 @@ class Gateway:
                     return self.status()
             keys = None
             if config["require_key"]:
-                keys = ApiKeys(self.settings_mod.keys_file(self.fleet.internal_sha256(), owner=self.key_file_owner))
+                if self.key_file_owner is None:
+                    keys = ApiKeys(self.settings_mod.keys_file(self.fleet.internal_sha256()))
+                else:
+                    keys = ApiKeys(self.settings_mod.keys_file(self.fleet.internal_sha256(), owner=self.key_file_owner))
             app = build_app(self.fleet, self.stats, keys, config["cors_origins"], config["mcp"], host)
             server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
             thread = threading.Thread(target=server.run, name="basal-ui-gateway", daemon=True)
