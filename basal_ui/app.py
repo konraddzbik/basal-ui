@@ -341,6 +341,11 @@ def create_app(
         await asyncio.to_thread(settings_mod.remove_keys_file)
 
     app = host_middleware(FastAPI(title="basal-ui", lifespan=lifespan), allowed_hosts)
+
+    @app.exception_handler(AttachedCalibrationMetadataError)
+    async def attached_calibration_metadata_error(_request: Request, exc: AttachedCalibrationMetadataError):
+        return JSONResponse({"detail": str(exc), "code": "attached_calibration_metadata"}, status_code=400)
+
     app.state.addons = addon_manager
     app.state.finetune = finetune_manager
 
@@ -405,7 +410,15 @@ def create_app(
 
     if STATIC.is_dir():
         app.mount("/static", StaticFiles(directory=STATIC), name="static")
-    app.mount("/viz", inspect_app(inspector.explainer, examples))  # basal-viz for the Inspect view
+    app.mount(
+        "/viz",
+        inspect_app(
+            inspector.explainer,
+            examples,
+            acquire_explainer=inspector.acquire_explainer,
+            release_explainer=inspector.release_explainer,
+        ),
+    )  # basal-viz for the Inspect view
 
     @app.middleware("http")
     async def refuse_cross_origin(request: Request, call_next):
@@ -913,6 +926,8 @@ def create_app(
             assessment, options = prepare(
                 variant, current.get("media_requested", False), current.get("options") if options is None else options
             )
+        except AttachedCalibrationMetadataError:
+            raise
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         try:
@@ -1669,8 +1684,8 @@ def create_app(
                 if media and options.get("mode") not in (None, "eager", "vllm"):
                     options = {k: v for k, v in options.items() if k != "mode"}
             assessment, options = prepare(variant, media, options)
-        except AttachedCalibrationMetadataError as exc:
-            return JSONResponse({"detail": str(exc), "code": "attached_calibration_metadata"}, status_code=400)
+        except AttachedCalibrationMetadataError:
+            raise
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         try:
@@ -2268,6 +2283,8 @@ def create_app(
         else:
             try:
                 assessment, options = prepare(variant, False, selected_options)
+            except AttachedCalibrationMetadataError:
+                raise
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
         if from_rows:
@@ -2569,7 +2586,11 @@ def create_app(
             reservation = f"inspect:{inspect_generation}"
             previous = active_inspect_reservation
             needed = assessment.est_memory_bytes
-            fleet.reserve(reservation, needed, replacing=previous)
+            try:
+                fleet.reserve(reservation, needed, replacing=previous)
+            except RuntimeError as exc:
+                fleet.release(reservation)
+                raise HTTPException(409, str(exc)) from exc
 
             def start(accepted_job):
                 nonlocal active_inspect_reservation
@@ -2579,7 +2600,7 @@ def create_app(
                     if abort.is_set():
                         accepted_job.request_cancel("inspection replacement failed")
                     accepted_job.check()
-                    inspector.start(
+                    result = inspector.start(
                         accepted_job,
                         variant,
                         local_dir,
@@ -2589,6 +2610,7 @@ def create_app(
                         on_exit=lambda: fleet.release(reservation),
                     )
                     started = True
+                    return result
                 finally:
                     if not started:
                         with fleet.lock:
@@ -2599,12 +2621,15 @@ def create_app(
             try:
                 accepted = fleet.jobs.start("inspect", variant.id, variant.id, start)
                 accepted_job = fleet.jobs.get("inspect")
+            except RuntimeError as exc:
+                fleet.release(reservation)
+                raise HTTPException(409, str(exc)) from exc
             except BaseException:
                 fleet.release(reservation)
                 raise
         try:
-            inspector.stop()
-            inspector.worker_done.wait()
+            if not inspector.stop():
+                raise RuntimeError("inspection requests are still draining")
         except BaseException as exc:
             abort.set()
             accepted_job.request_cancel("inspection replacement failed")

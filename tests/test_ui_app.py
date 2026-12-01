@@ -277,6 +277,21 @@ def test_inspection_rejects_boolean_orders(tmp_path, monkeypatch):
         fleet.shutdown()
 
 
+@pytest.mark.parametrize("mode", [[], {}])
+def test_inspection_rejects_non_string_saved_mode(tmp_path, monkeypatch, mode):
+    monkeypatch.setattr(catalog, "is_downloaded", lambda *args, **kwargs: tmp_path)
+    monkeypatch.setattr(settings, "load_options", lambda _model_id: {"mode": mode})
+    app, fleet = app_for(tmp_path, [MINI])
+
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            response = client.post("/api/inspect", json={"id": MINI.id})
+        assert response.status_code == 400
+        assert "load option mode" in response.json()["detail"]
+    finally:
+        fleet.shutdown()
+
+
 def test_calibration_rejects_invalid_tilde_username_as_bad_request(tmp_path, monkeypatch):
     from pathlib import Path
 
@@ -2426,7 +2441,12 @@ def test_attached_calibration_selection_requires_matching_fitted_model(tmp_path,
     selected = directory / "candidate.json"
     selected.write_text(json.dumps({"fitted_on": {"model": "other"}, "thresholds": {}}))
     monkeypatch.setattr(engine, "feature", lambda name: name == "attach")
-    app, _ = app_for(tmp_path, [MINI])
+    app, fleet = app_for(tmp_path, [MINI])
+    runner = fleet._runner(fleet.logs["basal-ui"])
+    runner.model, runner.model_repo, runner.state, runner.mode = model, "Qwen/Qwen3-4B", "ready", "eager"
+    runner.loaded_path, runner.options = str(out), {}
+    runner.models_entry = {"name": model}
+    fleet.runners[model] = runner
     with TestClient(app, base_url="http://127.0.0.1") as client:
         assert client.post("/api/calibrations/select", json={"id": model, "file": str(selected)}).status_code == 400
         assert settings.calibration_selection().get(model) is None
@@ -2444,6 +2464,7 @@ def test_attached_calibration_selection_requires_matching_fitted_model(tmp_path,
             for path, payload in (
                 ("/api/calibrations/select", {"id": model, "file": str(selected)}),
                 ("/api/load", {"id": model}),
+                ("/api/restart", {"id": model}),
             ):
                 refused = client.post(path, json=payload)
                 assert refused.status_code == 400
