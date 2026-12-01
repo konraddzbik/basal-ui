@@ -214,6 +214,7 @@ class Job:
         self.cancel_reason = None
         self.lock = threading.Lock()
         self.thread = None
+        self.thread_started = threading.Event()
 
     def progress(self, phase, done=0, total=0):
         with self.lock:
@@ -278,15 +279,9 @@ class Jobs:
             self.start_guard(kind, target)
         if self.model_guard is not None:
             self.model_guard(kind, model)
-        with self.lock:
-            current = self.jobs.get(kind)
-            if current is not None and current.running:
-                raise RuntimeError(f"a {kind} job is already running")
-            log = LogBuffer()
-            self.logs[f"job:{kind}"] = log
-            job = self.jobs[kind] = Job(kind, model, label, log)
 
         def run():
+            job.thread_started.set()
             try:
                 result = target(job, *args)
                 job.finish(
@@ -300,8 +295,7 @@ class Jobs:
             except Cancelled:
                 job.finish("cancelled")
                 self.event("info", f"{kind} cancelled: {label}")
-            except (Exception, SystemExit) as exc:  # noqa: BLE001 — shown in the UI and the job's log (basal's
-                # engines and CLIs refuse with SystemExit)
+            except (Exception, SystemExit) as exc:  # noqa: BLE001 — engines and CLIs may refuse with SystemExit
                 message = str(exc)
                 if isinstance(exc, httpx.HTTPStatusError):
                     response = exc.response
@@ -312,8 +306,16 @@ class Jobs:
                 job.finish("error", error=message)
                 self.event("error", f"{kind} failed: {label}: {exc}")
 
+        with self.lock:
+            current = self.jobs.get(kind)
+            if current is not None and current.running:
+                raise RuntimeError(f"a {kind} job is already running")
+            log = LogBuffer()
+            self.logs[f"job:{kind}"] = log
+            job = self.jobs[kind] = Job(kind, model, label, log)
+            job.thread = threading.Thread(target=run, name=f"basal-ui-{kind}", daemon=True)
+
         self.event("info", f"{kind} started: {label}")
-        job.thread = threading.Thread(target=run, name=f"basal-ui-{kind}", daemon=True)
         job.thread.start()
         return job.state()
 
@@ -341,7 +343,8 @@ class Jobs:
             jobs = list(self.jobs.values())
         left = []
         for job in jobs:
-            if job.thread is None:
+            if not job.thread_started.wait(max(0.0, deadline - time.monotonic())):
+                left.append(job.kind)
                 continue
             job.thread.join(max(0.0, deadline - time.monotonic()))
             if job.thread.is_alive():
