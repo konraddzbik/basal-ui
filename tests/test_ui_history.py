@@ -986,3 +986,54 @@ def test_audio_history_overflow_does_not_ignore_invalid_cleanup_journal(tmp_path
     assert path.read_text() == raw
     assert journal.read_text() == "invalid"
     assert list(path.with_name(path.name + ".audio").iterdir()) == []
+
+
+def test_strip_media_handles_six_hundred_nested_metadata_objects():
+    request = {"state": "deep"}
+    for _ in range(600):
+        request = {"metadata": request}
+
+    stripped = history_media.strip_media(request)
+    for _ in range(600):
+        stripped = stripped["metadata"]
+    assert stripped == {"state": "deep"}
+
+
+def test_audio_paths_keep_legacy_decision_contexts_and_order():
+    direct = {
+        "input": [
+            {"type": "input_audio", "data": "direct-data", "audio_url": "direct-url", "content": "direct-content"},
+            {
+                "type": "input_image",
+                "image_url": {"nested": {"type": "input_audio", "data": "nested-audio"}},
+            },
+        ]
+    }
+
+    assert list(history_media.audio_paths(direct)) == [
+        (("input", 0, "data"), "direct-data"),
+        (("input", 0, "audio_url"), "direct-url"),
+        (("input", 0, "content"), "direct-content"),
+        (("input", 1, "image_url", "nested", "data"), "nested-audio"),
+    ]
+
+    stripped = history_media.strip_media(direct)
+    assert stripped["input"][1]["image_url"]["nested"]["data"] == "nested-audio"
+
+
+def test_bare_audio_alias_is_redacted_but_not_retained(tmp_path, monkeypatch):
+    from basal_ui import history_audio, settings
+
+    if not history_audio.supported():
+        pytest.skip("History audio retention is unavailable on this platform")
+    settings.set_keep_history_audio(True)
+    body = {"audio": "clip"}
+    row = make_record("m", "api", body, 200, {}, 1)
+    assert row["request"]["audio"] == "<4 bytes>"
+    assert list(history_media.audio_paths(body)) == []
+
+    history = History(tmp_path / "history.jsonl")
+    history.append(row, body=body, keep_audio=True)
+
+    assert "_audio" not in row
+    assert not history.path.with_name(history.path.name + ".audio").exists()
