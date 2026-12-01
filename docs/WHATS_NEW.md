@@ -102,6 +102,8 @@ This release adds model orchestration, scheduled inference, and new ways to buil
   inputs and outputs, and keep Attached models removable after changing the models directory.
 - Keep status snapshots coherent across model unloads, return Cascade error codes at the API top level, and reject
   unsupported text codecs at the Fetch boundary.
+- Keep shutdown responsive while draining workers, delete Attached model files outside the Fleet lock, and return clear
+  client errors for stale Saved load settings and invalid route inputs.
 - Enforce the microphone recording size limit while chunks arrive, before buffering and decoding the full recording.
 - Group the API server's MCP setting with dependency availability, the `/mcp` endpoint and a copy-ready client snippet;
   explain how to install the optional extra when it is missing. [API server](USAGE.md#api-server)
@@ -194,7 +196,9 @@ recorded separately; stable versioning does not certify untested hardware or mod
   shutdown cancels jobs, ends their private children and waits up to 30 s for them, while leaving the event loop free
   to finish inspection workers; a process-group member that ignores SIGTERM is killed; a full disk no longer fails an
   answered decision (it is logged instead); resetting statistics discards older unflushed counts from other instances
-  without losing Decisions recorded after the reset; invalid settings JSON is never overwritten.
+  without losing Decisions recorded after the reset; invalid settings JSON is never overwritten. Attached-model download
+  cancellation is prompt; malformed route inputs return 400, job reservations hand off atomically, and add-on maintenance
+  blocks conflicting model actions.
 - **State and UI correctness:** revoked API keys stop working even when the settings filename contains glob characters;
   History preserves structured context during media redaction and preserves its live records when clearing fails;
   delayed calibration responses cannot replace another model's controls or apply its selection to the wrong model.

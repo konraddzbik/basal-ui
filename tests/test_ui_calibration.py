@@ -69,6 +69,25 @@ def test_calibrate_fits_against_a_temporary_child_lists_and_selects_the_file(tmp
             json.dump({**FITTED, "fitted_on": {**FITTED["fitted_on"], "layout": "qfirst"}}, f)
 
     monkeypatch.setattr(calibrate, "main", fake_main)
+    reservation_handoffs = []
+    start_temporary = Fleet.start_temporary
+
+    def observe_reservation(self, *args, **kwargs):
+        if args[0] == "calibrate":
+            reservation = kwargs.get("reservation")
+            reservation_handoffs.append((reservation, reservation in self.reserved))
+        return start_temporary(self, *args, **kwargs)
+
+    monkeypatch.setattr(Fleet, "start_temporary", observe_reservation)
+    reservation_releases = []
+    release_reservation = Fleet.release
+
+    def observe_release(self, kind):
+        if kind == "calibrate":
+            reservation_releases.append(kind)
+        return release_reservation(self, kind)
+
+    monkeypatch.setattr(Fleet, "release", observe_release)
     fleet = Fleet(
         models_dir_fn=lambda: tmp_path,
         platform_fn=lambda: "cpu",
@@ -96,14 +115,27 @@ def test_calibrate_fits_against_a_temporary_child_lists_and_selects_the_file(tmp
         while not calls and time.monotonic() < deadline:
             time.sleep(0.01)
         assert "calibrate" in fleet.temporary  # the uncalibrated child, without --api-keys, counted in the budget
+        assert reservation_handoffs == [("calibrate", True)]
         child = fleet.temporary["calibrate"].command
         assert "--no-calibration" in child and "--api-keys" not in child
         assert child[child.index("--layout") + 1] == "qfirst"
         busy = client.post("/api/calibrate", json={"id": "mini", "input": str(labelled)})
         assert busy.status_code == 409 and busy.json()["detail"] == "a calibrate job is already running"
+        reservation_releases.clear()
         release.set()
         job = wait_job(client)
+        assert reservation_releases == ["calibrate"]
         assert job["phase"] == "done", job["error"]
+
+        def reject_start(*_args, **_kwargs):
+            raise RuntimeError("calibration job start failed")
+
+        monkeypatch.setattr(fleet.jobs, "start", reject_start)
+        reservation_releases.clear()
+        refused = client.post("/api/calibrate", json={"id": "mini", "input": str(labelled)})
+        assert refused.status_code == 409
+        assert reservation_releases == ["calibrate"]
+        assert "calibrate" not in fleet.reserved
         assert calls[0][calls[0].index("--url") + 1] == "http://127.0.0.1:1"
         assert calls[0][calls[0].index("--model") + 1] == str(config)
         assert calls[0][calls[0].index("--layout") + 1] == "qfirst"
