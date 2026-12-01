@@ -421,8 +421,9 @@ class Inspector:
         except ImportError:
             pass
 
-    def stop(self, timeout=5):
-        """Stop the current session; True once its worker exited and its explain requests and Engine forwards drained."""
+    def stop(self, timeout=5, *, drain=False):
+        """Stop the current session, waiting (bounded) for its worker to exit and its Engine forwards to finish; with
+        `drain`, also for its explain requests, returning whether everything drained in time."""
         deadline = time.monotonic() + timeout
         with self.lock:
             self.gen += 1
@@ -442,10 +443,14 @@ class Inspector:
         exited = worker is None or done.wait(timeout=max(0, deadline - time.monotonic()))
         if session is not None:
             session["forwards_done"].wait(timeout=max(0, deadline - time.monotonic()))
-        drained = session is None or session["idle"].wait(timeout=max(0, deadline - time.monotonic()))
-        if exited and drained and not was_loading:
+        if drain:
+            drained = session is None or session["idle"].wait(timeout=max(0, deadline - time.monotonic()))
+            if exited and drained and not was_loading:
+                self._free_engine_memory_if_idle()
+            return bool(exited and drained)
+        if exited and not was_loading and session is None:
             self._free_engine_memory_if_idle()
-        return bool(exited and drained)
+        return None
 
     def state(self) -> dict:
         """What the Playground's handoff compares with the served model: the engine, option orders and calibration."""

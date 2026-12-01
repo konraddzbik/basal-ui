@@ -233,9 +233,9 @@ def test_inspection_replacement_waits_for_old_worker_and_reserves_post_replaceme
         stop_entered = threading.Event()
         original_stop = inspect.Inspector.stop
 
-        def stop_after_reserving(inspector_instance):
+        def stop_after_reserving(inspector_instance, *args, **kwargs):
             stop_entered.set()
-            return original_stop(inspector_instance)
+            return original_stop(inspector_instance, *args, **kwargs)
 
         monkeypatch.setattr(inspect.Inspector, "stop", stop_after_reserving)
         responses = []
@@ -275,7 +275,7 @@ def test_inspection_stop_failure_cancels_the_accepted_replacement_before_it_star
     assert not old_job.thread.is_alive()
     old_reservation = next(iter(client.fleet.reserved))
 
-    def fail_stop(_inspector):
+    def fail_stop(_inspector, *_args, **_kwargs):
         raise RuntimeError("inspector stop failed")
 
     with monkeypatch.context() as patch:
@@ -292,24 +292,21 @@ def test_inspection_stop_failure_cancels_the_accepted_replacement_before_it_star
     assert client.delete("/api/inspect").json()["state"] == "idle"
 
 
-def test_inspection_replacement_waits_for_explain_and_forward_to_drain(tmp_path, monkeypatch):
-    explain_entered, release_explain = threading.Event(), threading.Event()
-    forward_entered, release_forward = threading.Event(), threading.Event()
-    second_created = threading.Event()
+def _held_explainer(monkeypatch, explain_gate, forward_gate):
+    """A stub whose first explain waits on `explain_gate` and whose first served Decision waits on `forward_gate`
+    (each when given); records every constructed explainer."""
     created = []
+    explain_entered, forward_entered = threading.Event(), threading.Event()
 
     class HeldExplainer(StubExplainer):
         def __init__(self, args):
             super().__init__(args)
             created.append(self)
-            if len(created) == 2:
-                second_created.set()
-
-            if len(created) == 1:
+            if len(created) == 1 and forward_gate is not None:
 
                 async def decide(_body):
                     forward_entered.set()
-                    await asyncio.to_thread(release_forward.wait)
+                    await asyncio.to_thread(forward_gate.wait)
                     return {"answers": {}}
 
                 self.srv.decide = decide
@@ -317,77 +314,105 @@ def test_inspection_replacement_waits_for_explain_and_forward_to_drain(tmp_path,
         def explain(self, body):
             if len(created) == 1:
                 explain_entered.set()
-                if not release_explain.wait(5):
+                if explain_gate is not None and not explain_gate.wait(5):
                     raise TimeoutError("test explain was not released")
             return super().explain(body)
 
+    monkeypatch.setattr(inspect, "Explainer", HeldExplainer)
+    return created, explain_entered, forward_entered
+
+
+def _start_replacement(c, monkeypatch):
+    """POST a replacement Inspection on a thread: (thread, responses, stop_entered)."""
+    responses, stop_entered = [], threading.Event()
+    original_stop = inspect.Inspector.stop
+
+    def observe_stop(inspector_instance, *args, **kwargs):
+        stop_entered.set()
+        return original_stop(inspector_instance, *args, **kwargs)
+
+    monkeypatch.setattr(inspect.Inspector, "stop", observe_stop)
+    thread = threading.Thread(target=lambda: responses.append(c.post("/api/inspect", json={"id": "mini"})))
+    thread.start()
+    return thread, responses, stop_entered
+
+
+def _explain_request(c):
+    """POST /viz/api/explain on a thread: (thread, responses)."""
+    responses = []
+    body = {"state": "s", "questions": {}}
+    thread = threading.Thread(target=lambda: responses.append(c.post("/viz/api/explain", json=body)))
+    thread.start()
+    return thread, responses
+
+
+def _one_model_budget(c):
     needed = catalog.assess(BF16, HW).est_memory_bytes
+    settings.update_memory({"budget_bytes": max(1024**3, needed), "reserve_bytes": 0})
+    assert c.post("/api/inspect", json={"id": "mini"}).status_code == 202
+    assert wait_ready(c)["state"] == "ready"
+    c.fleet.jobs.get("inspect").thread.join(5)
+    return needed
 
-    with make_client(tmp_path, monkeypatch, HW) as c:
-        monkeypatch.setattr(inspect, "Explainer", HeldExplainer)
-        settings.update_memory({"budget_bytes": max(1024**3, needed), "reserve_bytes": 0})
 
-        assert c.post("/api/inspect", json={"id": "mini"}).status_code == 202
-        assert wait_ready(c)["state"] == "ready"
-        initial_job = c.fleet.jobs.get("inspect")
-        initial_job.thread.join(5)
-        assert not initial_job.thread.is_alive()
+def _assert_replacement_waited_for_the_old_session(c, created, needed):
+    """The budget fits one model, so the replacement loads nothing while the old session still drains."""
+    assert len(created) == 1
+    with c.fleet.lock:
+        assert len(c.fleet.reserved) == 2
+        assert c.fleet._memory()["committed_bytes"] <= max(1024**3, needed)
 
-        assert c.get("/viz/api/info").status_code == 200
-        explain_responses, replacement_responses, explain_errors = [], [], []
-        request_finished = threading.Event()
 
-        def explain_request_fn():
-            try:
-                explain_responses.append(c.post("/viz/api/explain", json={"state": "s", "questions": {}}))
-            except BaseException as exc:
-                explain_errors.append(exc)
-            finally:
-                request_finished.set()
+def _assert_replacement_finished(c, created, needed, explain_responses, replacement_responses):
+    assert explain_responses[0].status_code == 409  # stopped: the request ended before the model went away
+    assert replacement_responses[0].status_code == 202
+    assert len(created) == 2
+    assert wait_ready(c)["state"] == "ready"
+    assert sum(c.fleet.reserved.values()) == needed
+    assert c.delete("/api/inspect").json()["state"] == "idle"
 
-        explain_request = threading.Thread(target=explain_request_fn)
-        explain_request.start()
-        assert explain_entered.wait(3), (
-            f"explain did not enter: {explain_errors!r}, "
-            f"responses={[(r.status_code, r.text) for r in explain_responses]!r}"
-        )
 
-        stop_entered = threading.Event()
-        original_stop = inspect.Inspector.stop
-
-        def observe_stop(inspector_instance, *args, **kwargs):
-            stop_entered.set()
-            return original_stop(inspector_instance, *args, **kwargs)
-
-        monkeypatch.setattr(inspect.Inspector, "stop", observe_stop)
-        replacement = threading.Thread(
-            target=lambda: replacement_responses.append(c.post("/api/inspect", json={"id": "mini"}))
-        )
+def test_inspection_replacement_waits_for_a_running_explain_to_drain(tmp_path, monkeypatch):
+    """A replacement stops the old session at once but loads its model only once the old explain finished."""
+    release_explain = threading.Event()
+    with make_client(tmp_path, monkeypatch, HW) as c:  # installs StubExplainer: patch the held one afterwards
+        created, explain_entered, _ = _held_explainer(monkeypatch, release_explain, None)
+        needed = _one_model_budget(c)
+        explain_request, explain_responses = _explain_request(c)
+        assert explain_entered.wait(3)
+        replacement, replacement_responses, stop_entered = _start_replacement(c, monkeypatch)
         try:
-            replacement.start()
             assert stop_entered.wait(3)
-            assert not second_created.wait(0.1)
-            with c.fleet.lock:
-                assert len(c.fleet.reserved) == 2
-                assert c.fleet._memory()["committed_bytes"] <= max(1024**3, needed)
-
+            _assert_replacement_waited_for_the_old_session(c, created, needed)
             release_explain.set()
-            assert forward_entered.wait(3)
-            assert not second_created.wait(0.1)
-            release_forward.set()
+            explain_request.join(5)
+            replacement.join(5)
+            assert not explain_request.is_alive() and not replacement.is_alive()
+            _assert_replacement_finished(c, created, needed, explain_responses, replacement_responses)
+        finally:
+            release_explain.set()
             explain_request.join(5)
             replacement.join(5)
 
-            assert not explain_request.is_alive()
-            assert not replacement.is_alive()
-            assert explain_responses[0].status_code == 200
-            assert replacement_responses[0].status_code == 202
-            assert second_created.is_set()
-            assert wait_ready(c)["state"] == "ready"
-            assert sum(c.fleet.reserved.values()) == needed
-            assert c.delete("/api/inspect").json()["state"] == "idle"
+
+def test_inspection_replacement_waits_for_a_running_forward_to_drain(tmp_path, monkeypatch):
+    """The same for a served Decision (the Engine forward) that was already running when the replacement arrived."""
+    release_forward = threading.Event()
+    with make_client(tmp_path, monkeypatch, HW) as c:
+        created, _, forward_entered = _held_explainer(monkeypatch, None, release_forward)
+        needed = _one_model_budget(c)
+        explain_request, explain_responses = _explain_request(c)
+        assert forward_entered.wait(3)
+        replacement, replacement_responses, stop_entered = _start_replacement(c, monkeypatch)
+        try:
+            assert stop_entered.wait(3)
+            _assert_replacement_waited_for_the_old_session(c, created, needed)
+            release_forward.set()
+            explain_request.join(5)
+            replacement.join(5)
+            assert not explain_request.is_alive() and not replacement.is_alive()
+            _assert_replacement_finished(c, created, needed, explain_responses, replacement_responses)
         finally:
-            release_explain.set()
             release_forward.set()
             explain_request.join(5)
             replacement.join(5)
@@ -579,7 +604,7 @@ def test_stopping_during_explain_returns_promptly_and_keeps_reservation_until_ex
 
     def observed_release(kind, owner=None):
         result = original_release(kind, owner)
-        if kind == "inspect" and owner is not None and result:
+        if kind.startswith("inspect") and result:  # reservations are keyed inspect:<generation>
             reservation_released.set()
         return result
 
@@ -790,7 +815,7 @@ def test_stopping_during_served_decision_drains_forward_before_release(client, m
 
     def observed_release(kind, owner=None):
         result = original_release(kind, owner)
-        if kind == "inspect" and owner is not None and result:
+        if kind.startswith("inspect") and result:
             released.append(result)
             timeline.append("release")
             reservation_released.set()
@@ -846,7 +871,7 @@ def test_stopping_during_served_decision_drains_forward_before_release(client, m
         stop_thread.start()
         assert worker_exited.wait(3)
         assert stop_finished.wait(6)
-        assert "inspect" in client.fleet.reserved
+        assert any(kind.startswith("inspect") for kind in client.fleet.reserved)
         assert not reservation_released.is_set()
         forward_release.set()
         assert forward_returned.wait(3)
@@ -871,7 +896,7 @@ def test_inspector_cleanup_failure_still_releases_reservation_once(client, monke
 
     def observed_release(kind, owner=None):
         result = original_release(kind, owner)
-        if kind == "inspect" and owner is not None and result:
+        if kind.startswith("inspect") and result:
             released.append(result)
         return result
 

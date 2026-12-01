@@ -2693,7 +2693,7 @@ def create_app(
                 fleet.release(reservation)
                 raise
         try:
-            if not inspector.stop():
+            if not inspector.stop(drain=True):
                 raise RuntimeError("inspection requests are still draining")
         except BaseException as exc:
             abort.set()
