@@ -1,4 +1,6 @@
-'use strict';
+(() => {
+  'use strict';
+  const {api, esc, t, ts, tp, $, gb, setChecked, copyText, act, confirmDialog, refreshStatus, rerenderFilters, selectModelsTab, showView} = window.BasalUI;
 let backendInventory=null, testingBackend=null;
 let addonInventory=null, addonLogGeneration=null, addonLogAfter=0, addonLogLines=[];
 let addonInventoryMarkup=null, addonLogRequest=null, addonLogTerminalIdentity=null, addonLogTerminalPending=null;
@@ -54,12 +56,12 @@ async function loadAddons(){
   try{
     addonInventory=await api('/api/addons');
     renderAddons();
-    await renderAddonJob(statusCache);
+    await renderAddonJob(window.BasalUI.statusCache);
   }catch(e){addonInventoryMarkup=null;$('#addonInventory').innerHTML=`<p class="error-box">${esc(e.message)}</p>`;}
 }
 function renderAddons(){
   if(!addonInventory)return;
-  const env=addonInventory.environment||{}, job=statusCache?.jobs?.['engine-addon'];
+  const env=addonInventory.environment||{}, job=window.BasalUI.statusCache?.jobs?.['engine-addon'];
   $('#addonEnvironment').textContent=`Python ${env.version||''}${env.python?` · ${env.python}`:''}`;
   const html=addonInventory.error?`<p class="error-box">${esc(ts(addonInventory.error,addonInventory.error_code,addonInventory.error_params))}</p>`:(addonInventory.extras||[]).map(x=>{
     const restartRequired=Boolean(x.installed&&!job?.running&&job?.result?.restart_required&&job.result.extra===x.id);
@@ -77,12 +79,12 @@ async function addonAction(e){
     try{
       await api('/api/addons',{method:'POST',body:JSON.stringify({extra,confirmed:true})});
       addonLogGeneration=null;addonLogAfter=0;addonLogLines=[];addonLogTerminalIdentity=null;addonLogTerminalPending=null;
-      await refreshStatus();await renderAddonJob(statusCache);
+      await refreshStatus();await renderAddonJob(window.BasalUI.statusCache);
     }catch(error){$('#addonJob').innerHTML=`<p class="error-box">${esc(error.message)}</p>`;}
     return;
   }
   if(e.target.closest('[data-addon-cancel]')){
-    try{await api('/api/addons',{method:'DELETE'});await refreshStatus();await renderAddonJob(statusCache);}
+    try{await api('/api/addons',{method:'DELETE'});await refreshStatus();await renderAddonJob(window.BasalUI.statusCache);}
     catch(error){$('#addonJob').innerHTML=`<p class="error-box">${esc(error.message)}</p>`;}
   }
 }
@@ -104,7 +106,7 @@ function fetchAddonLogs(){
   addonLogRequest=request;
   return request;
 }
-async function renderAddonJob(state=statusCache){
+async function renderAddonJob(state=window.BasalUI.statusCache){
   if($('#backends').hidden)return;
   ensureAddonSection();
   const job=state?.jobs?.['engine-addon'];
@@ -201,7 +203,7 @@ $('#startBackendTest').onclick=async()=>{
 };
 function renderBackendTests(tests){
   const html=tests.length?[...tests].reverse().map(test=>{
-    const job=statusCache?.jobs?.[test.restoring?'backend-restore':'backend-test'];
+    const job=window.BasalUI.statusCache?.jobs?.[test.restoring?'backend-restore':'backend-test'];
     return `<article class="backend-card"><h4>${esc(test.backend)} · ${esc(test.mode)} · ${esc(test.model)}</h4><p>${test.status==='passed'?t('Inference test passed'):esc(ts(test.status,test.status_code,test.status_params))}${test.status==='starting'&&job?.running?` · ${esc(ts(job.phase,job.phase_code,job.phase_params))}`:''}${test.restoring?` · ${t('restoring models')}`:''}</p>${test.result?`<p class="muted">${esc(test.result.elapsed_seconds)} ${t('seconds')} · ${t('revision')} ${esc(test.revision||t('local snapshot'))} · ${t('valid response; not an accuracy or performance certification')}</p>`:''}${test.error?`<p class="error-box">${esc(test.error)}</p>`:''}${test.stopped_models.length?`<p>${t('Stopped models:')}</p><ul>${test.stopped_models.map(m=>`<li>${esc(m.id)} · ${esc(m.mode)}${m.error?` — ${esc(m.error)}`:''}</li>`).join('')}</ul>`:''}<div class="controls"><a href="#logs/job%3A${test.restoring?'backend-restore':'backend-test'}">${t('Latest job logs')}</a>${test.status==='starting'||test.restoring?`<button type="button" data-backend-cancel="${esc(test.id)}">${t('Cancel')}</button>`:''}${test.stopped_models.length&&test.status!=='starting'?`<button type="button" data-backend-restore="${esc(test.id)}" ${test.restoring?'disabled':''}>${t('Restore stopped models')}</button>`:''}</div></article>`;
   }).join(''):`<p class="muted">${t('No tests in this app session. Dependency checks do not verify inference.')}</p>`;
   replaceBackendMarkup($('#backendTests'),html);
@@ -238,3 +240,14 @@ document.addEventListener('app:status',event=>{
 });
 window.addEventListener('backends:view',()=>backendInventory?Promise.all([pollBackendTests(),loadAddons()]):loadBackends());
 if(!$('#backends').hidden)loadBackends();
+  Object.assign(window, {
+    sameBackendShape, patchBackendNode, replaceBackendMarkup, ensureAddonSection, loadAddons,
+    renderAddons, addonAction, fetchAddonLogs, renderAddonJob, loadBackends, renderBackends,
+    openBackendTest, updateBackendTestModes, updateBackendEstimate, renderBackendTests, pollBackendTests,
+  });
+  Object.defineProperties(window, {
+    backendInventory: {configurable: true, get: () => backendInventory, set: value => { backendInventory = value; }},
+    addonInventory: {configurable: true, get: () => addonInventory, set: value => { addonInventory = value; }},
+    addonInventoryMarkup: {configurable: true, get: () => addonInventoryMarkup, set: value => { addonInventoryMarkup = value; }},
+  });
+})();

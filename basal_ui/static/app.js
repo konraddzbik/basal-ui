@@ -10,6 +10,7 @@ let memoryData=null,memoryError=null,memorySequence=0,memoryInFlight=false;
 let sourceUrl=null, fetchInfo=null, replayLocked=false, fetchOperation=null, fetchGeneration=0, applyingFetch=false;
 let serveData=null, serveHost='127.0.0.1', statusCache=null, connectTab='curl';
 let selectedModel=localStorage.getItem('basal-ui.model')||'', previousDownloads=new Set(), rowsSignature='', playgroundSignature='';
+function setSelectedMedia(value){selectedMedia=value;}
 const mcpGroup=document.createElement('fieldset');
 mcpGroup.className='mcp-settings';
  mcpGroup.innerHTML=`<legend>${t('MCP')}</legend><div class="mcp-setting"></div><p id="mcpAvailability" class="muted" role="status"></p><div class="mcp-hint"></div><div class="field"><span>${t('Endpoint')}</span><code id="mcpEndpoint"></code></div><div class="field" id="mcpClient"><span>${t('Client connection')}</span><pre><code id="connectMcp"></code></pre><div class="mcp-connect-hint"></div><button id="copyMcpConnect" class="btn ghost icon-button" type="button" data-variant="outline">${t('Copy snippet')}</button></div>`;
@@ -23,6 +24,16 @@ mcpGroup.querySelector('.mcp-connect-hint').append($('#mcpConnectHint'));
 $('#connectTabs [data-connect="mcp"]').remove();
 $('[data-connect-panel="mcp"]').remove();
 let rankAvailable=false;
+Object.assign(window.BasalUI, {api: (...args) => window.api(...args), esc, setChecked, confirmDialog, toast, $, gb, t, ts, tp});
+Object.defineProperties(window.BasalUI, {
+  modelData: {configurable: true, get: () => modelData},
+  statusCache: {configurable: true, get: () => statusCache},
+  serveData: {configurable: true, get: () => serveData, set: value => { serveData = value; }},
+  hw: {configurable: true, get: () => hw},
+  examples: {configurable: true, get: () => examples},
+  selectedModel: {configurable: true, get: () => selectedModel},
+  selectedMedia: {configurable: true, get: () => selectedMedia},
+});
 function httpFailure(status,message,code) {
   const hint={422:t('Invalid request: revise the input.'),503:code==='OVERLOADED'?t('Model is busy. Wait and retry.'):t('Service unavailable: if GPU memory is exhausted, shorten the input or unload another model before retrying manually.'),500:t('Internal server error: inspect model logs and request ID.')}[status];
   return `${status?`HTTP ${status}. `:''}${hint?hint+' ':''}${message}`;
@@ -1710,7 +1721,7 @@ async function sendDecision() {
     const invalid=[...document.querySelectorAll('.question')].filter(card=>card._error);
     if(invalid.length){showDecideError(invalid.map(card=>`${$('.q-name',card).value||t('question')}: ${card._error}`).join('\n'));return;}
   }
-  const limitError=toolBudgetError(request, selectedModel); if(limitError){showDecideError(limitError);return;}
+  const limitError=window.BasalUI.toolBudgetError(request, selectedModel); if(limitError){showDecideError(limitError);return;}
   request.model=selectedModel;
   const unsupported=[...new Set((Array.isArray(request.media)?request.media:[]).map(m=>m?.type))].filter(k=>['image','audio'].includes(k)&&!loadedMedia.includes(k));
   if(unsupported.length){showDecideError(t('{model} does not take {media}. Remove the media, or load a basal-omni model with "Load with media" and select it.',{model:shortName(selectedModel||t('This model')),media:mediaTitle(unsupported)}));return;}
@@ -2100,10 +2111,26 @@ function renderInference(s) {
   const idle=last?t('Idle · last decision {ago} ago',{ago:ago(Date.now()/1000-last)}):t('Idle');
   $('#inferenceNow').innerHTML=rows.length?rows.join(''):`<div class="inference-row idle"><span class="status-dot"></span><span class="muted">${esc(idle)}</span></div>`;
 }
+function sameLoadedRowShape(current,next){
+  if(current.nodeType!==next.nodeType)return false;
+  if(current.nodeType===Node.ELEMENT_NODE&&current.tagName!==next.tagName)return false;
+  const left=current.childNodes,right=next.childNodes;
+  if(left.length!==right.length)return false;
+  for(let index=0;index<left.length;index++)if(!sameLoadedRowShape(left[index],right[index]))return false;
+  return true;
+}
+function patchLoadedRow(current,next){
+  if(current.nodeType===Node.TEXT_NODE){if(current.nodeValue!==next.nodeValue)current.nodeValue=next.nodeValue;return;}
+  if(current.nodeType!==Node.ELEMENT_NODE)return;
+  for(let index=current.attributes.length-1;index>=0;index--){const attribute=current.attributes[index];if(attribute.name!=='data-reconcile-key'&&!(current.tagName==='DETAILS'&&attribute.name==='open')&&!next.hasAttribute(attribute.name))current.removeAttribute(attribute.name);}
+  for(const attribute of next.attributes)if(!(current.tagName==='DETAILS'&&attribute.name==='open')&&current.getAttribute(attribute.name)!==attribute.value)current.setAttribute(attribute.name,attribute.value);
+  for(let index=0;index<current.childNodes.length;index++)patchLoadedRow(current.childNodes[index],next.childNodes[index]);
+}
 function renderLoadedRows(models) {
   const active=document.activeElement, focused=active?.closest('#loadedModels [data-unload],#loadedModels [data-restart]');
   const focusAction=focused?.hasAttribute('data-unload')?'unload':focused?'restart':null, focusId=focused?.dataset[focusAction]??null;
-  $('#loadedModels').innerHTML=models.length?models.map(m=>{
+  const rendered=document.createElement('div');
+  rendered.innerHTML=models.length?models.map(m=>{
     const stats=statsAvailable?statsData.models?.[m.id]:null, p=m.progress;
     const progress=p?`<div class="progress-wrap"><div class="progress"><span style="width:${p.total_bytes?Math.min(100,p.done_bytes/p.total_bytes*100):0}%"></span></div><small>${gb(p.done_bytes)} / ${gb(p.total_bytes)}</small></div>`:'';
     const optionLabels={prompt_format:t('Prompt format'),layout:t('Layout'),orders:t('Option orders'),vllm_preset:t('vLLM preset'),adapter:t('Adapter')}, variant=modelData.find(x=>x.id===m.id), chips=`${m.kind==='comparison'?comparisonBadge():m.kind==='cascade'?'<span class="badge">'+t('Cascade')+'</span>':''}${m.mode?`<span class="chip">${esc(m.mode)}</span>`:''}${variant?.community?`<span class="chip">${t('community')}</span>`:''}${(m.media||[]).map(x=>`<span class="chip media">${esc(x)}</span>`).join('')}${['prompt_format','layout','orders','vllm_preset','adapter'].filter(k=>m.entry?.[k]!=null).map(k=>`<span class="chip">${esc(optionLabels[k])} ${esc(m.entry[k])}</span>`).join('')}${uncalibrated(modelEntry(m.id))?`<span class="badge fit-tight">${t('uncalibrated')}</span>`:''}${m.restart_required?`<span class="badge fit-tight">${t('Restart to apply')}</span>`:''}`;
@@ -2113,6 +2140,22 @@ function renderLoadedRows(models) {
     const optionChips=Object.entries(m.options||{}).filter(([k])=>k!=='mode').map(([k,v])=>`<span class="chip" title="${t('load option')}">${esc(v===true?k:v===false?t('no {option}',{option:k}):`${k} ${Array.isArray(v)?v.join('–'):v}`)}</span>`).join('');
     return `<div class="model-row${m.kind==='comparison'?' comparison-model':''}"><div class="model-row-main"><span class="status-dot${m.state==='ready'?' ready':m.state==='error'?' error':''}${answering(m)?' active':''}"></span><span class="state-pill">${esc(t(m.state))}${answering(m)?` · ${esc(t("running"))}`:""}</span><strong>${esc(modelLabel(m))}</strong>${chips}${optionChips}${['comparison','cascade'].includes(m.kind)?'':`<button type="button" class="model-card-open" data-id="${esc(m.id)}" aria-label="${t('Model information')}">ⓘ</button>`}<span class="chip model-load">${esc(load)}</span></div><div class="muted model-row-meta">${m.kind==='comparison'?t('Reported server memory: {memory} (outside the basal budget)',{memory:m.reported_memory_bytes==null?t('Not reported'):gb(m.reported_memory_bytes)}):stats?t('{estimated} estimated → {resident} resident · {requests} · avg prob {prob}',{estimated:m.est_memory_bytes==null?t('unknown'):gb(m.est_memory_bytes),resident:m.rss_bytes==null?'—':gb(m.rss_bytes),requests:tp(stats.requests,'{n} request','{n} requests'),prob:pct(stats.avg_best_prob)}):t('{estimated} estimated → {resident} resident',{estimated:m.est_memory_bytes==null?t('unknown'):gb(m.est_memory_bytes),resident:m.rss_bytes==null?'—':gb(m.rss_bytes)})}</div>${progress}${warning}${m.error?`<div class="reason">${esc(m.error)}</div>`:''}<div class="model-row-actions">${actions}</div></div>`;
   }).join(''):`<div class="empty">${t('No model loaded · {link}',{link:`<a href="#manager/library">${t('Load a model')}</a>`})}</div>`;
+  const list=$('#loadedModels'), renderedRows=models.length?new Map([...rendered.children].map((node,index)=>[models[index].id,node])):new Map();
+  if(models.length)window.BasalUI.reconcile(list,model=>model.id,models,model=>renderedRows.get(model.id),(node,model)=>{
+    const next=renderedRows.get(model.id);
+    if(node.className===next.className&&node.innerHTML===next.innerHTML)return;
+    if(sameLoadedRowShape(node,next)){patchLoadedRow(node,next);return;}
+    const actions=new Map([...node.querySelectorAll('[data-restart],[data-unload]')].map(button=>[`${button.hasAttribute('data-restart')?'restart':'unload'}:${button.dataset.restart||button.dataset.unload}`,button]));
+    node.className=next.className;node.innerHTML=next.innerHTML;
+    for(const fresh of node.querySelectorAll('[data-restart],[data-unload]')){
+      const retained=actions.get(`${fresh.hasAttribute('data-restart')?'restart':'unload'}:${fresh.dataset.restart||fresh.dataset.unload}`);
+      if(!retained)continue;
+      [...retained.attributes].forEach(attribute=>retained.removeAttribute(attribute.name));
+      [...fresh.attributes].forEach(attribute=>retained.setAttribute(attribute.name,attribute.value));
+      retained.textContent=fresh.textContent;fresh.replaceWith(retained);
+    }
+  });
+  else list.replaceChildren(...rendered.childNodes);
   $('#loadedModels').querySelectorAll('[data-restart]').forEach(b=>b.onclick=()=>act(()=>restartOne(b.dataset.restart)));
   if(focusAction){const replacement=[...$('#loadedModels').querySelectorAll(`[data-${focusAction}]`)].find(b=>b.dataset[focusAction]===focusId&&!b.disabled);if(replacement)replacement.focus();else{$('#loadedModels').tabIndex=-1;$('#loadedModels').focus();}}
   $('#loadedModels').querySelectorAll('[data-unload]').forEach(b=>b.onclick=()=>act(()=>unloadOne(b.dataset.unload)));
@@ -3037,7 +3080,7 @@ function inspectHandoff(request) {
   if(request.media)return {blocked:t('basal-viz reads text only; remove the media to inspect this request')};
   if(st.model!==request.model&&!(sv&&iv&&sv.family===iv.family&&sv.tier===iv.tier))
     return {blocked:t('the inspector runs {inspector}, this decision came from {model}: start the inspector with the bf16 weights of {weights}',{inspector:st.model,model:request.model,weights:sv?`${sv.family} ${sv.tier}`:request.model})};
-  const body=stripMcpMetadata(request), notes=[];
+  const body=window.BasalUI.stripMcpMetadata(request), notes=[];
   for(const key of ['model','think','think_text','early_exit','source_url'])delete body[key];
   const tasks=Object.entries(body.questions||{}).filter(([,q])=>TASK_TYPES.includes(q?.type)).map(([n])=>n);
   tasks.forEach(n=>delete body.questions[n]);
@@ -3165,3 +3208,6 @@ loadMemorySettings();
 loadPresets();refreshUpdates();
 initialLoading=true;updatePendingStatus();
  (async()=>{try{renderHardware(await api('/api/hardware'));}catch(e){$('#deviceName').textContent=t('Hardware unavailable: {message}',{message:e.message});}try{await Promise.all([loadSettings(),loadModels(),loadExamples(),refreshStatus(),loadServe()]);restorePlaygroundLanguageDraft();}finally{initialLoading=false;updatePendingStatus();}})();
+Object.assign(window.BasalUI, {api: (...args) => window.api(...args), esc, setChecked, confirmDialog, toast, $, gb, pct, num, shortName, modelEntry, modelLabel, t, ts, tp, act, copyText, refreshStatus, rerenderFilters, selectModelsTab, showView, buildRequest, connectionEndpoint, syncRequest, parseQuestionCard, updateGateReferences, refreshOpenGates, renderSelectedMedia, showMediaError, decisionBase, certificateGap, decisionView, RESULT_VIEWS, modelEvidenceStamp, invalidateModelEvidence, readyModels, mediaTitle, comparisonBadge, readCostRows, renderCostMatrix, addQuestion, setSelectedMedia});
+// State accessors are published at the top of this file: scripts loaded earlier read them during this file's own
+// top-level rendering (addQuestion → updateMediaEvidence reads BasalUI.selectedMedia).

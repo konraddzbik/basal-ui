@@ -8,7 +8,7 @@
     moveUp: 'Move option up', moveDown: 'Move option down', remove: 'Remove option',
     invalidKey: 'Option keys must be non-blank and unique.'
   };
-  const tr = key => typeof window.t === 'function' ? window.t(labels[key]) : labels[key];
+  const tr = key => typeof window.BasalUI.t === 'function' ? window.BasalUI.t(labels[key]) : labels[key];
   const display = value => value == null ? '' : typeof value === 'string' ? value : JSON.stringify(value) ?? '';
   let nextRowId = 1;
   const row = (key, originalKey, value) => ({ id: nextRowId++, key, originalKey, description: display(value), originalValue: value });
@@ -43,7 +43,7 @@
 
     const currentOutcomes = () => Array.isArray(card._costOutcomes) ? [...card._costOutcomes] : [];
     const remapCostColumns = () => {
-      if (type !== 'act' || typeof window.readCostRows !== 'function') return;
+      if (type !== 'act' || typeof window.BasalUI.readCostRows !== 'function') return;
       const oldOutcomes = currentOutcomes();
       if (!oldOutcomes.length) return;
       const byId = new Map(rows.map(item => [item.id, item]));
@@ -53,7 +53,7 @@
         const item = byId.get(identity);
         if (item) remapped.set(outcome, item.key);
       });
-      const costRows = window.readCostRows(card);
+      const costRows = window.BasalUI.readCostRows(card);
       card._costRows = costRows.map(item => ({
         ...item,
         costs: Object.fromEntries(Object.entries(item.costs).map(([outcome, value]) => [remapped.get(outcome) ?? outcome, value]))
@@ -129,7 +129,7 @@
       if (!errors.length) {
         remapCostColumns();
         validOutcomes = rows.map(item => item.key);
-        if (type === 'act' && typeof window.renderCostMatrix === 'function') window.renderCostMatrix(card);
+        if (type === 'act' && typeof window.BasalUI.renderCostMatrix === 'function') window.BasalUI.renderCostMatrix(card);
         rememberCostRows();
       }
     };

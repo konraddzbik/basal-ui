@@ -1,5 +1,6 @@
 /* Read-only Batch path inspector; loaded after app.js so the original controls keep their handlers. */
 (() => {
+  const {t, tp, esc, api, $} = window.BasalUI;
   const boot = () => {
     const view = document.querySelector('#batch');
     const card = view?.querySelector(':scope > .card');

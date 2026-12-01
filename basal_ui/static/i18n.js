@@ -3,6 +3,7 @@
 // the static markup of index.html is translated in place when this script runs (text nodes and title / placeholder /
 // aria-label attributes that equal a key). Unknown strings stay English, as do messages that come from the server.
 const LANG = localStorage.getItem('basal-ui.lang') === 'pl' ? 'pl' : 'en';
+Object.defineProperty(window.BasalUI, 'LANG', {get: () => LANG});
 const PL = {
 "How calibration changes a Decision": "Jak kalibracja zmienia decyzję",
 "Input: one labelled Decision per JSONL line with a “state”, non-empty “questions”, and a “gold” answer for each question. Simple basal-run records with “gold” are also accepted.": "Wejście: jeden oznaczony etykietą Decision na wiersz JSONL z polem „state”, niepustym „questions” i odpowiedzią „gold” dla każdego pytania. Akceptowane są także proste rekordy basal-run z polem „gold”.",

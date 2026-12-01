@@ -2,6 +2,7 @@
 
 // Fine-tune shares the app's catalog and status events; it does not own a polling timer.
 (() => {
+  const {t, ts, esc, pct, api, $, toast, act, confirmDialog, refreshStatus} = window.BasalUI;
   const block=$('#finetuneBlock');
   block.innerHTML=`<div class="section-head"><h3>${t('Fine-tune')}</h3></div>
     <p>${t('Adapt a downloaded bf16 basal or Attached model using labelled Decisions. The base weights are not changed.')}</p>
@@ -30,7 +31,7 @@
   let known=[], available=false, loading=false, seq=0, signature='', catalogReady=false, catalogInitialized=false, selectionToken=0, wasRunning=false, statusSeen=false, statusJobIdentity=null, pending=false;
   const eligible=m=>m?.downloaded&&m.port==='bf16'&&(m.family==='attached'||m.family?.startsWith('basal-'));
   function renderModels() {
-    const previous=select.value, rows=modelData.filter(eligible), current=previous||localStorage.getItem('basal-ui.finetuneModel')||rows[0]?.id||known[0]||'';
+    const previous=select.value, rows=window.BasalUI.modelData.filter(eligible), current=previous||localStorage.getItem('basal-ui.finetuneModel')||rows[0]?.id||known[0]||'';
     const ids=[...new Set([...rows.map(m=>m.id),...known])];
     const next=JSON.stringify([ids,rows.map(m=>m.id)]);
     if(signature===next)return;
@@ -46,7 +47,7 @@
     if(seq===0)load();
   }
   document.addEventListener('app:models',initializeCatalog);
-  if(modelData.length)initializeCatalog();
+  if(window.BasalUI.modelData.length)initializeCatalog();
   document.addEventListener('app:status',event=>{
     const job=event.detail?.jobs?.finetune, addon=event.detail?.jobs?.['engine-addon'];
     status(job);
@@ -56,7 +57,7 @@
     statusSeen=true;statusJobIdentity=identity;wasRunning=running;
   });
   function controls() {
-    const selected=modelData.find(m=>m.id===select.value), job=statusCache?.jobs?.finetune;
+    const selected=window.BasalUI.modelData.find(m=>m.id===select.value), job=window.BasalUI.statusCache?.jobs?.finetune;
     $('#finetuneStart').disabled=!available||loading||pending||!eligible(selected)||Boolean(job?.running);
     $('#finetuneCancel').hidden=!(job?.running&&job.model===select.value);
   }
@@ -80,10 +81,10 @@
       const data=await api(`/api/finetune${id?`?id=${encodeURIComponent(id)}`:''}`);
       if(ticket!==seq||id!==select.value)return;
       available=data.available===true;known=data.models||[];
-      $('#finetuneAvailability').textContent=ts(data.reason,data.reason_code,data.reason_params)||(!eligible(modelData.find(m=>m.id===id))&&id?t('This model is unavailable for training; its saved results can still be removed.'): '');
+      $('#finetuneAvailability').textContent=ts(data.reason,data.reason_code,data.reason_params)||(!eligible(window.BasalUI.modelData.find(m=>m.id===id))&&id?t('This model is unavailable for training; its saved results can still be removed.'): '');
       renderResults(data.results||[]);renderModels();
     }catch(error){if(ticket===seq&&id===select.value){available=false;$('#finetuneAvailability').textContent=error.message;}}
-    finally{if(ticket===seq&&id===select.value){loading=false;controls();status(statusCache?.jobs?.finetune);}}
+    finally{if(ticket===seq&&id===select.value){loading=false;controls();status(window.BasalUI.statusCache?.jobs?.finetune);}}
   }
   select.onchange=()=>{selectionToken++;localStorage.setItem('basal-ui.finetuneModel',select.value);$('#finetuneValidation').textContent='';$('#finetuneCleanup').textContent='';$('#finetuneError').textContent='';progress.textContent='';load();};
   $('#finetuneStart').onclick=async()=>{

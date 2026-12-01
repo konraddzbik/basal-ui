@@ -8,6 +8,7 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 
 - Restore high-contrast keyboard focus, complete tab and toggle accessibility states, and preserve focus across editor updates.
 - Share popover surfaces across Tools, Appearance and Playground Request settings. Escape closes either header menu and restores focus, theme selection returns focus to Appearance, Space remains the native checkbox toggle, and Enter on a form checkbox does not submit the form. [Tools in light English](images/issue-144-controls.png) and [Appearance in dark Polish](images/issue-144-appearance-dark-pl.png).
+- Define an explicit `BasalUI` namespace, keyed list reconciliation, and shared request-validation helpers.
 - Serialize Scheduled Batch across instances sharing settings, compact malformed History rows at rotation, and improve
   Cascade name validation, dialog accessibility, and Polish start errors.
 - Require OpenTelemetry API 1.45.2 or newer to address CVE-2026-126360.
