@@ -77,6 +77,9 @@ After `make engine`, running `make install` restores the pinned Engine.
 - `basal_ui/routes/context.py` and `system.py`: shared route collaborators and system resource endpoints.
 - `basal_ui/routes/models.py`: model lifecycle, attached-model, and model-option API router.
 - `basal_ui/routes/servers.py`: Decision servers, serving keys, Cascades, and Decisions API router.
+- `basal_ui/routes/workflows.py`: presets, benchmarks, calibration, fine-tuning, and batch API router.
+- `basal_ui/routes/_shared.py`: route-group helpers for model preparation and calibration behavior.
+- `basal_ui/errors.py`: coded UI errors translated to stable API responses by the app.
 - `basal_ui/fleet.py`: `Runner` (one `basal-serve` child), `Fleet` (runners, downloads, logs, jobs, stats/history recording).
 - `basal_ui/gateway.py`, `basal_ui/compat.py`: external API and request-shape translation.
 - `basal_ui/stats.py`, `basal_ui/traffic.py`: persisted lifetime usage and process-local rolling traffic, recorded through Fleet. Rolling data is neither persisted nor merged; see `docs/API.md` for window/reset semantics.

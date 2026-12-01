@@ -29,3 +29,8 @@ class AppContext:
     gateway: object = None
     inspector: object = None
     decision_server_lock: object = None
+    preset_fetch_manager: object = None
+    examples_fn: object = None
+    downloaded: object = None
+    calibration_fit_settings: object = None
+    calibrations_response: object = None

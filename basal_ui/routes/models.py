@@ -22,6 +22,9 @@ from ._shared import attached_uncalibrated as shared_attached_uncalibrated
 from ._shared import find_variant as shared_find_variant
 from ._shared import full_status as shared_full_status
 from ._shared import prepare as shared_prepare
+from ._shared import calibration_settings as shared_calibration_settings
+from ._shared import adapter_calibration_summary as shared_adapter_calibration_summary
+from ._shared import resolve_shipped_calibration as shared_resolve_shipped_calibration
 from .context import AppContext
 
 
@@ -37,9 +40,9 @@ def create_router(context: AppContext):
     settings_mod = context.settings
     feature_refusal = context.feature_refusal
     finetune_manager = context.finetune_manager
-    calibration_settings = context.calibration_settings
-    resolve_shipped_calibration = context.resolve_shipped_calibration
-    adapter_calibration_summary = context.adapter_calibration_summary
+    calibration_settings = partial(shared_calibration_settings, context)
+    resolve_shipped_calibration = partial(shared_resolve_shipped_calibration, context)
+    adapter_calibration_summary = partial(shared_adapter_calibration_summary, context)
     AttachedCalibrationMetadataError = context.attached_calibration_error
     hw = context.hardware_fn
     @app.get("/api/attach")
