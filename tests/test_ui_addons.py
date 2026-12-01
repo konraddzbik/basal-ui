@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from basal_ui import addons, processes
+from basal_ui import addons, fleet, processes
 from basal_ui.fleet import ComparisonRunner
 from basal_ui.jobs import Jobs
 
@@ -41,25 +41,8 @@ class Fleet:
         self._engine_addon_job_target = None
         self.jobs = Jobs({}, lambda *args: None, start_lock=self.lock, start_guard=self._guard_job_start)
 
-    def maintenance_blockers(self, *, include_comparison=True, include_transient=False):
-        blockers = {
-            "runners": any(
-                include_comparison or not isinstance(runner, ComparisonRunner) for runner in self.runners.values()
-            ),
-            "temporary": bool(self.temporary),
-            "downloads": self.downloads.any_alive(),
-            "reserved": bool(self.reserved),
-            "finetune_deleting": self.finetune_deleting,
-            "jobs": self.jobs.running(),
-        }
-        if include_transient:
-            blockers.update(
-                stopping=self.stopping,
-                retiring=bool(self.retiring),
-                inflight=bool(self.inflight),
-                leases=bool(self.leases),
-            )
-        return blockers
+    def maintenance_blockers(self, *, include_transient=False):
+        return fleet.Fleet.maintenance_blockers(self, include_transient=include_transient)
 
     def _guard_job_start(self, kind, target):
         if self.engine_addon_installing and (kind != "engine-addon" or target != self._engine_addon_job_target):
@@ -391,15 +374,6 @@ def test_comparison_runner_does_not_block_addon_install(monkeypatch):
     job.thread.join(2)
     assert not job.thread.is_alive()
     assert job.state()["phase"] == "done"
-
-
-def test_comparison_runner_does_not_block_directory_maintenance():
-    """A Comparison model owns no local process, so it never kept models-directory maintenance waiting."""
-    subject = manager()
-    subject.fleet.runners["comparison:remote/model"] = ComparisonRunner(
-        {"id": "remote", "base_url": "http://127.0.0.1:1"}, {"id": "model"}, None
-    )
-    assert subject.fleet.while_idle(lambda: "changed") == "changed"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX-only")

@@ -1072,3 +1072,26 @@ def test_score_criteria_precedence_and_rounding_are_preserved(app_client, child)
     )
     assert response.status_code == 200 and response.json()["answers"]["q"] == {**answer, "calibrated": False}
     assert child.seen[-1][1]["questions"]["q"] == question
+
+
+def test_comparison_runner_does_not_block_directory_maintenance(tmp_path, monkeypatch):
+    """A Comparison model owns no local process, so models-directory maintenance never waited for it."""
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    fleet = Fleet(
+        lambda: tmp_path,
+        lambda: "cpu",
+        settings,
+        lambda: HW,
+        stats=Stats(tmp_path / "stats.json"),
+        history=History(tmp_path / "history.jsonl"),
+    )
+    try:
+        fleet.runners["comparison:x/m"] = ComparisonRunner(
+            {"id": "x", "name": "X", "base_url": "http://unused", "decisions_url": None}, {"id": "m"}, None
+        )
+        assert fleet.while_idle(lambda: "changed") == "changed"
+        fleet.runners["basal"] = Runner()
+        with pytest.raises(RuntimeError, match="unload every model"):
+            fleet.while_idle(lambda: "changed")
+    finally:
+        fleet.shutdown()
