@@ -44,7 +44,9 @@ from .gateway import Gateway
 from .history import History
 from .history_audio import BUDGET as HISTORY_AUDIO_BUDGET
 from .memory_sampler import MemorySampler
+from .routes.context import AppContext
 from .routes.server_tools import create_router as create_server_tools_router
+from .routes.system import create_memory_router
 from .stats import Stats
 
 STATIC = Path(__file__).parent / "static"
@@ -399,6 +401,8 @@ def create_app(
         )
 
     app.include_router(create_server_tools_router(mcp_importer))
+    route_context = AppContext(fleet, settings_mod, stats, hardware_fn, memory_providers)
+    app.include_router(create_memory_router(route_context))
 
     app.state.schedules = schedules
 
@@ -750,36 +754,6 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
         return {"deleted": name}
-
-    @app.get("/api/memory/live")
-    def live_memory():
-        return memory.snapshot(fleet, memory.PROVIDERS if memory_providers is None else memory_providers, hardware_fn)
-
-    @app.get("/api/memory/history")
-    def memory_history(range: str = "24h"):
-        try:
-            return stats.memory_history(range)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    @app.get("/api/memory")
-    def get_memory():
-        current = hw()
-        return {
-            "settings": settings_mod.memory_settings(),
-            "hardware_budget_bytes": current.memory_bytes,
-            "available_bytes": current.available_bytes,
-        }
-
-    @app.put("/api/memory")
-    def put_memory(body: dict = Body(...)):
-        try:
-            with fleet.lock:
-                settings_mod.update_memory(body)
-                fleet.refresh_idle_settings()
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        return get_memory()
 
     @app.get("/api/attach")
     def get_attach_options():

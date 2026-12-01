@@ -14,7 +14,7 @@ This release adds model orchestration, scheduled inference, and new ways to buil
   escape untrusted UI metadata and usage values.
 - Remove colliding Polish translations and enforce duplicate-key, message-code, HTML-safety and plural-copy checks.
 - Harden Inspection, Benchmark, Calibration and Scheduled Batch lifecycles; preserve retries and stream validated Batch output.
-- Add optional Inspector and Backend manager injection to `create_app(...)`, and register MCP import/shortlisting through a dedicated route module.
+- Allow Inspector and Backend manager injection through `create_app(...)`; register MCP tools and system memory endpoints through dedicated routers.
 
 ## Models and inference
 
