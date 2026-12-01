@@ -17,7 +17,8 @@ from urllib.parse import urlsplit, urlunsplit
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
-from .jobs import Cancelled, child_environment, terminate
+from .fleet import ComparisonRunner
+from .jobs import Cancelled, _group_alive, child_environment, terminate
 
 ADDONS = {"media": "Media (image and audio)", "gguf": "GGUF (llama.cpp)", "finetune": "Fine-tuning (LoRA)"}
 ADDON_MODULES = {"media": ("PIL", "scipy", "torchvision"), "gguf": ("llama_cpp",), "finetune": ("peft",)}
@@ -339,7 +340,7 @@ class AddonManager:
         if getattr(fleet, "engine_addon_installing", False):
             raise RuntimeError("An Engine add-on installation is already running")
         if (
-            fleet.runners
+            any(not isinstance(runner, ComparisonRunner) for runner in fleet.runners.values())
             or fleet.temporary
             or fleet.downloads.any_alive()
             or fleet.inflight
@@ -435,6 +436,7 @@ class AddonManager:
                 job.check()
                 proc = subprocess.Popen(
                     command,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -451,15 +453,23 @@ class AddonManager:
                         if job.cancel.is_set():
                             terminate(proc)
                             return
+                        if os.name == "posix" and proc.poll() is not None and _group_alive(proc.pid):
+                            terminate(proc)
+                            return
 
-                threading.Thread(target=stop_on_cancel, name="basal-ui-engine-addon-cancel", daemon=True).start()
+                watcher = threading.Thread(target=stop_on_cancel, name="basal-ui-engine-addon-cancel", daemon=True)
+                watcher.start()
                 try:
                     for line in proc.stdout:
                         job.log.append(line.rstrip("\n"))
                     proc.wait()
                 finally:
                     finished.set()
-                    if proc.poll() is None:
+                    watcher.join()
+                    close_stdout = getattr(proc.stdout, "close", None)
+                    if close_stdout is not None:
+                        close_stdout()
+                    if proc.poll() is None or (os.name == "posix" and _group_alive(proc.pid)):
                         terminate(proc)
                 if job.cancel.is_set():
                     raise Cancelled()

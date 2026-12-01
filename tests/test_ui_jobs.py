@@ -85,6 +85,74 @@ def test_child_environment_never_inherits_admin_key(monkeypatch):
     assert environment["OTHER"] == "value"
 
 
+def test_join_waits_for_worker_startup_and_execution_without_leaking_threads(monkeypatch):
+    jobs = Jobs({})
+    pending_start, allow_start, target_started, release_target = (threading.Event() for _ in range(4))
+    startup_wait_entered, join_entered, join_done = (threading.Event() for _ in range(3))
+    original_start = threading.Thread.start
+    starter = threading.Thread(
+        target=lambda: jobs.start(
+            "join-race", None, "join race", lambda job: (target_started.set(), release_target.wait())
+        ),
+        name="starter",
+    )
+    job = joiner = None
+    result = []
+
+    def delayed_start(thread):
+        if thread.name == "basal-ui-join-race":
+            pending_start.set()
+            allow_start.wait()
+        original_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", delayed_start)
+    try:
+        original_start(starter)
+        assert pending_start.wait(2)
+        job = jobs.get("join-race")
+        assert job is not None and job.thread is not None
+        original_startup_wait = job.thread_started.wait
+
+        def observed_startup_wait(timeout=None):
+            startup_wait_entered.set()
+            return original_startup_wait(timeout)
+
+        monkeypatch.setattr(job.thread_started, "wait", observed_startup_wait)
+        assert jobs.join(0) == ["join-race"]
+
+        original_join = job.thread.join
+
+        def observed_join(timeout=None):
+            join_entered.set()
+            return original_join(timeout)
+
+        monkeypatch.setattr(job.thread, "join", observed_join)
+
+        def join_jobs():
+            result.extend(jobs.join(2))
+            join_done.set()
+
+        joiner = threading.Thread(target=join_jobs, name="joiner")
+        original_start(joiner)
+        assert startup_wait_entered.wait(2)
+        allow_start.set()
+        assert target_started.wait(2)
+        assert join_entered.wait(2)
+        assert not join_done.is_set()
+        release_target.set()
+        assert join_done.wait(2)
+        assert result == []
+    finally:
+        release_target.set()
+        allow_start.set()
+        for thread in (starter, joiner, job.thread if job is not None else None):
+            if thread is not None and thread.ident is not None:
+                thread.join(2)
+    assert not starter.is_alive()
+    assert joiner is not None and not joiner.is_alive()
+    assert job is not None and job.thread is not None and not job.thread.is_alive()
+
+
 def test_shutdown_join_waits_for_a_cancelled_job_and_reports_the_stuck_one():
     jobs = Jobs({})
     stuck_release = threading.Event()
