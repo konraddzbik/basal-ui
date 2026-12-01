@@ -999,6 +999,40 @@ def test_strip_media_handles_six_hundred_nested_metadata_objects():
     assert stripped == {"state": "deep"}
 
 
+def test_strip_media_handles_six_hundred_levels_at_recursion_limit_607():
+    import sys
+
+    request = {"state": "deep"}
+    for _ in range(600):
+        request = {"metadata": request}
+
+    previous_limit = sys.getrecursionlimit()
+    try:
+        sys.setrecursionlimit(607)
+        stripped = history_media.strip_media(request)
+    finally:
+        sys.setrecursionlimit(previous_limit)
+
+    for _ in range(600):
+        stripped = stripped["metadata"]
+    assert stripped == {"state": "deep"}
+
+
+def test_make_record_and_append_handle_nine_hundred_ninety_two_nested_objects(tmp_path):
+    request = {"state": "deep"}
+    for _ in range(992):
+        request = {"metadata": request}
+
+    item = make_record("m", "api", {"metadata": request}, 200, {}, 1)
+    history = History(tmp_path / "history.jsonl")
+    history.append(item)
+
+    saved = history.get(item["id"])["request"]["metadata"]
+    for _ in range(992):
+        saved = saved["metadata"]
+    assert saved == {"state": "deep"}
+
+
 def test_audio_paths_keep_legacy_decision_contexts_and_order():
     direct = {
         "input": [
