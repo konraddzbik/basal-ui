@@ -3,7 +3,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from basal_ui import paths, settings
+from basal_ui import engine, paths, settings
 from basal_ui.app import create_app
 from basal_ui.fleet import Fleet
 from basal_ui.hardware import Hardware
@@ -155,6 +155,23 @@ def test_paths_check_route_returns_path_facts_and_validation_errors(client, tmp_
     assert output.read_text(encoding="utf-8") == "untouched"
     assert client.post("/api/paths/check", json={"path": " ", "kind": "jsonl"}).status_code == 400
     assert client.post("/api/paths/check", json={"path": "\0", "kind": "jsonl"}).status_code == 400
+
+
+def test_paths_check_unknown_preset_error_shape(client, monkeypatch):
+    from basal import presets
+
+    monkeypatch.setitem(engine.FEATURES, "presets", lambda: True)
+    monkeypatch.setattr(presets, "names", lambda: ["known"])
+    response = client.post(
+        "/api/paths/check",
+        json={"path": "input.jsonl", "kind": "jsonl", "preset": "missing"},
+    )
+    assert response.status_code == 400
+    assert response.json() == {
+        "detail": "unknown preset 'missing'",
+        "code": "batch_preset_unknown",
+        "params": {"preset": "missing"},
+    }
 
 
 def test_preset_question_inspection_errors_are_reported_as_invalid_rows(monkeypatch):

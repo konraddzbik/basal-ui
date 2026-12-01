@@ -33,6 +33,7 @@ flowchart LR
 |---|---|
 | `basal_ui/` | Python package. Feature modules: `catalog`, `hardware`, `backends`, `options`, `calibration`, `bench`, `batch`, `inspect`, `auth`, `history`, `history_media`, `history_audio`, `storage`, `stats`, `settings`, `jobs`, `processes`, `updates` |
 | `basal_ui/static/` | Plain HTML/JS/CSS SPA with no build step. Basecoat, fonts, and vendor assets are bundled locally, with no CDN (ADR 0001) |
+| `basal_ui/routes/` | FastAPI route groups |
 | `basal_ui/examples/` | Bundled example requests, shipped as package-data |
 | `tests/` | Unit tests (`test_ui_<area>.py`, grouped by topic rather than one file per module) |
 | `tests/e2e/` | Real-model + Chromium release gate, opt-in |
@@ -71,7 +72,17 @@ After `make engine`, running `make install` restores the pinned Engine.
 ## Important Files
 
 - `basal_ui/__main__.py`: console entry point (`basal-ui`).
-- `basal_ui/app.py`: app factory, routes, lifespan, static mounting, `/viz` (embeds the Engine's inspection app).
+- `basal_ui/app.py`: composition root, lifespan, middleware, static mounting, `/viz`, and router registration.
+- `basal_ui/routes/server_tools.py`: MCP import and tool-shortlisting API router.
+- `basal_ui/routes/context.py` and `system.py`: shared route collaborators and system, memory, Backend, add-on, settings, and update routes.
+- `basal_ui/routes/models.py`: model lifecycle, attached-model, and model-option API router.
+- `basal_ui/routes/servers.py`: Decision servers, serving keys, Cascades, and Decisions API router.
+- `basal_ui/routes/workflows.py`: presets, benchmarks, calibration, fine-tuning, and batch API router.
+- `basal_ui/routes/schedules.py`: scheduled Batch API routes.
+- `basal_ui/routes/_shared.py`: route-group helpers for model preparation, calibration, and schedule validation.
+- `basal_ui/routes/inspection.py`: Inspection, path checking, and URL-fetch API routes.
+- `basal_ui/routes/history.py`: History, stats, traffic, and logs API routes.
+- `basal_ui/errors.py`: coded UI errors translated to stable API responses by the app.
 - `basal_ui/fleet.py`: `Runner` (one `basal-serve` child), `Fleet` (runners, downloads, logs, jobs, stats/history recording).
 - `basal_ui/processes.py`: shared subprocess-group startup, cancellation, and cleanup.
 - `basal_ui/gateway.py`, `basal_ui/compat.py`: external API and request-shape translation.

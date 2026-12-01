@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from basal_ui import calibration, catalog, processes, settings
 from basal_ui.app import create_app
 from basal_ui.catalog import Variant
+from basal_ui.errors import CodedError
 from basal_ui.fleet import Fleet, Runner, rss_by_pgid
 from basal_ui.hardware import Hardware
 from basal_ui.history import History
@@ -104,8 +105,57 @@ def app_for(tmp_path, items, hw=HW, fleet=None, memory_providers=None, allowed_h
     return app, fleet
 
 
+def test_coded_error_handler_preserves_params(tmp_path):
+    app, _ = app_for(tmp_path, [])
+
+    def fail():
+        raise CodedError(
+            409, "test_error", "operation refused", params={"message": "operation refused", "item": "model"}
+        )
+
+    app.add_api_route("/_test/coded-error", fail, methods=["GET"])
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.get("/_test/coded-error")
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "operation refused",
+        "code": "test_error",
+        "params": {"message": "operation refused", "item": "model"},
+    }
+
+
 def states(client):
     return {m["id"]: m["state"] for m in client.get("/api/status").json()["models"]}
+
+
+def test_create_app_uses_injected_inspector(tmp_path):
+    class FakeInspector:
+        def bind(self, _loop):
+            pass
+
+        def stop(self):
+            pass
+
+        def explainer(self):
+            raise RuntimeError("injected inspector")
+
+    app = create_app(inspector=FakeInspector())
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.get("/viz/api/info")
+    assert response.status_code == 503
+    assert response.json() == {"error": "injected inspector"}
+
+
+def test_create_app_uses_injected_backends(tmp_path):
+    class FakeBackends:
+        def inventory(self, refresh=False):
+            return {"source": "injected"}
+
+    app = create_app(backends=FakeBackends())
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.get("/api/backends")
+    assert response.json() == {"source": "injected"}
 
 
 def test_examples_include_a_full_request_of_every_advanced_type(tmp_path):
@@ -2927,8 +2977,8 @@ def test_attached_removal_waits_for_jobs_and_retains_corrupt_directory(tmp_path,
 
 
 def test_attached_directory_cleanup_does_not_block_status_requests(tmp_path, monkeypatch):
-    from basal_ui import app as app_module
     from basal_ui import engine
+    from basal_ui.routes import models as models_routes
 
     models = tmp_path / "models"
     settings.set_models_dir(str(models))
@@ -2952,7 +3002,7 @@ def test_attached_directory_cleanup_does_not_block_status_requests(tmp_path, mon
     monkeypatch.setattr(engine, "feature", lambda name: name == "attach")
     app, fleet = app_for(tmp_path, [MINI])
     entered, release, status_done = threading.Event(), threading.Event(), threading.Event()
-    real_rmtree = app_module.shutil.rmtree
+    real_rmtree = models_routes.shutil.rmtree
     responses = []
 
     def held_rmtree(path):
@@ -2960,7 +3010,7 @@ def test_attached_directory_cleanup_does_not_block_status_requests(tmp_path, mon
         assert release.wait(5)
         return real_rmtree(path)
 
-    monkeypatch.setattr(app_module.shutil, "rmtree", held_rmtree)
+    monkeypatch.setattr(models_routes.shutil, "rmtree", held_rmtree)
     deleting = status = None
     try:
         with TestClient(app, base_url="http://127.0.0.1") as client:
@@ -3345,8 +3395,8 @@ def test_attached_certification_requires_active_matching_thresholds(tmp_path, mo
 
 
 def test_attached_partial_cleanup_reports_retained_staging(tmp_path, monkeypatch):
-    from basal_ui import app as app_module
     from basal_ui import engine
+    from basal_ui.routes import models as models_routes
 
     settings.set_models_dir(str(tmp_path / "models"))
     model = "attached/qwen-qwen3-4b"
@@ -3371,7 +3421,7 @@ def test_attached_partial_cleanup_reports_retained_staging(tmp_path, monkeypatch
         }
     )
     monkeypatch.setattr(engine, "feature", lambda name: name == "attach")
-    real_rmtree = app_module.shutil.rmtree
+    real_rmtree = models_routes.shutil.rmtree
 
     def fail_after_partial(path, *args, **kwargs):
         path = Path(path)
@@ -3381,7 +3431,7 @@ def test_attached_partial_cleanup_reports_retained_staging(tmp_path, monkeypatch
             raise OSError("cleanup failed")
         return real_rmtree(path, *args, **kwargs)
 
-    monkeypatch.setattr(app_module.shutil, "rmtree", fail_after_partial)
+    monkeypatch.setattr(models_routes.shutil, "rmtree", fail_after_partial)
     app, fleet = app_for(tmp_path, [MINI])
     with TestClient(app, base_url="http://127.0.0.1") as client:
         response = client.delete(f"/api/attach/{model}")
