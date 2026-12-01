@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import time
+from functools import partial
 from pathlib import Path
 
 import anyio
@@ -14,6 +15,9 @@ from .. import catalog, engine
 from .. import options as load_options
 from ..errors import CodedError
 from ..fetch import FetchError
+from ._shared import check_attached_calibration as shared_check_attached_calibration
+from ._shared import find_variant as shared_find_variant
+from ._shared import prepare as shared_prepare
 from .context import AppContext
 
 
@@ -26,14 +30,14 @@ def create_router(context: AppContext):
     feature_refusal = context.feature_refusal
     preset_fetch_manager = context.preset_fetch_manager
     examples = context.examples_fn
-    find_variant = context.find_variant
+    find_variant = partial(shared_find_variant, context)
     hw = context.hw
     downloaded = context.downloaded
     calibration_settings = context.calibration_settings
-    prepare = context.prepare
+    prepare = partial(shared_prepare, context)
     calibration_fit_settings = context.calibration_fit_settings
     calibrations_response = context.calibrations_response
-    check_attached_calibration = context.check_attached_calibration
+    check_attached_calibration = partial(shared_check_attached_calibration, context)
     AttachedCalibrationMetadataError = context.attached_calibration_error
     finetune_manager = context.finetune_manager
 
@@ -772,7 +776,7 @@ def create_router(context: AppContext):
                     400,
                     "batch_preset_unknown",
                     f"unknown preset {preset!r}",
-                    params={"params": {"preset": str(preset)}},
+                    params={"preset": str(preset)},
                 )
         if not isinstance(lang, str) or lang not in ("auto", "pl", "en"):
             raise CodedError(400, "batch_language_invalid", "lang must be one of auto, pl, en")
@@ -811,7 +815,7 @@ def create_router(context: AppContext):
                     400,
                     "batch_state_invalid",
                     f"{source.name}: line {n} state must be a string",
-                    params={"params": {"file": source.name, "line": n}},
+                    params={"file": source.name, "line": n},
                 )
             items.append((n, item))
         if not lines:

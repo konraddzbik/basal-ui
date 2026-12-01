@@ -11,12 +11,6 @@ class AppContext:
     hardware_fn: object
     memory_providers: object
     feature_refusal: object = None
-    all_variants: object = None
-    find_variant: object = None
-    check_attached_calibration: object = None
-    prepare: object = None
-    attached_uncalibrated: object = None
-    full_status: object = None
     hw: object = None
     inspectable: object = None
     finetune_manager: object = None
@@ -24,7 +18,6 @@ class AppContext:
     resolve_shipped_calibration: object = None
     adapter_calibration_summary: object = None
     attached_calibration_error: object = None
-    settings_mod: object = None
     catalog_fn: object = None
     gateway: object = None
     inspector: object = None

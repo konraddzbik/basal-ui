@@ -11,7 +11,6 @@ crashed or unloaded model never takes the UI down.
 import argparse
 import asyncio
 import base64
-import dataclasses
 import ipaddress
 import json
 import sys
@@ -22,13 +21,12 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import catalog, engine, hardware, memory, settings
-from . import options as load_options
+from . import catalog, hardware, memory, settings
 from .addons import AddonManager
 from .errors import CodedError
 from .fetch import FetchManager
@@ -37,10 +35,12 @@ from .gateway import Gateway
 from .history import History
 from .memory_sampler import MemorySampler
 from .routes._shared import adapter_calibration_summary as shared_adapter_calibration_summary
+from .routes._shared import all_variants as shared_all_variants
 from .routes._shared import calibration_fit_settings as shared_calibration_fit_settings
 from .routes._shared import calibration_settings as shared_calibration_settings
 from .routes._shared import calibrations_response as shared_calibrations_response
 from .routes._shared import downloaded as shared_downloaded
+from .routes._shared import prepare as shared_prepare
 from .routes._shared import resolve_shipped_calibration as shared_resolve_shipped_calibration
 from .routes.context import AppContext
 from .routes.history import create_router as create_history_router
@@ -220,85 +220,6 @@ def create_app(
         def __init__(self, detail):
             super().__init__(400, "attached_calibration_metadata", detail)
 
-    def check_attached_calibration(variant, path, options):
-        if variant.family != "attached":
-            return
-        if not engine.feature("attach"):
-            raise ValueError("attached models need engine 2.5")
-        if not path:
-            return
-        from basal.server import calibration_mismatch
-
-        from . import calibration
-
-        local = Path(variant.local_dir) if variant.local_dir else None
-        if local is None or local.parent.is_symlink() or local.is_symlink():
-            raise ValueError("attached model files are missing")
-        cal = calibration.load(path)
-        fitted = cal.get("fitted_on")
-        try:
-            metadata = json.loads((local / "basal.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError) as exc:
-            raise AttachedCalibrationMetadataError(f"attached model metadata is missing or invalid: {exc}") from exc
-        if not isinstance(metadata, dict):
-            raise AttachedCalibrationMetadataError("attached model metadata must be an object")
-        if catalog.is_downloaded(variant, settings_mod.models_dir()) is None:
-            raise ValueError("attached model files are missing")
-        adapter = None
-        if options.get("adapter"):
-            from types import SimpleNamespace
-
-            from basal.adapter import identity
-
-            try:
-                adapter = SimpleNamespace(identity=identity(options["adapter"]))
-            except SystemExit as exc:
-                raise ValueError(str(exc)) from exc
-        if (
-            not isinstance(fitted, dict)
-            or not fitted.get("model")
-            or calibration_mismatch(cal, str(local), local, **({"adapter": adapter} if adapter else {}))
-            or cal.get("prompt", 1) != metadata.get("prompt")
-        ):
-            raise ValueError("calibration was not fitted for this attached model and prompt format")
-
-    def prepare(variant, media, options):
-        """(assessment, the non-default load options) of a load; ValueError says why this machine cannot load it so:
-        an unavailable mode, invalid options, or a variant the default mode cannot serve."""
-        if variant.family == "attached" and not engine.feature("attach"):
-            raise ValueError("attached models need engine 2.5")
-        current = hw()
-        assessment = catalog.assess(variant, current)
-        merged = load_options.validate(options, assessment.mode, media)
-        local = catalog.is_downloaded(variant, settings_mod.models_dir(), revision=merged.get("revision"))
-        finetune_manager.check_adapter(variant.id, local, merged.get("adapter"))
-        check_attached_calibration(variant, settings_mod.calibration_selection().get(variant.id), merged)
-        if variant.family == "attached" and merged.get("revision") not in (None, variant.cache_revision):
-            raise ValueError("attached model revision cannot be changed")
-        if media:
-            modes = {m["mode"]: m for m in load_options.available_media_modes(assessment, current)}
-            chosen = modes.get(merged["mode"] or "eager")
-            if chosen is None:
-                raise ValueError("--media on needs --mode eager or vllm (the media paths of basal-omni)")
-            if not chosen["available"]:
-                raise ValueError(chosen["reason"])
-            assessment = dataclasses.replace(assessment, mode=merged["mode"] or "eager")
-        elif merged["mode"]:
-            mode = next(
-                m for m in load_options.available_modes(variant, current, assessment) if m["mode"] == merged["mode"]
-            )
-            if not mode["available"]:
-                raise ValueError(f"--mode {merged['mode']}: {mode['reason']}")
-            assessment = dataclasses.replace(assessment, mode=merged["mode"])
-        elif not assessment.runnable:
-            raise ValueError(assessment.reason)
-        load_options.check_combination(variant, current, merged, assessment.mode, media)
-        sized = catalog.assess(variant, current, {**merged, "mode": assessment.mode})
-        assessment = dataclasses.replace(
-            assessment, est_memory_bytes=sized.est_memory_bytes, fit=sized.fit, fit_now=sized.fit_now
-        )
-        return assessment, load_options.non_default(merged)
-
     auto_load_stop = threading.Event()
     auto_load_lock = threading.Lock()
     decision_server_lock = threading.Lock()
@@ -401,6 +322,11 @@ def create_app(
 
     app.include_router(create_server_tools_router(mcp_importer))
     route_context = AppContext(fleet, settings_mod, stats, hardware_fn, memory_providers)
+    route_context.catalog_fn = catalog_fn
+    route_context.finetune_manager = finetune_manager
+    route_context.attached_calibration_error = AttachedCalibrationMetadataError
+    all_variants = partial(shared_all_variants, route_context)
+    prepare = partial(shared_prepare, route_context)
     downloaded = partial(shared_downloaded, route_context)
 
     app.state.schedules = schedules
@@ -520,18 +446,6 @@ def create_app(
     def index():
         return FileResponse(STATIC / "index.html")
 
-    def all_variants(cache_dir=None, refresh=False):
-        variants, source = catalog_fn(cache_dir=cache_dir or settings_mod.models_dir(), refresh=refresh)
-        variants = [*variants, *catalog.attached_variants(settings_mod.attached_models(), settings_mod.models_dir())]
-        return variants, source
-
-    def find_variant(model_id):
-        variants, _ = all_variants()
-        variant = next((v for v in variants if v.id == model_id), None)
-        if variant is None:
-            raise HTTPException(400, f"unknown model {model_id!r}")
-        return variant
-
     from .backends import Manager as BackendManager
 
     backend_manager = (
@@ -549,22 +463,14 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
-    route_context.catalog_fn = catalog_fn
     route_context.gateway = gateway
     route_context.inspector = inspector
     route_context.feature_refusal = feature_refusal
-    route_context.all_variants = all_variants
-    route_context.find_variant = find_variant
-    route_context.check_attached_calibration = check_attached_calibration
-    route_context.prepare = prepare
     route_context.hw = hw
     route_context.inspectable = inspectable
-    route_context.finetune_manager = finetune_manager
     route_context.calibration_settings = partial(shared_calibration_settings, route_context)
     route_context.resolve_shipped_calibration = partial(shared_resolve_shipped_calibration, route_context)
     route_context.adapter_calibration_summary = partial(shared_adapter_calibration_summary, route_context)
-    route_context.attached_calibration_error = AttachedCalibrationMetadataError
-    route_context.settings_mod = settings
     route_context.preset_fetch_manager = preset_fetch_manager
     route_context.examples_fn = examples
     route_context.downloaded = downloaded

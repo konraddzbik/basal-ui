@@ -1,6 +1,7 @@
 """Inspection and utility API routes."""
 
 import threading
+from functools import partial
 
 import anyio
 from fastapi import APIRouter, Body, HTTPException, Request
@@ -9,6 +10,7 @@ from .. import catalog, engine
 from .. import options as load_options
 from ..errors import CodedError
 from ..fetch import FetchError
+from ._shared import find_variant as shared_find_variant
 from .context import AppContext
 
 
@@ -18,7 +20,7 @@ def create_router(context: AppContext):
     fleet = context.fleet
     settings_mod = context.settings
     inspector = context.inspector
-    find_variant = context.find_variant
+    find_variant = partial(shared_find_variant, context)
     hw = context.hardware_fn
     inspectable = context.inspectable
     downloaded = context.downloaded
@@ -146,7 +148,7 @@ def create_router(context: AppContext):
                     400,
                     "batch_preset_unknown",
                     f"unknown preset {preset!r}",
-                    params={"params": {"preset": str(preset)}},
+                    params={"preset": str(preset)},
                 )
         else:
             preset = None
