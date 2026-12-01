@@ -4,17 +4,18 @@ on:
     tags: ["v*"]
 
 permissions:
-  checks: read
+  contents: read
 
 jobs:
   build:
     permissions:
       contents: read
-      checks: read
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
       prerelease: ${{ steps.version.outputs.prerelease }}
+
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -30,12 +31,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs" \
-            --jq '[.check_runs[] | select(.name == "ci-ok" and .status == "completed" and .conclusion == "success")] | length' \
-            | grep -qx '[1-9][0-9]*' || {
-              echo "ci-ok has not succeeded for $GITHUB_SHA"
-              exit 1
-            }
+          runs="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/release-ci.yml/runs?head_sha=$GITHUB_SHA&per_page=100" --jq '.workflow_runs[].id')"
+          while IFS= read -r run_id; do
+            [ -n "$run_id" ] || continue
+            if gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" \
+              --jq '[.jobs[] | select(.name == "ci-ok" and .status == "completed" and .conclusion == "success")] | length' \
+              | grep -q '^1$'; then
+              echo "release-ci ci-ok succeeded for $GITHUB_SHA"
+              exit 0
+            fi
+          done <<< "$runs"
+          echo "release-ci ci-ok has not succeeded for $GITHUB_SHA"
+          exit 1
+
       - name: Validate the version and classify the release
         id: version
         run: |
@@ -60,28 +68,19 @@ jobs:
       - run: uv build
       - name: Check wheel package data and smoke-install both distributions
         run: |
-          uv run --no-project --python 3.13 python - <<'PY'
-          import fnmatch
-          import tomllib
-          import zipfile
-          from pathlib import Path
-
-          wheel, = Path("dist").glob("*.whl")
-          with zipfile.ZipFile(wheel) as archive:
-              files = set(archive.namelist())
-          package_data = tomllib.loads(Path("pyproject.toml").read_text())["tool"]["setuptools"]["package-data"]
-          for package, patterns in package_data.items():
-              for pattern in patterns:
-                  glob = f"{package}/{pattern}"
-                  if not any(fnmatch.fnmatchcase(name, glob) for name in files):
-                      raise SystemExit(f"wheel is missing package-data pattern {glob}")
-          PY
-          uv venv /tmp/smoke-wheel
-          uv pip install --python /tmp/smoke-wheel/bin/python dist/*.whl
-          /tmp/smoke-wheel/bin/python -c "import importlib.resources as r; assert (r.files('basal_ui')/'static/index.html').is_file()"
-          uv venv /tmp/smoke-sdist
-          uv pip install --python /tmp/smoke-sdist/bin/python dist/*.tar.gz
-          /tmp/smoke-sdist/bin/python -c "import importlib.resources as r; assert (r.files('basal_ui')/'static/index.html').is_file()"
+          uv run --no-project --python 3.13 python scripts/check_package_data.py dist/*.whl
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          uv venv --python 3.13 "$smoke/wheel"
+          uv pip install --python "$smoke/wheel/bin/python" dist/*.whl
+          mkdir "$smoke/wheel-outside"
+          cd "$smoke/wheel-outside"
+          "$smoke/wheel/bin/python" -I -c "import basal_ui.app; import importlib.resources as r; assert (r.files('basal_ui')/'static/index.html').is_file()"
+          uv venv --python 3.13 "$smoke/sdist"
+          uv pip install --python "$smoke/sdist/bin/python" "$GITHUB_WORKSPACE"/dist/*.tar.gz
+          mkdir "$smoke/sdist-outside"
+          cd "$smoke/sdist-outside"
+          "$smoke/sdist/bin/python" -I -c "import basal_ui.app; import importlib.resources as r; assert (r.files('basal_ui')/'static/index.html').is_file()"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: dist

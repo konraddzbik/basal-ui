@@ -34,7 +34,7 @@ engine:
 	fi
 
 engine-pin:
-	@eval "$$PYTHON -c 'from basal_ui.engine import PINNED_RELEASE; print(PINNED_RELEASE)'"
+	@eval "set -- $$PYTHON"; "$$@" -c 'from basal_ui.engine import PINNED_RELEASE; print(PINNED_RELEASE)'
 
 lint:
 	"$$UV" run --no-sync ruff check . && "$$UV" run --no-sync ruff format --check .
@@ -49,7 +49,7 @@ e2e:
 	BASAL_E2E=1 "$$UV" run --no-sync pytest tests/e2e $(ARGS)
 
 run:
-	eval "$$PYTHON -m basal_ui $(ARGS)"
+	eval "set -- $$PYTHON"; "$$@" -m basal_ui $(ARGS)
 
 screenshots:
 	"$$UV" run --no-sync python scripts/screenshots.py

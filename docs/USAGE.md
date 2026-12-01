@@ -8,6 +8,16 @@ marked **community**; suggestions use the official ones only. A weights-only GGU
 tokenizer, prompt format and calibration of its base repository (the model card's `base_model`, pinned to its
 `base_model_revision` when the card has one; `--model <base> --gguf <file>`), whose small metadata files are downloaded
 with it; one whose card names no base model is listed as not runnable.
+## Install
+
+Until 0.2.0 is published to PyPI, install the release candidate from the [README source instructions](../README.md#install). The latest PyPI release remains 0.1.0; use its separate install instructions for that stable release.
+
+```bash
+make run ARGS='--port 7860'           # then open http://127.0.0.1:7860
+```
+
+The Engine install takes the extra of the machine (`basal[mlx]`, `basal[gguf]`, `basal[fp8]`, `basal[vllm]`, …).
+The UI's separate `mcp` extra enables its API server's MCP endpoint; `make install` includes it.
 
 ## Attached models
 
@@ -23,15 +33,6 @@ attachment controls because it has no `basal-attach`. If cleanup fails after rem
 directory so you can inspect and recover its remaining files. Format 1 is the default; format 2 is available only when the
 tokenizer passes the Engine validation. If an Attached model's active calibration or identity changes, previously
 displayed Playground and comparison certification evidence is invalidated until you run a new Decision.
-
-For the 0.2.0 release candidate, install from the [README's source instructions](../README.md#install). The latest published PyPI package is still 0.1.0; use its separate install instructions for that stable release.
-
-```bash
-make run ARGS='--port 7860'           # then open http://127.0.0.1:7860
-```
-
-The Engine install takes the extra of the machine (`basal[mlx]`, `basal[gguf]`, `basal[fp8]`, `basal[vllm]`, …).
-The UI's separate `mcp` extra enables its API server's MCP endpoint; `make install` includes it.
 
 The Studio layout opens **Dashboard** (`#dashboard`) by default. The top navigation also contains **Models**,
 **Playground** and **History**; **Tools** opens **Model manager**, **Hardware**, **Batch**, **Inspect**, **Backends**,
@@ -466,7 +467,8 @@ Open **Batch → Schedules** to choose a loaded model, input and output folders,
 
 A model that is not loaded produces a skipped history record; the scheduler never loads it. Scheduled Decisions appear in History and Usage with source `schedule`, while native manual Batch retains its existing behavior. The Jobs area and `job:batch` log show progress and support cancellation. **Run now** ignores pause and timing but respects processed-file and overwrite protection. Daily catch-up runs at most one missed slot; it does not replay every missed day. Pause, edit, resume and delete affect future work; a job already running can finish. Three consecutive errors pause the schedule; edit or resume clears that streak. Change an input to make a failed or cancelled file eligible again. If basal-ui stops after publishing an output but before saving its run record, the next start recovers that checkpoint and marks its duration unknown.
 
-The scheduler runs only while basal-ui is running. Instances sharing a settings file take turns running scheduled work. If another instance is running a scheduled Batch, **Run now** asks you to retry after it finishes. Definitions, scan clocks and processed signatures survive restarts separately from size-rotated run history. Folder and first-request checks are advisory: files and permissions can change before execution. Comparison models require the separate Comparison feature (PR 60) to be available. Requests with fields basal-run would discard or that the Comparison model does not support are rejected before any request is sent to the upstream server. An accepted scan resumes its remaining files in their original order after a restart. Files arriving later wait for the next interval unless you select Run now. If a resumed scan cannot inspect its folders, it records a failure and waits for its normal cadence before trying again.
+The scheduler runs only while basal-ui is running. Instances sharing a settings file take turns running scheduled work. If another instance is running a scheduled Batch, **Run now** asks you to retry after it finishes. Definitions, scan clocks and processed signatures survive restarts separately from size-rotated run history. Folder and first-request checks are advisory: files and permissions can change before execution. Comparison models require the separate Comparison feature to be available. Requests with fields basal-run would discard or that the Comparison model does not support are rejected before any request is sent to the upstream server. An accepted scan resumes its remaining files in their original order after a restart. Files arriving later wait for the next interval unless you select Run now. If a resumed scan cannot inspect its folders, it records a failure and waits for its normal cadence before trying again.
+
 
 ![Read-only Batch path inspector](images/batch.png)
 

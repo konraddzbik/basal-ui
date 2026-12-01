@@ -24,7 +24,14 @@ from playwright.sync_api import sync_playwright
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "docs" / "images"
 PORT = None
+GATEWAY_PORT = None
 URL = None
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 def api(method, path, **kwargs):
@@ -34,10 +41,11 @@ def api(method, path, **kwargs):
 
 
 def start(tmp):
-    global PORT, URL
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        PORT = sock.getsockname()[1]
+    global PORT, GATEWAY_PORT, URL
+    PORT = free_port()
+    GATEWAY_PORT = free_port()
+    while GATEWAY_PORT == PORT:
+        GATEWAY_PORT = free_port()
     URL = f"http://127.0.0.1:{PORT}"
     env = {**os.environ, "BASAL_UI_CONFIG": str(Path(tmp) / "settings.json"), "HF_HUB_OFFLINE": "1"}
     proc = subprocess.Popen([sys.executable, "-m", "basal_ui", "--port", str(PORT)], env=env, start_new_session=True)
@@ -48,24 +56,85 @@ def start(tmp):
                 raise SystemExit(f"basal-ui exited ({proc.returncode})")
             try:
                 api("GET", "/api/status")
-                return proc
             except httpx.HTTPError:
                 time.sleep(0.5)
+                continue
+            api("PUT", "/api/serve", json={"port": GATEWAY_PORT})
+            gateway = api("POST", "/api/serve/restart")
+            if not gateway.get("running") or gateway.get("port") != GATEWAY_PORT:
+                raise SystemExit(f"API server did not start on {GATEWAY_PORT}")
+            return proc
         raise SystemExit("basal-ui did not answer /api/status within 60 s")
     except BaseException:
         stop(proc)
         raise
 
 
-def stop(proc):
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(proc.pid, signal.SIGTERM)
+def _descendant_groups(pid):
+    output = subprocess.run(["ps", "-eo", "pid=,ppid=,pgid="], capture_output=True, text=True, check=True).stdout
+    parents, groups = {}, {}
+    for line in output.splitlines():
+        process, parent, group = map(int, line.split())
+        parents[process] = parent
+        groups[process] = group
+    descendants = {pid}
+    while True:
+        children = {process for process, parent in parents.items() if parent in descendants} - descendants
+        if not children:
+            break
+        descendants.update(children)
+    return {groups[process] for process in descendants if process in groups}
+
+
+def _group_alive(pgid):
     try:
-        proc.wait(30)
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def _wait_groups(groups, timeout):
+    deadline = time.monotonic() + timeout
+    while any(_group_alive(group) for group in groups):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def stop(proc):
+    if os.name == "posix":
+        try:
+            groups = {proc.pid, *_descendant_groups(proc.pid)}
+        except (OSError, subprocess.SubprocessError):
+            groups = {proc.pid}
+        for group in groups:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(group, signal.SIGTERM)
+    else:
+        proc.terminate()
+        groups = ()
+    try:
+        proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        if os.name == "posix":
+            for group in groups:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(group, signal.SIGKILL)
+        else:
+            proc.kill()
         proc.wait()
+        if os.name == "posix":
+            _wait_groups(groups, 5)
+        return
+    if os.name == "posix" and not _wait_groups(groups, 5):
+        for group in groups:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(group, signal.SIGKILL)
+        _wait_groups(groups, 5)
 
 
 MODEL = "Remek/basal-2.0-mini"

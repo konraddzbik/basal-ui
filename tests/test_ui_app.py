@@ -438,10 +438,7 @@ def test_download_runs_without_a_model_and_reports_progress_then_errors(tmp_path
         assert client.get("/api/status").json()["downloads"][MINI.repo]["error"] == "disk full"
 
 
-def test_screenshot_start_timeout_cleans_process_groups(tmp_path, monkeypatch):
-    if os.name != "posix":
-        pytest.skip("process-group lifecycle is POSIX-specific")
-
+def _screenshot_script(monkeypatch):
     playwright = types.ModuleType("playwright")
     playwright.__path__ = []
     sync_api = types.ModuleType("playwright.sync_api")
@@ -452,32 +449,61 @@ def test_screenshot_start_timeout_cleans_process_groups(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location("screenshots", script_path)
     script = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(script)
+    return script
 
+
+def test_screenshot_start_uses_distinct_loopback_ports(tmp_path, monkeypatch):
+    script = _screenshot_script(monkeypatch)
+    ports = iter([32100, 32101])
+    monkeypatch.setattr(script, "free_port", lambda: next(ports))
+    process = SimpleNamespace(pid=1234, poll=lambda: None)
+    command = []
+    monkeypatch.setattr(script.subprocess, "Popen", lambda args, **kwargs: command.extend(args) or process)
+    calls = []
+
+    def api(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        if path == "/api/serve/restart":
+            return {"running": True, "port": script.GATEWAY_PORT}
+        return {}
+
+    monkeypatch.setattr(script, "api", api)
+    assert script.start(tmp_path) is process
+    assert script.PORT == 32100 and script.GATEWAY_PORT == 32101
+    assert command[command.index("--port") + 1] == "32100"
+    assert calls == [
+        ("GET", "/api/status", {}),
+        ("PUT", "/api/serve", {"json": {"port": 32101}}),
+        ("POST", "/api/serve/restart", {}),
+    ]
+
+
+def test_screenshot_start_timeout_cleans_process_groups(tmp_path, monkeypatch):
+    if os.name != "posix":
+        pytest.skip("process-group lifecycle is POSIX-specific")
+
+    script = _screenshot_script(monkeypatch)
     process = SimpleNamespace(pid=1234, poll=lambda: None, wait=lambda timeout=None: None)
     command = []
-    monkeypatch.setattr(
-        script,
-        "subprocess",
-        SimpleNamespace(
-            Popen=lambda args, **kwargs: command.extend(args) or process, TimeoutExpired=subprocess.TimeoutExpired
-        ),
-    )
+    monkeypatch.setattr(script.subprocess, "Popen", lambda args, **kwargs: command.extend(args) or process)
+    monkeypatch.setattr(script.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout=""))
     monotonic = iter([0.0, 61.0])
-    monkeypatch.setattr(script, "time", SimpleNamespace(monotonic=lambda: next(monotonic)))
+    monkeypatch.setattr(script, "time", SimpleNamespace(monotonic=lambda: next(monotonic, 62.0)))
+
     signals = []
 
     def kill_group(pid, signum):
         signals.append(signum)
         raise ProcessLookupError
 
-    monkeypatch.setattr(script, "os", SimpleNamespace(environ=os.environ, killpg=kill_group))
+    monkeypatch.setattr(script, "os", SimpleNamespace(name="posix", environ=os.environ, killpg=kill_group))
     with pytest.raises(SystemExit, match="did not answer /api/status"):
         script.start(tmp_path)
     assert command[command.index("--port") + 1] == str(script.PORT)
     assert f"http://127.0.0.1:{script.PORT}" == script.URL
-    assert signals == [signal.SIGTERM]
+    assert signals[0] == signal.SIGTERM
 
-    waits = [subprocess.TimeoutExpired("basal-ui", 30), 0]
+    waits = [subprocess.TimeoutExpired("basal-ui", 10), 0]
 
     def wait(timeout=None):
         result = waits.pop(0)
@@ -487,8 +513,37 @@ def test_screenshot_start_timeout_cleans_process_groups(tmp_path, monkeypatch):
 
     process.wait = wait
     script.stop(process)
+    assert signals[-3:] == [signal.SIGTERM, signal.SIGKILL, 0]
 
-    assert signals[-2:] == [signal.SIGTERM, signal.SIGKILL]
+
+def test_screenshot_stop_kills_descendant_process_groups(monkeypatch):
+    if os.name != "posix":
+        pytest.skip("process-group lifecycle is POSIX-specific")
+
+    script = _screenshot_script(monkeypatch)
+    child = (
+        "import os,signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "print(os.getpid(), flush=True); signal.pause()"
+    )
+    parent = (
+        "import subprocess,sys,time; "
+        f"subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session=True); "
+        "time.sleep(60)"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", parent],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        child_pid = int(process.stdout.readline())
+        try:
+            script.stop(process)
+            assert not script._group_alive(child_pid)
+        finally:
+            if process.poll() is None:
+                script.stop(process)
 
 
 def test_startup_timeout_kills_child_process_group(tmp_path, monkeypatch):
