@@ -3071,7 +3071,7 @@ function showView(hash, updateHash=false) {
   $('.nav-tools').open=false;
   $('.appearance-controls details').open=false;
   StudioShell.onView(name,arg);
-  if(name==='manager')selectManagerTab(arg);
+  if(name==='manager'&&arg)selectManagerTab(arg);
   if(name==='batch')document.dispatchEvent(new Event('batch:view'));
   if(name!=='dashboard'){trafficGeneration++;trafficPending=false;if(changed)scheduleStatusPoll();}
   else if(!wasDashboard)refreshStatus();

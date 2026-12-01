@@ -91,7 +91,12 @@
       try {
         const {schedules} = await api('/api/schedules');
         if(view.hidden||panel.hidden)return;
-        const data = await Promise.all(schedules.map(async spec => ({spec, runs:await api(`/api/schedules/${encodeURIComponent(spec.id)}/runs`)})));
+        const data = await Promise.all(schedules.map(async spec => {
+          const fresh=await api(`/api/schedules/${encodeURIComponent(spec.id)}/runs`), previous=latest?.find(item=>item.spec.id===spec.id)?.runs;
+          if(!previous)return {spec,runs:fresh};
+          const seen=new Set(fresh.runs.map(run=>run.run_id)), retained=previous.runs.filter(run=>!seen.has(run.run_id));
+          return {spec,runs:{...fresh,runs:[...fresh.runs,...retained],next_cursor:retained.length?previous.next_cursor:fresh.next_cursor}};
+        }));
         if(view.hidden||panel.hidden)return;
         latest = data; if (force) listSignature = ''; draw(data);
       } catch (error) { $('#scheduleError').textContent = t('Unable to save or load schedules. Details: {details}',{details:error.message}); $('#scheduleError').hidden = false; }

@@ -187,10 +187,21 @@ def test_batch_stop_help_is_in_batch(options_page):
 
 def test_global_shortcuts_ignore_open_dialog(options_page):
     page = options_page
-    page.evaluate("() => document.querySelector('#shortcutsDialog').showModal()")
+    page.evaluate(
+        """() => {
+          window.shortcutSendCount=0;
+          $('#sendButton').addEventListener('click',()=>window.shortcutSendCount++);
+          $('#playground').hidden=false;
+          $('#confirmDialog').showModal();
+        }"""
+    )
     page.keyboard.press("Alt+3")
+    page.keyboard.press("?")
+    page.keyboard.press("Control+Enter")
     assert page.evaluate("() => location.hash") == "#models"
-    sync_api.expect(page.locator("#shortcutsDialog")).to_be_visible()
+    assert page.locator("#confirmDialog").evaluate("(node) => node.open")
+    assert not page.locator("#shortcutsDialog").evaluate("(node) => node.open")
+    assert page.evaluate("() => window.shortcutSendCount") == 0
 
 
 def test_nested_api_failure_keeps_code_and_params(options_page):
@@ -203,33 +214,36 @@ def test_nested_api_failure_keeps_code_and_params(options_page):
         ),
     )
     result = page.evaluate(
-        "() => api('/api/nested-failure').catch(error => ({code:error.code,params:error.params,message:error.message}))"
+        "() => api('/api/nested-failure').catch(error => ({code:error.code,params:error.params,message:error.message,detail:error.detail}))"
     )
     assert result["code"] == "NESTED"
     assert result["params"] == {"count": 3}
+    assert result["detail"] == "nested failure"
     assert "nested failure" in result["message"]
 
 
 def test_history_row_expands_and_closes_without_duplicate_fetch(options_page):
     page = options_page
     requests = []
-    page.route(
-        "**/api/history/decision-1",
-        lambda route: (
-            requests.append(route.request.url),
-            route.fulfill(json={"request": {"state": "hello"}, "response": {"answer": "yes"}}),
-        ),
-    )
+
+    def history(route):
+        route.fulfill(json={"request": {"state": "hello"}, "response": {"answer": "yes"}})
+
+    page.on("request", lambda request: requests.append(request.url) if "decision-1" in request.url else None)
+    page.route("**/api/history/decision-1", history)
     page.evaluate("() => {document.querySelector('#history').hidden=false}")
-    page.evaluate(
-        """() => {
-          const host=document.querySelector('#historyTable');
-          host.innerHTML='<table><tbody><tr class="history-row" data-history="decision-1"><td><button class="history-open"></button></td></tr></tbody></table>';
-          window.testHistoryRow=host.querySelector('[data-history]');
-          toggleHistory(window.testHistoryRow);
-        }"""
-    )
+    with page.expect_request("**/api/history/decision-1"):
+        page.evaluate(
+            """() => {
+              const host=document.querySelector('#historyTable');
+              host.innerHTML='<table><tbody><tr class="history-row" data-history="decision-1"><td><button class="history-open"></button></td></tr></tbody></table>';
+              window.testHistoryRow=host.querySelector('[data-history]');
+              toggleHistory(window.testHistoryRow);
+              toggleHistory(window.testHistoryRow);
+            }"""
+        )
     page.locator(".history-detail").wait_for()
+    assert len(requests) == 1
     page.evaluate("() => toggleHistory(window.testHistoryRow)")
     assert page.locator(".history-detail").count() == 0
     assert len(requests) == 1
@@ -254,6 +268,30 @@ def test_loaded_row_focus_survives_ids_with_colons_and_disabled_restart(options_
     )
     assert result["focusedUnload"] == "org:team:model", result
     assert result["container"]
+    page.evaluate(
+        """() => {
+          window.actionRequests=[];
+          const originalApi=window.api;
+          window.api=(path,options={})=>{
+            if(['/api/restart','/api/unload'].includes(path)){
+              window.actionRequests.push({path,body:JSON.parse(options.body)});
+              return new Promise(()=>{});
+            }
+            return originalApi(path,options);
+          };
+          renderLoadedRows([{id:'org:team:model',state:'ready',kind:'model',health:{reachable:true,running:0,queued:0},entry:{},options:{},media:[]}]);
+          document.querySelector('#loadedModels [data-restart="org:team:model"]').click();
+          renderLoadedRows([{id:'org:team:model',state:'ready',kind:'model',health:{reachable:true,running:0,queued:0},entry:{},options:{},media:[]}]);
+          document.querySelector('#loadedModels [data-unload="org:team:model"]').click();
+          renderLoadedRows([{id:'cascade:router',state:'ready',kind:'cascade',health:{reachable:true,running:0,queued:0},entry:{},options:{},media:[]}]);
+          document.querySelector('#loadedModels [data-unload="cascade:router"]').click();
+        }"""
+    )
+    assert page.evaluate("() => window.actionRequests") == [
+        {"path": "/api/restart", "body": {"id": "org:team:model"}},
+        {"path": "/api/unload", "body": {"id": "org:team:model"}},
+        {"path": "/api/unload", "body": {"id": "cascade:router"}},
+    ]
 
 
 def test_manager_route_and_benchmark_selector_use_downloaded_ids(options_page):
@@ -267,11 +305,19 @@ def test_manager_route_and_benchmark_selector_use_downloaded_ids(options_page):
           ];
           $('#benchmarkKind').value='modes';benchModelsSignature='';
           renderBenchmarkState(null,[]);
+          modelData.push({id:'ready:loaded',downloaded:true,kind:'local',family:'basal-2.0'});
+          $('#benchmarkKind').value='benchmark';benchModelsSignature='';
+          renderBenchmarkState(null,[{id:'ready:loaded',kind:'local'},{id:'cascade:loaded',kind:'cascade'}]);
+          window.standardBenchmarkIds=[...$('#benchmarkModel').options].map(option=>option.value);
+          modelData=modelData.filter(model=>model.id!=='ready:loaded');
+          $('#benchmarkKind').value='modes';benchModelsSignature='';
+          renderBenchmarkState(null,[]);
           showView('#manager/benchmarks');
         }"""
     )
     assert page.locator("#benchmarkModel option").all_text_contents() == ["downloaded:unloaded"]
     assert page.locator("#manager-tab-benchmarks").get_attribute("aria-selected") == "true"
+    assert page.evaluate("() => window.standardBenchmarkIds") == ["ready:loaded"]
 
 
 def test_logs_poll_once_and_bound_rendered_lines(options_page):
@@ -301,60 +347,148 @@ def test_logs_poll_once_and_bound_rendered_lines(options_page):
     page.wait_for_function("() => typeof logTimer !== 'undefined' && logTimer !== null")
     assert page.evaluate("() => activeLogTimers.size") == 1
     assert page.locator("#logOutput").inner_text().count("line-1199") == 1
-    assert len(calls) <= 3
+    page.evaluate("() => showView('models')")
+    assert page.evaluate("() => logTimer === null && activeLogTimers.size === 0")
+    assert len(calls) == 3
 
 
 def test_schedules_refresh_only_when_batch_and_schedules_are_visible(options_page):
     page = options_page
     schedules = []
-    runs = []
-    page.expose_function("scheduleRequestCount", lambda: len(schedules))
+    schedule = {
+        "id": "s1",
+        "model": "m1",
+        "input_dir": "/input",
+        "output_dir": "/output",
+        "pattern": "*.jsonl",
+        "concurrency": 1,
+        "interval": {"every_minutes": 60},
+        "overwrite": False,
+        "catch_up": False,
+        "paused": False,
+    }
     page.route(
-        "**/api/schedules", lambda route: (schedules.append(route.request.url), route.fulfill(json={"schedules": []}))
+        "**/api/schedules",
+        lambda route: (schedules.append(route.request.url), route.fulfill(json={"schedules": [schedule]})),
     )
-    page.route(
-        "**/api/schedules/*/runs", lambda route: (runs.append(route.request.url), route.fulfill(json={"runs": []}))
+    page.evaluate(
+        """() => {
+          window.runRequests=0;
+          const originalApi=window.api;
+          window.api=async (url,...args)=>{
+            if(String(url).includes('/runs')){
+              window.runRequests++;
+              if(window.runRequests===1)return new Promise(resolve=>window.resolveFirstRuns=resolve);
+              return {runs:[{run_id:'r2',at:1,file:'new.jsonl',model:'m1',duration:1,rows:1,errors:0,output:'/out'}],next_cursor:null};
+            }
+            return originalApi(url,...args);
+          };
+          showView('#batch',true);
+        }"""
     )
-    page.evaluate("() => showView('#batch',true)")
-    page.locator("#batchSchedulesTab").wait_for()
-    page.click("#batchSchedulesTab")
-    page.wait_for_function("() => document.querySelector('#schedulePanel').hidden === false")
-    baseline = len(schedules)
+    with page.expect_response("**/api/schedules"):
+        page.click("#batchSchedulesTab")
+    page.wait_for_function("() => window.runRequests === 1")
     page.evaluate(
         """() => {
           showView('#models');
           document.dispatchEvent(new CustomEvent('app:status',{detail:{models:[]}}));
+          window.resolveFirstRuns({runs:[],next_cursor:'older'});
         }"""
     )
-    assert len(schedules) == baseline
-    page.evaluate("() => showView('#batch',true)")
-    page.wait_for_function(f"async () => await window.scheduleRequestCount() > {baseline}")
-    assert not runs
+    assert len(schedules) == 1
+    assert page.locator("#scheduleList").inner_text() == ""
+    with page.expect_response("**/api/schedules"):
+        page.evaluate("() => showView('#batch',true)")
+    page.locator(".schedule-run").wait_for()
+    assert "new.jsonl" in page.locator("#scheduleList").inner_text()
+    assert len(schedules) == 2
+    assert page.evaluate("() => window.runRequests") == 2
+
+
+def test_schedules_refresh_merges_paginated_runs_by_id_and_cursor(options_page):
+    page = options_page
+    schedules = []
+    spec = {
+        "id": "s1",
+        "model": "m1",
+        "input_dir": "/input",
+        "output_dir": "/output",
+        "pattern": "*.jsonl",
+        "concurrency": 1,
+        "interval": {"every_minutes": 60},
+        "overwrite": False,
+        "catch_up": False,
+        "paused": False,
+    }
+    page.route(
+        "**/api/schedules",
+        lambda route: (schedules.append(route.request.url), route.fulfill(json={"schedules": [spec]})),
+    )
+    page.evaluate(
+        """() => {
+          window.runPage=0;
+          const originalApi=window.api;
+          const run=(run_id,file)=>({run_id,at:1,file,model:'m1',duration:1,rows:1,errors:0,output:'/out'});
+          window.api=async (url,...args)=>{
+            if(String(url).includes('/runs')){
+              window.runPage++;
+              if(window.runPage===1)return {runs:[run('r2','new.jsonl')],next_cursor:'older'};
+              if(window.runPage===2)return {runs:[run('r1','old.jsonl')],next_cursor:'older2'};
+              return {runs:[run('r2','new.jsonl')],next_cursor:'older'};
+            }
+            return originalApi(url,...args);
+          };
+          showView('#batch',true);
+        }"""
+    )
+    with page.expect_response("**/api/schedules"):
+        page.click("#batchSchedulesTab")
+    page.locator('[data-action="more"][data-cursor="older"]').wait_for()
+    page.locator('[data-action="more"][data-cursor="older"]').click()
+    sync_api.expect(page.locator(".schedule-run")).to_have_count(2)
+    page.evaluate(
+        "() => {document.querySelector('#schedulePanelTitle').focus();document.dispatchEvent(new Event('batch:view'))}"
+    )
+    page.wait_for_function("() => window.runPage === 3")
+    sync_api.expect(page.locator(".schedule-run")).to_have_count(2)
+    assert page.locator('[data-action="more"]').get_attribute("data-cursor") == "older2"
+    assert "old.jsonl" in page.locator("#scheduleList").inner_text()
 
 
 def test_finetune_waits_for_catalog_and_reloads_once_on_terminal_job(options_page):
     page = options_page
     calls = []
-    page.expose_function("finetuneCallCount", lambda: len(calls))
 
     def finetune(route):
         calls.append(route.request.url)
-        route.fulfill(json={"available": False, "models": [], "results": []})
+        if len(calls) == 1:
+            route.fulfill(json={"available": False, "models": ["saved-result-model", "other-result"], "results": []})
+        else:
+            route.fulfill(json={"available": False, "models": ["saved-result-model", "other-result"], "results": []})
 
     page.route("**/api/finetune*", finetune)
-    page.reload()
-    page.wait_for_function("() => modelData.length > 0")
-    page.evaluate("() => document.dispatchEvent(new CustomEvent('app:models',{detail:modelData}))")
-    page.wait_for_function("async () => modelData.length > 0 && await window.finetuneCallCount() > 0")
-    assert len(calls) == 1
-    page.evaluate(
-        """() => document.dispatchEvent(new CustomEvent('app:status',{detail:{jobs:{finetune:{started:'done-1',running:false,phase:'done'}}}}))"""
+    page.add_init_script(
+        """window.addEventListener('app:models',()=>document.dispatchEvent(new CustomEvent(
+          'app:status',{detail:{jobs:{finetune:{started:'early-terminal',running:false,phase:'done'}}}}
+        )),{once:true})"""
     )
-    page.wait_for_function("async () => await window.finetuneCallCount() === 2")
-    page.evaluate(
-        """() => document.dispatchEvent(new CustomEvent('app:status',{detail:{jobs:{finetune:{started:'done-1',running:false,phase:'done'}}}}))"""
-    )
+    with page.expect_request("**/api/finetune"):
+        page.reload()
+    page.wait_for_function("() => document.querySelector('#finetuneModel').value === 'saved-result-model'")
     assert len(calls) == 2
+    assert calls[0].endswith("/api/finetune")
+    assert calls[1].endswith("/api/finetune?id=saved-result-model")
+    with page.expect_response(lambda response: response.url.endswith("/api/finetune?id=other-result")):
+        page.evaluate(
+            """() => {
+              const select=$('#finetuneModel');
+              select.value='other-result';
+              select.dispatchEvent(new Event('change'));
+            }"""
+        )
+    assert len(calls) == 3
+    assert calls[2].endswith("/api/finetune?id=other-result")
 
 
 def test_addon_terminal_logs_are_fetched_once_and_disclosure_stays_open(options_page):
@@ -364,8 +498,8 @@ def test_addon_terminal_logs_are_fetched_once_and_disclosure_stays_open(options_
     def logs(route):
         requests.append(route.request.url)
         after = int(route.request.url.split("after=")[1].split("&")[0])
-        lines = [{"seq": after + 1, "text": "running"}, {"seq": after + 2, "text": "final"}]
-        route.fulfill(json={"generation": "addon", "lines": lines, "sources": []})
+        text = "running" if len(requests) == 1 else "final"
+        route.fulfill(json={"generation": "addon", "lines": [{"seq": after + 1, "text": text}], "sources": []})
 
     page.route("**/api/logs?*", logs)
     page.route(
@@ -396,12 +530,15 @@ def test_addon_terminal_logs_are_fetched_once_and_disclosure_stays_open(options_
           renderAddons();
           document.querySelector('#addonInventory details').open=true;
           await renderAddonJob(statusCache);
+          window.runningAddonLogText=document.querySelector('#addonJob').innerText;
           statusCache={jobs:{'engine-addon':{started:'addon-1',running:false,phase:'done',result:{restart_required:true,extra:'sample'}}}};
           await renderAddonJob(statusCache);
           await renderAddonJob(statusCache);
         }"""
     )
+    assert "running" in page.evaluate("() => window.runningAddonLogText")
     assert "final" in page.locator("#addonJob").inner_text()
+    assert len(requests) == 2
     assert page.locator("#addonInventory details").get_attribute("open") == ""
     assert "python" in page.locator("#addonEnvironment").inner_text()
 
@@ -415,10 +552,14 @@ def test_choice_editor_revalidates_source_before_cost_remap(options_page):
           const editor=ChoiceEditor.mount(card,'act',{criteria:{yes:'Yes',no:'No'},costs:{yes:{yes:0,no:1},no:{yes:1,no:0}}});
           source.value='same: One\\nsame: Two';
           editor.syncFromSource();
-          return {errors:editor.errors(),outcomes:editor.costOutcomes()};
+          const invalid=editor.errors();
+          source.value='yes: Yes\\nno: No';
+          editor.syncFromSource();
+          return {invalid,errors:editor.errors(),outcomes:editor.costOutcomes()};
         }"""
     )
-    assert result["errors"]
+    assert result["invalid"]
+    assert result["errors"] == []
     assert result["outcomes"] == ["yes", "no"]
 
 
@@ -448,23 +589,30 @@ def test_request_code_preserves_score_labels_and_rejects_malformed_input(options
 def test_backend_status_jobs_refresh_tests_at_completion(options_page):
     page = options_page
     polls = []
-    page.expose_function("backendPollCount", lambda: len(polls))
-    page.route(
-        "**/api/backends/tests",
-        lambda route: (polls.append(route.request.url), route.fulfill(json={"tests": []})),
-    )
-    page.evaluate(
-        """() => {
-          document.querySelector('#backends').hidden=false;
-          document.dispatchEvent(new CustomEvent('app:status',{detail:{jobs:{'backend-test':{running:true}}}}));
-        }"""
-    )
-    page.wait_for_function("async () => await window.backendPollCount() === 1")
-    page.evaluate(
-        "() => document.dispatchEvent(new CustomEvent('app:status',{detail:{jobs:{'backend-test':{running:false}}}}))"
-    )
-    page.wait_for_function("async () => await window.backendPollCount() === 2")
+
+    def tests(route):
+        polls.append(route.request.url)
+        route.fulfill(json={"tests": []})
+
+    page.route("**/api/backends/tests", tests)
+    page.evaluate("() => {document.querySelector('#backends').hidden=false}")
+    running = "{jobs:{'backend-test':{started:'test-1',running:true}}}"
+    terminal = "{jobs:{'backend-test':{started:'test-1',running:false}}}"
+    with page.expect_response("**/api/backends/tests"):
+        page.evaluate(f"() => document.dispatchEvent(new CustomEvent('app:status',{{detail:{running}}}))")
+    with page.expect_response("**/api/backends/tests"):
+        page.evaluate(f"() => document.dispatchEvent(new CustomEvent('app:status',{{detail:{terminal}}}))")
+    page.evaluate(f"() => document.dispatchEvent(new CustomEvent('app:status',{{detail:{terminal}}}))")
     assert len(polls) == 2
+    new_terminal = "{jobs:{'backend-test':{started:'test-2',running:false}}}"
+    with page.expect_response("**/api/backends/tests"):
+        page.evaluate(f"() => document.dispatchEvent(new CustomEvent('app:status',{{detail:{new_terminal}}}))")
+    assert len(polls) == 3
+    restore_terminal = "{jobs:{'backend-restore':{started:'restore-1',running:false}}}"
+    with page.expect_response("**/api/backends/tests"):
+        page.evaluate(f"() => document.dispatchEvent(new CustomEvent('app:status',{{detail:{restore_terminal}}}))")
+    page.evaluate(f"() => document.dispatchEvent(new CustomEvent('app:status',{{detail:{restore_terminal}}}))")
+    assert len(polls) == 4
 
 
 def test_viz_queues_latest_handoff_and_keyboard_uses_submit_handler(options_page):
@@ -487,47 +635,55 @@ def test_viz_queues_latest_handoff_and_keyboard_uses_submit_handler(options_page
                         "state": "state",
                         "questions": {"q": {"type": "choice", "instructions": "choose", "criteria": ["a", "b"]}},
                     },
-                    "gold": None,
+                    "gold": {"q": "a"},
                 }
             ]
         ),
     )
-    held = []
-    posted = []
-
-    def explain(route):
-        posted.append(route.request.post_data_json)
-        if len(held) < 2:
-            held.append(route)
-        else:
-            route.fulfill(json={"questions": [], "model": "test", "total_ms": 1})
-
-    page.route("**/api/explain", explain)
-    page.expose_function("explainCount", lambda: len(posted))
-    page.expose_function("heldExplainCount", lambda: len(held))
     page.goto(page.url.split("#", 1)[0] + "viz/")
-    page.wait_for_function("() => document.querySelector('#ex optgroup')")
+    page.locator("#ex optgroup").wait_for(state="attached")
+    page.wait_for_function("() => document.querySelector('#modelchip').textContent.includes('test · cpu')")
     page.evaluate(
         """() => {
-          const first={model:'one',state:'first',questions:{q:{type:'choice',instructions:'first',criteria:['a','b']}}};
-          const second={model:'two',state:'second',questions:{q:{type:'choice',instructions:'second',criteria:['a','b']}}};
-          window.postMessage({request:first},location.origin);
-          window.postMessage({request:second},location.origin);
+          const fetch=window.fetch.bind(window);
+          window.explainBodies=[];window.explainResolvers=[];
+          window.fetch=(url,options={})=>{
+            if(String(url).endsWith('api/explain')){
+              window.explainBodies.push(JSON.parse(options.body));
+              return new Promise(resolve=>window.explainResolvers.push(resolve));
+            }
+            return fetch(url,options);
+          };
         }"""
     )
-    page.wait_for_function("async () => await window.explainCount() === 1")
-    assert len(held) == 1
-    held[0].fulfill(json={"questions": [], "model": "test", "total_ms": 1})
-    page.wait_for_function("async () => await window.heldExplainCount() === 2")
-    assert len(held) == 2
-    held[1].fulfill(json={"questions": [], "model": "test", "total_ms": 1})
-    page.wait_for_function("() => document.querySelector('#go').disabled === false")
-    assert posted[0]["state"] == "first"
-    assert posted[1]["state"] == "second"
-    page.locator("#state").fill("keyboard")
+    page.evaluate(
+        """() => {
+          const request=state=>({model:state,state,questions:{q:{type:'choice',instructions:state,criteria:['a','b']}}});
+          for(const state of ['first','second','third'])window.postMessage({request:request(state)},location.origin);
+        }"""
+    )
+    page.wait_for_function("() => document.querySelector('#state').value === 'third'")
+    page.wait_for_function("() => window.explainBodies.length === 1")
+    assert page.evaluate("() => window.explainBodies[0].state") == "first"
+    page.evaluate(
+        """() => window.explainResolvers[0](new Response(
+          JSON.stringify({questions:[],model:'test',total_ms:1}),
+          {status:200,headers:{'Content-Type':'application/json'}}
+        ))"""
+    )
+    page.wait_for_function("() => window.explainBodies.length === 2")
+    assert page.evaluate("() => window.explainBodies[1].state") == "third"
+    page.evaluate(
+        """() => window.explainResolvers[1](new Response(
+          JSON.stringify({questions:[],model:'test',total_ms:1}),
+          {status:200,headers:{'Content-Type':'application/json'}}
+        ))"""
+    )
+    sync_api.expect(page.locator("#go")).to_be_enabled()
+    page.locator("#state").focus()
     page.keyboard.press("Control+Enter")
-    page.wait_for_function("async () => await window.explainCount() === 3")
-    assert posted[2]["state"] == "keyboard"
+    page.wait_for_function("() => window.explainBodies.length === 3")
+    assert page.evaluate("() => window.explainBodies[2].state") == "third"
 
 
 def test_element_editor_keeps_pointer_handlers_after_keyboard_delete(options_page):
@@ -553,7 +709,13 @@ def test_element_editor_keeps_pointer_handlers_after_keyboard_delete(options_pag
     page.mouse.move(box["x"] + 10, box["y"] + 10)
     page.mouse.down()
     page.mouse.move(box["x"] + 30, box["y"] + 30)
+    page.evaluate(
+        """() => document.querySelector('.elements-dialog canvas').dispatchEvent(
+          new PointerEvent('pointercancel',{bubbles:true,pointerId:1})
+        )"""
+    )
     page.mouse.up()
+    assert page.locator(".element-label-row").count() == 1
     assert page.locator(".element-label-row").count() == 1
 
 
@@ -647,20 +809,44 @@ def test_viz_handles_non_json_errors_empty_examples_and_clamped_meter(options_pa
 def test_status_polling_survives_failed_model_load(options_page):
     page = options_page
     status_calls = []
-    page.expose_function("statusCallCount", lambda: len(status_calls))
     page.route("**/api/status", lambda route: (status_calls.append(route.request.url), route.continue_()))
     page.route(
         "**/api/load",
         lambda route: route.fulfill(status=503, json={"detail": "expected load failure"}),
     )
-    page.evaluate("() => {refreshSeconds=1; showView('dashboard',true)}")
-    page.wait_for_function("async () => await window.statusCallCount() > 0")
+    page.evaluate("() => {refreshSeconds=1}")
+    with page.expect_response("**/api/status"):
+        page.evaluate("() => showView('dashboard',true)")
     baseline = len(status_calls)
-    page.evaluate("() => loadModel('missing-model')")
-    page.wait_for_function("async baseline => await window.statusCallCount() > baseline", arg=baseline)
-    page.wait_for_function(
-        "async baseline => await window.statusCallCount() > baseline + 1", arg=baseline, timeout=10000
+    with page.expect_response("**/api/status"):
+        page.evaluate("() => loadModel('missing-model')")
+    assert len(status_calls) == baseline + 1
+    with page.expect_response("**/api/status", timeout=5000):
+        pass
+    assert len(status_calls) == baseline + 2
+    page.route(
+        "**/api/models/options*",
+        lambda route: route.fulfill(
+            status=503 if route.request.method == "PUT" else 200,
+            json={"detail": "expected options failure"}
+            if route.request.method == "PUT"
+            else {
+                "options": {},
+                "defaults": {},
+                "saved": False,
+                "unavailable": {},
+                "modes": [{"mode": "eager", "default": True, "available": True}],
+            },
+        ),
     )
+    page.evaluate("() => openLoadOptions('missing-model')")
+    page.locator("#loadOptions[open]").wait_for()
+    page.locator("#optionsRemember").check()
+    with page.expect_response("**/api/status"):
+        page.locator("#optionsApply").click()
+    assert "expected options failure" in page.locator("#optionsError").inner_text()
+    with page.expect_response("**/api/status", timeout=5000):
+        pass
 
 
 def test_schedules_ignore_second_submit_and_keep_editing_after_failed_delete(options_page):

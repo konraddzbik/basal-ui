@@ -29,7 +29,7 @@
   const select=$('#finetuneModel'), results=$('#finetuneResults'), progress=$('#finetuneProgress');
   let known=[], available=false, loading=false, seq=0, signature='', catalogReady=false, catalogInitialized=false, selectionToken=0, wasRunning=false, statusSeen=false, statusJobIdentity=null, pending=false;
   const eligible=m=>m?.downloaded&&m.port==='bf16'&&(m.family==='attached'||m.family?.startsWith('basal-'));
-  function renderModels(loadOnSelectionChange=false) {
+  function renderModels() {
     const previous=select.value, rows=modelData.filter(eligible), current=previous||localStorage.getItem('basal-ui.finetuneModel')||rows[0]?.id||known[0]||'';
     const ids=[...new Set([...rows.map(m=>m.id),...known])];
     const next=JSON.stringify([ids,rows.map(m=>m.id)]);
@@ -37,8 +37,24 @@
     signature=next;
     select.innerHTML=ids.map(id=>`<option value="${esc(id)}">${esc(id)}${rows.some(m=>m.id===id)?'':` (${t('unavailable for training')})`}</option>`).join('')||`<option value="">${t('No models or results')}</option>`;
     if(ids.includes(current))select.value=current;
-    if(catalogReady&&loadOnSelectionChange&&select.value!==previous){selectionToken++;load();}
+    if(catalogReady&&select.value!==previous){selectionToken++;load();}
   }
+  function initializeCatalog(){
+    if(catalogInitialized)return;
+    catalogReady=true;catalogInitialized=true;
+    renderModels();
+    if(seq===0)load();
+  }
+  document.addEventListener('app:models',initializeCatalog);
+  if(modelData.length)initializeCatalog();
+  document.addEventListener('app:status',event=>{
+    const job=event.detail?.jobs?.finetune, addon=event.detail?.jobs?.['engine-addon'];
+    status(job);
+    const running=Boolean(job?.running||addon?.running);
+    const identity=JSON.stringify([job?.started??job?.phase??null,addon?.started??addon?.phase??null]);
+    if(catalogInitialized&&!running&&((statusSeen&&wasRunning)||((job||addon)&&identity!==statusJobIdentity)))load();
+    statusSeen=true;statusJobIdentity=identity;wasRunning=running;
+  });
   function controls() {
     const selected=modelData.find(m=>m.id===select.value), job=statusCache?.jobs?.finetune;
     $('#finetuneStart').disabled=!available||loading||pending||!eligible(selected)||Boolean(job?.running);
@@ -92,22 +108,4 @@
     catch(error){if(selection===selectionToken&&id===select.value)$('#finetuneError').textContent=error.message;}
     finally{button.disabled=false;}
   };
-  document.addEventListener('app:models',()=>{
-    catalogReady=true;
-    const initial=!catalogInitialized;catalogInitialized=true;
-    renderModels(!initial);
-    if(initial&&seq===0)load();
-  });
-  if(modelData.length&&!catalogInitialized){
-    catalogReady=true;catalogInitialized=true;
-    renderModels(false);load();
-  }
-  document.addEventListener('app:status',event=>{
-    const job=event.detail?.jobs?.finetune, addon=event.detail?.jobs?.['engine-addon'];
-    status(job);
-    const running=Boolean(job?.running||addon?.running);
-    const identity=JSON.stringify([job?.started??job?.phase??null,addon?.started??addon?.phase??null]);
-    if(!running&&((statusSeen&&wasRunning)||((job||addon)&&identity!==statusJobIdentity)))load();
-    statusSeen=true;statusJobIdentity=identity;wasRunning=running;
-  });
 })();

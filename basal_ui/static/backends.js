@@ -47,17 +47,22 @@ async function addonAction(e){
   }
 }
 let addonInventoryCheckedSignature=null;
-async function fetchAddonLogs(){
-  if(addonLogRequest){await addonLogRequest;return;}
-  addonLogRequest=(async()=>{
-    const logs=await api(`/api/logs?source=${encodeURIComponent('job:engine-addon')}&after=${addonLogAfter}${addonLogGeneration?`&generation=${encodeURIComponent(addonLogGeneration)}`:''}`);
-    if(addonLogGeneration!==logs.generation){addonLogGeneration=logs.generation;addonLogAfter=0;addonLogLines=[];}
-    const lines=logs.lines||[];
-    addonLogLines.push(...lines);
-    if(lines.length)addonLogAfter=lines[lines.length-1].seq;
-    if(addonLogLines.length>1000)addonLogLines=addonLogLines.slice(-1000);
+function fetchAddonLogs(){
+  if(addonLogRequest)return addonLogRequest;
+  const request=(async()=>{
+    try{
+      const logs=await api(`/api/logs?source=${encodeURIComponent('job:engine-addon')}&after=${addonLogAfter}${addonLogGeneration?`&generation=${encodeURIComponent(addonLogGeneration)}`:''}`);
+      if(addonLogGeneration!==logs.generation){addonLogGeneration=logs.generation;addonLogAfter=0;addonLogLines=[];}
+      const lines=logs.lines||[];
+      addonLogLines.push(...lines);
+      if(lines.length)addonLogAfter=lines[lines.length-1].seq;
+      if(addonLogLines.length>1000)addonLogLines=addonLogLines.slice(-1000);
+      return true;
+    }catch{return false;}
+    finally{if(addonLogRequest===request)addonLogRequest=null;}
   })();
-  try{await addonLogRequest;}catch{}finally{addonLogRequest=null;}
+  addonLogRequest=request;
+  return request;
 }
 async function renderAddonJob(state=statusCache){
   if($('#backends').hidden)return;
@@ -74,10 +79,10 @@ async function renderAddonJob(state=statusCache){
     const identity=String(job.started??`${job.phase}:${job.result?.extra||''}`);
     if(addonLogTerminalIdentity!==identity&&addonLogTerminalPending!==identity){
       addonLogTerminalPending=identity;
-      if(addonLogRequest)await addonLogRequest;
-      await fetchAddonLogs();
-      addonLogTerminalIdentity=identity;
-      addonLogTerminalPending=null;
+      try{
+        if(addonLogRequest)await addonLogRequest;
+        if(await fetchAddonLogs())addonLogTerminalIdentity=identity;
+      }finally{if(addonLogTerminalPending===identity)addonLogTerminalPending=null;}
     }
   }
   renderAddons();
@@ -165,7 +170,7 @@ $('#backendTests').onclick=e=>{
   if(cancel)act(async()=>{await api(`/api/backends/tests/${encodeURIComponent(cancel.dataset.backendCancel)}`,{method:'DELETE'});await pollBackendTests();});
   if(restore)act(async()=>{await api(`/api/backends/tests/${encodeURIComponent(restore.dataset.backendRestore)}/restore`,{method:'POST'});await pollBackendTests();});
 };
-let backendTestRequest=null, backendTestPending=false, backendWorkRunning=false;
+let backendTestRequest=null, backendTestPending=false;
 async function pollBackendTests(){
   if(backendTestRequest){backendTestPending=true;await backendTestRequest;return;}
   backendTestRequest=(async()=>{
@@ -176,10 +181,19 @@ async function pollBackendTests(){
   })();
   try{await backendTestRequest;}finally{backendTestRequest=null;}
 }
+const backendTerminalIdentity={'backend-test':null,'backend-restore':null};
 document.addEventListener('app:status',event=>{
-  const jobs=event.detail?.jobs||{},running=Boolean(jobs['backend-test']?.running||jobs['backend-restore']?.running);
-  if(!$('#backends').hidden&&(running||backendWorkRunning))pollBackendTests();
-  backendWorkRunning=running;
+  const jobs=event.detail?.jobs||{};
+  let refresh=false;
+  for(const name of Object.keys(backendTerminalIdentity)){
+    const job=jobs[name];
+    if(job?.running){refresh=true;continue;}
+    if(job){
+      const identity=String(job.started??`${job.phase}:${job.result?.id??''}`);
+      if(backendTerminalIdentity[name]!==identity){backendTerminalIdentity[name]=identity;refresh=true;}
+    }
+  }
+  if(!$('#backends').hidden&&refresh)pollBackendTests();
 });
 window.addEventListener('backends:view',()=>backendInventory?Promise.all([pollBackendTests(),loadAddons()]):loadBackends());
 if(!$('#backends').hidden)loadBackends();

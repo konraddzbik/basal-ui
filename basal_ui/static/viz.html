@@ -337,8 +337,9 @@ function rawEditor(name, q) {  // a question type the form does not edit: its JS
   box.read = () => [nm.value.trim() || "q", JSON.parse(js.value)];
   return box;
 }
-function loadRequest(req) {
+function loadRequest(req,gold=currentGold) {
   postedRequest = null;
+  currentGold=gold;
   $("#state").value = typeof req.state === "string" ? req.state : JSON.stringify(req.state, null, 2);
   $("#qs").replaceChildren(...Object.entries(req.questions).map(([n, q]) => questionEditor(n, q)));
 }
@@ -354,7 +355,7 @@ function readRequest() {
 function renderHistory() {
   const items = store.get("basal-viz-history", []);
   const restoreFocus = $("#hist").contains(document.activeElement);
-  $("#hist").replaceChildren(...(items.length ? items.map(it => h("li", {}, h("button", { type: "button", onclick: () => { loadRequest(it.req); decide(it.gold); } },
+  $("#hist").replaceChildren(...(items.length ? items.map(it => h("li", {}, h("button", { type: "button", onclick: () => { loadRequest(it.req,it.gold); decide(); } },
     h("span", { class: "q" }, it.q), h("span", { class: "chip" }, pct(it.conf, 1)),
     h("span", { class: "a" }, "→ " + it.a), h("span", { class: "a" }, new Date(it.t).toLocaleTimeString(LANG))))) :
     [h("li", {}, h("span", { class: "hint" }, tr("Decisions you make appear here.")))]));
@@ -371,9 +372,8 @@ $("#clearh").onclick = () => { store.set("basal-viz-history", []); renderHistory
 // ---- decide -----------------------------------------------------------------------------------------------------
 let currentGold = null, postedRequest = null, deciding = false, pendingHandoff = null;
 async function decide(gold, requestOverride) {
-  if(deciding){if(requestOverride)pendingHandoff={gold,request:requestOverride};return;}
+  if(deciding){if(requestOverride)pendingHandoff={gold:gold===undefined?currentGold:gold,request:requestOverride};return;}
   const runGold=gold===undefined?currentGold:gold;
-  currentGold=runGold;
   const out = $("#out");
   let req;
   try { req = requestOverride || readRequest(); }
@@ -414,7 +414,7 @@ $("#qs").addEventListener("change", () => { postedRequest = null; });
 document.addEventListener("keydown", e => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); $("#go").click(); } });
 $("#ex").onchange = e => {
   const ex = EXAMPLES[+e.target.value]; if (!ex) return;
-  currentGold = ex.gold || null; loadRequest(ex.request); decide(currentGold);
+  loadRequest(ex.request,ex.gold||null); decide();
 };
 
 // ---- rendering --------------------------------------------------------------------------------------------------
@@ -676,7 +676,7 @@ function decisionView(q, v) {
 let booted = false, posted = null;  // a request posted by basal-ui before the page has booted waits for it
 function explainPosted(req) {
   loadRequest(req); postedRequest = req;
-  decide(null,req);
+  decide(undefined,req);
 }
 (async function () {
   renderHistory();
@@ -693,7 +693,7 @@ function explainPosted(req) {
       const txt = typeof q.instructions === "string" ? q.instructions : "";
       groups[e.file].append(h("option", { value: i }, `${e.id} — ${txt.slice(0, 60)}${Object.keys(e.request.questions).length > 1 ? tr(" (+{n} more)", {n: Object.keys(e.request.questions).length - 1}) : ""}`));
     });
-    if(EXAMPLES.length){loadRequest(EXAMPLES[0].request); currentGold = EXAMPLES[0].gold || null;}
+    if(EXAMPLES.length)loadRequest(EXAMPLES[0].request,EXAMPLES[0].gold||null);
   } catch (e) { $("#modelchip").textContent = tr("server not reachable: {error}", {error: e.message}); }
   booted = true;
   if (posted) explainPosted(posted);
