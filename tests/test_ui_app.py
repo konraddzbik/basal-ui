@@ -72,7 +72,7 @@ def make_fleet(tmp_path, hw=HW):
     )
 
 
-def app_for(tmp_path, items, hw=HW, fleet=None, memory_providers=None):
+def app_for(tmp_path, items, hw=HW, fleet=None, memory_providers=None, allowed_hosts=None):
     fleet = fleet or make_fleet(tmp_path, hw)
     app = create_app(
         catalog_fn=lambda **_: (items, "hub"),
@@ -81,6 +81,7 @@ def app_for(tmp_path, items, hw=HW, fleet=None, memory_providers=None):
         stats=fleet.stats,
         history=fleet.history,
         memory_providers=memory_providers,
+        allowed_hosts=allowed_hosts or ("127.0.0.1", "localhost", "::1"),
     )
     return app, fleet
 
@@ -1144,6 +1145,25 @@ def test_mutation_origin_requires_matching_scheme_host_and_port(tmp_path):
             client.post("/api/download", json={"id": "missing"}, headers={"Origin": "https://localhost"}).status_code
             == 403
         )
+
+
+def test_wildcard_hosts_keep_same_origin_csrf_protection(tmp_path):
+    app, _ = app_for(tmp_path, [], allowed_hosts=["*"])
+    with TestClient(app, base_url="http://192.0.2.10:7860") as client:
+        rejected = client.post("/api/unload", headers={"Origin": "http://evil.example:7860"})
+        assert rejected.status_code == 403
+        accepted = client.post("/api/unload", headers={"Origin": "http://192.0.2.10:7860"})
+        assert accepted.status_code == 200
+
+
+def test_host_validation_precedes_engine_installation_guard(tmp_path, monkeypatch):
+    app, _ = app_for(tmp_path, [])
+    monkeypatch.setattr(app.state.addons, "busy", lambda: True)
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
+        refused = client.post("/api/load", json={"id": "missing"}, headers={"Host": "evil.example"})
+        assert refused.status_code == 400
+        busy = client.post("/api/load", json={"id": "missing"})
+        assert busy.status_code == 409
 
 
 def test_shutdown_waits_for_gateway_drain_before_shared_state_teardown(tmp_path, monkeypatch):

@@ -2,6 +2,7 @@
 'use strict';
 const $ = (s, root=document) => root.querySelector(s);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const externalUrl=value=>{try{const url=new URL(value);return ['http:','https:'].includes(url.protocol)?url.href:null;}catch{return null;}};
 const gb = n => n == null ? '—' : `${(Number(n) / 1e9).toFixed(1)} GB`;
 let modelData = [], hw = null, examples = [], pollTimer = null, loadedMedia = [], selectedMedia = [], mediaSelection = 0, statusSequence = 0;
 let trafficData=null, trafficHistory=null, trafficError=null, trafficRecentError=null, memoryHistory=null, memoryHistoryError=null, trafficRange=['1h','24h','7d','30d','all'].includes(localStorage.getItem('basal-ui.dashboard-range'))?localStorage.getItem('basal-ui.dashboard-range'):'24h', refreshSeconds=[1,2,5,15,30].includes(Number(localStorage.getItem('basal-ui.dashboard-refresh')))?Number(localStorage.getItem('basal-ui.dashboard-refresh')):1, trafficGeneration=0, trafficInFlight=false, trafficPending=false, statusAvailable=false, statsAvailable=false, statusFailureNotified=false;
@@ -284,7 +285,8 @@ async function openModelCard(id) {
   const facts=[['Quantisation',sameScheme?null:scheme],['Size',gb(c.size_bytes)],['Media',(c.media||[]).join(', ')||t('none')],['Mode',`${c.assessment?.mode||'—'} · ${c.assessment?.runnable?t('runnable'):assessmentReason||t('not runnable')}`],['Serving',c.quantisation?.engine],['Fit',c.assessment?.fit],['Fit now',c.assessment?.fit_now],['Estimated memory',gb(c.assessment?.est_memory_bytes)],['Downloaded',c.downloaded?t('yes'):t('no')],['Local directory',c.local_dir],['Cached revisions',(c.revisions||[]).join(', ')]];
   const entry=c.loaded, shipped=c.shipped_calibration;
   $('#modelCardTitle').textContent=[c.family,c.tier,c.label].filter(Boolean).join(' · ')||c.id;
-  $('#modelCardRepo').innerHTML=`<a href="${esc(c.url)}" target="_blank" rel="noopener">${esc(c.repo)}</a> · ${esc(c.author||'')}${c.community?` <span class="chip">${t('community')}</span>`:''}${c.base_repo?` · ${t('base')} ${esc(c.base_repo)}${c.base_revision?` @ ${esc(c.base_revision)}`:''}`:''}`;
+  const repoUrl=externalUrl(c.url);
+  $('#modelCardRepo').innerHTML=`${repoUrl?`<a href="${esc(repoUrl)}" target="_blank" rel="noopener">${esc(c.repo)}</a>`:esc(c.repo)} · ${esc(c.author||'')}${c.community?` <span class="chip">${t('community')}</span>`:''}${c.base_repo?` · ${t('base')} ${esc(c.base_repo)}${c.base_revision?` @ ${esc(c.base_revision)}`:''}`:''}`;
   const shown=facts.filter(([,v])=>v!=null&&v!==''&&v!=='—').map(([k,v])=>[k,k==='Fit'||k==='Fit now'?t(v):v]), wide=new Set(['Local directory','Cached revisions']);  // compact: facts this checkpoint does not have are left out; paths and hashes take a whole row
   $('#modelCardBody').innerHTML=`<dl class="model-card-facts">${shown.map(([k,v])=>`<dt${wide.has(k)?' class="wide"':''}>${esc(t(k))}</dt><dd${wide.has(k)?' class="wide"':''}>${esc(v)}</dd>`).join('')}</dl>${c.quantisation?.description?`<h3>${t('Quantisation')}</h3><p>${esc(c.quantisation.description)}</p>`:''}<h3>${t('Shipped calibration')}</h3>${shipped?.error?`<p class="reason">${esc(shipped.error)}</p>`:shipped?`${shipped.fitted_on&&typeof shipped.fitted_on==='object'?`<p>${t('Fitted on {date} · {decisions} decisions',{date:esc(shipped.fitted_on.data||'—'),decisions:esc(shipped.fitted_on.decisions??'—')})}</p>`:''}<div class="chips">${thresholdCell(shipped.thresholds)}</div>`:`<p class="muted">${t('None')}</p>`}<details><summary>${t('Prompt format')}</summary><pre>${esc(JSON.stringify(c.basal_json?.prompt_format??c.basal_json??null,null,2))}</pre></details>${entry?`<details><summary>${t('Loaded entry')}</summary><pre>${esc(JSON.stringify(Object.fromEntries(['mode','orders','prompt_format','layout','vllm_preset','certified','context'].filter(k=>entry[k]!=null).map(k=>[k,entry[k]])),null,2))}</pre></details>`:''}${c.readme?`<details><summary>${t('README')}</summary><pre>${esc(c.readme)}</pre></details>`:''}`;  // the long JSON / README blocks start collapsed
   $('#modelCardDialog').showModal();
@@ -398,10 +400,10 @@ async function loadSettings() {
 async function refreshUpdates() {
   try {
     const d=await api('/api/updates');
-    const parts=[];
-    if(d.newer)parts.push(`<div class="card"><button type="button" data-dismiss-update aria-label="${t('Dismiss')}">×</button><strong>${t('basal-ui {latest} is available — you have {installed}',{latest:esc(d.latest),installed:esc(d.installed)})}</strong> <a href="${esc(d.url)}" target="_blank" rel="noopener">${t('Release notes')}</a></div>`);
-    const engine=d.engine||{};
-    if(engine.newer)parts.push(`<div class="card"><button type="button" data-dismiss-update aria-label="${t('Dismiss')}">×</button><strong>${engine.latest_supported?t('basal engine {latest} is available — you have {installed}',{latest:esc(engine.latest),installed:esc(engine.version)}):t('basal engine {latest} is released; this basal-ui supports {supported}',{latest:esc(engine.latest),supported:esc(engine.supported)})}</strong> <a href="${esc(engine.url)}" target="_blank" rel="noopener">${t('Release notes')}</a></div>`);
+    const releaseUrl=d.newer?externalUrl(d.url):null;
+    if(d.newer)parts.push(`<div class="card"><button type="button" data-dismiss-update aria-label="${t('Dismiss')}">×</button><strong>${t('basal-ui {latest} is available — you have {installed}',{latest:esc(d.latest),installed:esc(d.installed)})}</strong> ${releaseUrl?`<a href="${esc(releaseUrl)}" target="_blank" rel="noopener">${t('Release notes')}</a>`:''}</div>`);
+    const engine=d.engine||{},engineUrl=engine.newer?externalUrl(engine.url):null;
+    if(engine.newer)parts.push(`<div class="card"><button type="button" data-dismiss-update aria-label="${t('Dismiss')}">×</button><strong>${engine.latest_supported?t('basal engine {latest} is available — you have {installed}',{latest:esc(engine.latest),installed:esc(engine.version)}):t('basal engine {latest} is released; this basal-ui supports {supported}',{latest:esc(engine.latest),supported:esc(engine.supported)})}</strong> ${engineUrl?`<a href="${esc(engineUrl)}" target="_blank" rel="noopener">${t('Release notes')}</a>`:''}</div>`);
     const badge=$('#engineBadge');
     badge.hidden=!engine.experimental;
     if(engine.experimental){badge.textContent=t('experimental engine {version}',{version:`${engine.version}${engine.commit?'@'+engine.commit.slice(0,7):''}`});badge.title=t('basal-ui supports engine {supported}',{supported:engine.supported});}
@@ -1662,10 +1664,10 @@ function renderResults(data, request, mediaSnapshot=selectedMedia, evidenceStamp
   }
   const spans=typeof request.state==='string'?sourceSpans(answers,request):[];
   const u=data?.usage, mediaUsage=u?.media;
-  const mediaSummary=mediaUsage?` · ${t('Media')}: ${mediaUsage.images??0} ${t('images')}, ${mediaUsage.audio??0} ${t('audio')}, ${mediaUsage.media_tokens??0} ${t('tokens')}`:'';
-  const thinkUsage=u?.think_questions!=null?` · ${t('Thought on')}: ${u.think_questions} · ${t('Output tokens')}: ${u.output_tokens??0}`:'';
+  const mediaSummary=mediaUsage?` · ${t('Media')}: ${esc(mediaUsage.images??0)} ${t('images')}, ${esc(mediaUsage.audio??0)} ${t('audio')}, ${esc(mediaUsage.media_tokens??0)} ${t('tokens')}`:'';
+  const thinkUsage=u?.think_questions!=null?` · ${t('Thought on')}: ${esc(u.think_questions)} · ${t('Output tokens')}: ${esc(u.output_tokens??0)}`:'';
   const extraUsage=[['branches',u?.branches],['second_order_branches',u?.second_order_branches],['lane',u?.lane]].filter(([,v])=>v!=null).map(([k,v])=>`${k}: ${esc(v)}`).join(' · ');
-  const usage=u?`<div class="answer-meta">${t('Latency')}: ${u.latency_ms??'—'} ms · ${t('Input tokens')}: ${u.input_tokens??'—'} · ${t('Questions')}: ${u.questions??'—'}${extraUsage?` · ${extraUsage}`:''}${mediaSummary}${thinkUsage}</div>`:'';
+  const usage=u?`<div class="answer-meta">${t('Latency')}: ${esc(u.latency_ms??'—')} ms · ${t('Input tokens')}: ${esc(u.input_tokens??'—')} · ${t('Questions')}: ${esc(u.questions??'—')}${extraUsage?` · ${extraUsage}`:''}${mediaSummary}${thinkUsage}</div>`:'';
   const meter=u&&entry?.context?`<div class="answer-meta">${t('Longest prompt')} ${esc(u.longest_prompt_tokens??'—')} / ${esc(entry.context.limit??'—')} ${t('tokens')} · ${t('policy')} ${esc(entry.context.overflow)}</div>`:'';
   const inspectReason=inspectBlockedReason(request.model);
   $('#results').innerHTML=`<div class="section-head"><strong>${esc(request.model||'')}</strong>${html&&!request.media&&entry?.kind!=='cascade'?(inspectReason?`<span class="reason">${esc(inspectReason)}</span>`:`<button type="button" id="inspectDecision">${t('Inspect this decision')}</button>`):''}</div>`+resultBanners(entry,u)+(html ? usage+meter+html+(spans.length?renderSource(request.state,spans):'')+imageSources(answers,request,mediaSnapshot) : `<div class="empty">${t('No answers returned.')}</div>`);

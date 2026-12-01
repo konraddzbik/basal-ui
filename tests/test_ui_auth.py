@@ -45,7 +45,6 @@ def test_open_and_health(tmp_path):
     client, _, _, _ = fixture(tmp_path, keys=False)
     assert client.get("/data").status_code == 200
     assert client.get("/health").status_code == 200
-    assert client.get("/v1/keys").json() == {"keys": []}
 
 
 def test_keys_authenticate_health_and_stream(tmp_path):
@@ -59,12 +58,8 @@ def test_keys_authenticate_health_and_stream(tmp_path):
     assert client.get("/mcp", headers={"X-API-Key": key}).content == b"ab"
 
 
-def test_revocation_live_and_admin_usage(tmp_path):
-    client, path, key, admin = fixture(tmp_path)
-    assert client.get("/v1/keys", headers={"X-API-Key": key}).status_code == 403
-    assert client.get("/v1/keys", headers={"X-API-Key": key}).json()["code"] == "FORBIDDEN"
-    usage = client.get("/v1/keys", headers={"X-API-Key": admin}).json()["keys"]
-    assert next(item for item in usage if item["name"] == "user")["last_used"] is not None
+def test_revoked_key_is_refused_after_key_file_changes(tmp_path):
+    client, path, key, _ = fixture(tmp_path)
     path.write_text('{"keys": []}')
     assert client.get("/data", headers={"X-API-Key": key}).status_code == 401
 
@@ -111,3 +106,13 @@ def test_cors_preflight_only_allowed_origin(tmp_path):
     assert "x-request-id" in request_id.headers["access-control-allow-headers"].lower()
     response = client.options("/data", headers={**headers, "Origin": "https://other.example"})
     assert "access-control-allow-origin" not in response.headers
+
+
+def test_duplicate_origin_headers_are_refused(tmp_path):
+    client, _, _, _ = fixture(tmp_path, cors=("https://allowed.example",))
+    response = client.get(
+        "/data",
+        headers=[("Origin", "https://allowed.example"), ("Origin", "")],
+    )
+    assert response.status_code == 403
+    assert response.json()["code"] == "ORIGIN_REFUSED"

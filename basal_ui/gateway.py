@@ -80,11 +80,11 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
     """The gateway's ASGI app. keys: basal_ui.auth.ApiKeys or None (no key required)."""
     from starlette.applications import Starlette
     from starlette.concurrency import run_in_threadpool
+    from starlette.middleware.trustedhost import TrustedHostMiddleware
     from starlette.requests import ClientDisconnect
     from starlette.responses import JSONResponse, Response
     from starlette.routing import Route
 
-    from .app import host_middleware
     from .auth import protect, request_ids
     from .compat import openai_error
 
@@ -188,6 +188,11 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
         if record is not None and not record.get("admin", False):
             return JSONResponse({"error": "admin key required", "code": "FORBIDDEN"}, status_code=403)
         return None
+
+    async def keys_route(request):
+        if (refusal := admin_refusal(request)) is not None:
+            return refusal
+        return JSONResponse({"keys": keys.usage() if keys else []})
 
     async def stats_route(request):
         if (refusal := admin_refusal(request)) is not None:
@@ -293,13 +298,14 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
             *[Route(p, forward, methods=["POST"]) for p in SYSTEMONE + DECISIONS],
             Route("/v1/models", models),
             Route("/health", health),
+            Route("/v1/keys", keys_route),
             Route("/v1/stats", stats_route),
             Route("/metrics", metrics_route),
             *mcp_routes,
         ],
         lifespan=lifespan,
     )
-    return request_ids(protect(host_middleware(app, allowed_hosts), keys, cors_origins))
+    return request_ids(TrustedHostMiddleware(protect(app, keys, cors_origins), allowed_hosts=list(allowed_hosts)))
 
 
 class Gateway:

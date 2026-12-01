@@ -141,3 +141,102 @@ def test_stale_options_error_is_suppressed_but_current_error_is_shown(options_pa
     )
     page.locator('#modelsTable .options-model[data-id="mini"][data-action="save"]').first.click()
     sync_api.expect(page.locator("#toastStack .error")).to_contain_text("current options failure")
+
+
+def test_untrusted_markup_and_link_schemes_stay_inert(options_page):
+    page = options_page
+    attack = '<img src=x onerror="window.pwned=1">'
+    page.route(
+        "**/api/addons",
+        lambda route: route.fulfill(
+            json={
+                "environment": {},
+                "extras": [
+                    {
+                        "id": "test",
+                        "name": attack,
+                        "version": attack,
+                        "source": attack,
+                        "compatible": True,
+                        "installed": False,
+                    }
+                ],
+            }
+        ),
+    )
+    page.evaluate("loadAddons()")
+    sync_api.expect(page.locator("#addonInventory h4")).to_have_text(attack)
+    assert page.locator("#addonInventory img").count() == 0
+    assert page.locator("#addonInventory button[data-addon-install]").inner_text() == f"Install {attack}"
+
+    page.route(
+        "**/api/schedules",
+        lambda route: route.fulfill(
+            json={
+                "schedules": [
+                    {
+                        "id": "bad-cursor",
+                        "model": "mini",
+                        "input_dir": "/tmp/in",
+                        "pattern": "*.jsonl",
+                        "output_dir": "/tmp/out",
+                    },
+                    {
+                        "id": "no-cursor",
+                        "model": "mini",
+                        "input_dir": "/tmp/in",
+                        "pattern": "*.jsonl",
+                        "output_dir": "/tmp/out",
+                    },
+                ]
+            }
+        ),
+    )
+    page.route(
+        "**/api/schedules/*/runs",
+        lambda route: route.fulfill(
+            json={
+                "runs": [],
+                **(
+                    {"next_cursor": '"><img src=x onerror="window.pwned=1">'}
+                    if "bad-cursor" in route.request.url
+                    else {}
+                ),
+            }
+        ),
+    )
+    page.evaluate("showView('batch', true)")
+    page.locator("#batchSchedulesTab").click()
+    sync_api.expect(page.locator("#scheduleList [data-id='bad-cursor'][data-action='more']")).to_be_visible()
+    assert page.locator("#scheduleList img").count() == 0
+    assert page.locator("#scheduleList [data-id='no-cursor'][data-action='more']").count() == 0
+
+    page.route(
+        "**/api/models/card**",
+        lambda route: route.fulfill(json={"id": "other", "repo": attack, "url": "javascript:alert(1)"}),
+    )
+    page.evaluate("openModelCard('other')")
+    sync_api.expect(page.locator("#modelCardRepo")).to_contain_text(attack)
+    assert page.locator("#modelCardRepo a").count() == 0
+
+    page.locator("#modelCardDialog").evaluate("(dialog) => dialog.close()")
+    page.evaluate("showView('overview', true)")
+    page.route(
+        "**/api/updates**",
+        lambda route: route.fulfill(
+            json={"newer": True, "latest": "1", "installed": "0", "url": "javascript:alert(1)"}
+        ),
+    )
+    page.evaluate("refreshUpdates()")
+    assert page.evaluate("externalUrl('javascript:alert(1)')") is None
+    assert page.evaluate("externalUrl('https://models.example/release')") == "https://models.example/release"
+
+    page.evaluate(
+        """() => renderResults(
+          {answers: {q: {}}, usage: {input_tokens: '<img src=x onerror="window.pwned=1">',
+            latency_ms: '<img src=x>', media: {images: '<img src=x>'}}},
+          {model: 'comparison:host/model', state: '', questions: {q: {}}}
+        )"""
+    )
+    assert page.locator("#results img").count() == 0
+    assert page.locator("#results").inner_text().count("<img") == 3

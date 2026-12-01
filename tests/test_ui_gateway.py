@@ -125,6 +125,39 @@ def test_gateway_rejects_untrusted_host_on_forwarding_routes(fleet):
     assert response.status_code in (400, 403)
 
 
+def test_gateway_checks_host_before_auth_and_key_usage(fleet):
+    app = build_app(fleet, fleet.stats)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        protected = client.get("/v1/models", headers={"Host": "evil.example"})
+        key_usage = client.get("/v1/keys", headers={"Host": "evil.example"})
+        assert protected.status_code == key_usage.status_code == 400
+        assert "Invalid host header" in key_usage.text
+        assert client.get("/v1/keys").status_code == 200
+
+
+def test_gateway_rejects_duplicate_origin_headers(fleet):
+    app = build_app(fleet, fleet.stats, cors_origins=["https://app.example"])
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.get(
+            "/v1/models",
+            headers=[("Origin", "https://app.example"), ("Origin", "")],
+        )
+        assert response.status_code == 403
+        assert response.json() == {
+            "error": "browser origin not allowed; add it to the API server's CORS origins",
+            "code": "ORIGIN_REFUSED",
+        }
+        preflight = client.options(
+            "/v1/models",
+            headers=[
+                ("Origin", "https://app.example"),
+                ("Origin", ""),
+                ("Access-Control-Request-Method", "GET"),
+            ],
+        )
+        assert preflight.status_code == 403 and preflight.json()["code"] == "ORIGIN_REFUSED"
+
+
 def test_forwarding_counts_and_records_api_decisions(fleet):
     with TestClient(build_app(fleet, fleet.stats), base_url="http://127.0.0.1") as client:
         ok = client.post(
@@ -238,6 +271,13 @@ def test_keys_guard_every_route_and_stats_need_the_admin_key(fleet, tmp_path):
         assert client.get("/metrics", headers={"X-API-Key": "admin-secret"}).status_code == 200
         stats = client.get("/v1/stats", headers={"X-API-Key": "admin-secret"})
         assert stats.status_code == 200 and stats.json()["models"]["a/one"]["requests"] == 2
+        assert client.get("/v1/keys").status_code == 401
+        assert client.get("/v1/keys", headers=user).status_code == 403
+        key_usage = client.get("/v1/keys", headers={"X-API-Key": "admin-secret"})
+        assert key_usage.status_code == 200 and {key["name"] for key in key_usage.json()["keys"]} == {
+            "user",
+            "basal-ui",
+        }
         preflight = client.options(
             "/v1/systemone", headers={"Origin": "https://app.example", "Access-Control-Request-Method": "POST"}
         )

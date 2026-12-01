@@ -325,7 +325,7 @@ def create_app(
         stats.close()
         settings_mod.remove_keys_file()
 
-    app = host_middleware(FastAPI(title="basal-ui", lifespan=lifespan), allowed_hosts)
+    app = FastAPI(title="basal-ui", lifespan=lifespan)
     app.state.addons = addon_manager
     app.state.finetune = finetune_manager
 
@@ -386,18 +386,23 @@ def create_app(
     @app.middleware("http")
     async def refuse_cross_origin(request: Request, call_next):
         origin = request.headers.get("origin")
-        if request.method in ("POST", "PUT", "PATCH", "DELETE") and origin and "*" not in allowed_hosts:
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") and origin:
+            wildcard = "*" in allowed_hosts
             try:
                 parsed = urlsplit(origin)
                 origin_host = parsed.hostname
                 origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
                 request_port = request.url.port or (443 if request.url.scheme == "https" else 80)
+                request_host = request.url.hostname
             except ValueError:
                 parsed, origin_host = None, None
                 origin_port = request_port = None
+                request_host = None
+            allowed_origin_hosts = {host.lower() for host in allowed_hosts} if not wildcard else set()
             if (
                 origin_host is None
-                or origin_host.lower() not in {host.lower() for host in allowed_hosts}
+                or (wildcard and (request_host is None or origin_host.lower() != request_host.lower()))
+                or (not wildcard and origin_host.lower() not in allowed_origin_hosts)
                 or parsed.scheme != request.url.scheme
                 or parsed.path
                 or parsed.query
@@ -2902,7 +2907,7 @@ def create_app(
         changed = generation is not None and generation != buffer.generation
         return {"sources": sources, "generation": buffer.generation, "lines": buffer.since(0 if changed else after)}
 
-    return app
+    return host_middleware(app, allowed_hosts)
 
 
 def main():
