@@ -1420,9 +1420,10 @@ def test_stale_overlapping_start_does_not_replace_last_ready_model(tmp_path, mon
     monkeypatch.setattr(runner, "_build_command", lambda *args: ["fake"])
 
     class Process:
-        stdout = io.StringIO("")
-        returncode = 0
-        pid = 0
+        def __init__(self):
+            self.stdout = io.StringIO("")
+            self.returncode = 0
+            self.pid = 0
 
         def poll(self):
             return None
