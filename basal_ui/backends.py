@@ -281,12 +281,13 @@ class Manager:
                             continue
                         revision = self._lookup_revision(v.id)
                         local = catalog.is_downloaded(v, self.settings.models_dir(), revision=revision)
+                        weights = (
+                            catalog._variant_weight_paths(v, Path(local), self.settings.models_dir()) if local else None
+                        )
                         resolved_revision = Path(local).name if local and len(Path(local).name) == 40 else revision
                         sized = v
-                        if local:
-                            weights = catalog._cached_weight_paths(Path(local), v.port, v.gguf_file)
-                            if weights:
-                                sized = dataclasses.replace(v, weights_bytes=sum(p.stat().st_size for p in weights))
+                        if weights:
+                            sized = dataclasses.replace(v, weights_bytes=sum(p.stat().st_size for p in weights))
                         try:
                             assessment = estimate(sized, hw, allowed[0])
                             needed = assessment.est_memory_bytes
@@ -432,7 +433,7 @@ class Manager:
         local = catalog.is_downloaded(variant, self.settings.models_dir(), revision=revision)
         if local is None:
             raise ValueError("Downloaded files are missing; no download will be attempted")
-        weights = catalog._cached_weight_paths(Path(local), variant.port, variant.gguf_file)
+        weights = catalog._variant_weight_paths(variant, Path(local), self.settings.models_dir())
         if weights:
             variant = dataclasses.replace(variant, weights_bytes=sum(p.stat().st_size for p in weights))
         assessment = estimate(variant, hw, mode)

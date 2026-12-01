@@ -374,6 +374,71 @@ def test_media_loads_are_eager_or_vllm_where_cuda_has_vllm():
     assert catalog.serve_args(omni, "/m", "eager", "apple")[-4:] == ["--media", "on", "--device", "mps"]
 
 
+def test_media_options_save_uses_media_startup_mode_before_quant_validation(tmp_path, monkeypatch):
+    omni = Variant(
+        "omni",
+        "Remek/basal-omni-1.0-mini",
+        "basal-omni-1.0",
+        "mini",
+        "bf16",
+        "bf16",
+        None,
+        100,
+        True,
+        media=("image", "audio"),
+    )
+    media_hw = Hardware("cuda", "NVIDIA H100", 80 * 1024**3, None, (9, 0), frozenset({"cuda", "vllm", "media"}))
+    assess = catalog.assess
+    monkeypatch.setattr(
+        catalog, "assess", lambda variant, current: dataclasses.replace(assess(variant, current), mode="fast")
+    )
+    quant_modes = []
+    monkeypatch.setattr(options, "validate_quant", lambda mode, quant: quant_modes.append((mode, quant)))
+    combined_modes = []
+    monkeypatch.setattr(
+        options, "check_combination", lambda _variant, _hw, _merged, mode, media: combined_modes.append((mode, media))
+    )
+    monkeypatch.setattr(
+        options,
+        "available_media_modes",
+        lambda *_: [{"mode": "eager", "available": True}, {"mode": "vllm", "available": True}],
+    )
+    stats, history = Stats(tmp_path / "s.json"), History(tmp_path / "h.jsonl")
+    fleet = Fleet(
+        models_dir_fn=lambda: tmp_path,
+        platform_fn=lambda: "cuda",
+        settings_mod=settings,
+        hardware_fn=lambda: media_hw,
+        stats=stats,
+        history=history,
+    )
+    app = create_app(
+        catalog_fn=lambda **_: ([omni], "test"),
+        hardware_fn=lambda: media_hw,
+        fleet=fleet,
+        stats=stats,
+        history=history,
+    )
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            saved = client.put(
+                "/api/models/options",
+                json={"id": omni.id, "media": True, "options": {"eager_attn": "auto", "quant": "q8"}},
+            )
+            assert saved.status_code == 200
+            assert settings.load_options(omni.id) == {"eager_attn": "auto", "quant": "q8"}
+            assert quant_modes[0] == ("eager", "q8")
+            assert combined_modes == [("eager", True)]
+            refused = client.put(
+                "/api/models/options",
+                json={"id": omni.id, "media": True, "options": {"mode": "fast-exit", "quant": "fp8"}},
+            )
+            assert refused.status_code == 400
+            assert "media paths" in refused.json()["detail"]
+    finally:
+        stats.close()
+
+
 def test_available_modes_follow_the_hardware_and_the_variant():
     assert available(BF16, CPU) == {"eager", "mps", "ollama", "llamacpp"}
     gguf_cpu = Hardware("cpu", "cpu", 1024**4, None, None, frozenset({"gguf"}))
@@ -1047,3 +1112,16 @@ def test_exit_uses_fixed_budget_and_keeps_graph_settings_for_graph_mode(tmp_path
         assert response.json()["memory"]["committed_bytes"] == 120 + 7 * catalog.GIB
         assert settings.load_options(variant.id) == graph_settings
     assert "--prepared" not in options.args({"prepared": "off"}, "fast-nocompile")
+
+
+@pytest.mark.parametrize("revision", ["../main", "main/../other", "/main", "main/", "-main"])
+def test_revision_rejects_path_traversal_and_option_like_values(revision):
+    with pytest.raises(ValueError, match="revision"):
+        options.validate({"revision": revision})
+
+
+def test_media_early_exit_uses_the_actual_eager_startup_mode():
+    selected = options.validate({"early_exit": "0.99"})
+
+    with pytest.raises(ValueError, match="early_exit needs --mode fast-exit"):
+        options.check_combination(BF16, CUDA, selected, "fast-exit", media=True)

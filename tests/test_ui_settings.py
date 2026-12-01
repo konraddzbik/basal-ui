@@ -433,3 +433,77 @@ def test_blend_fallback_rejected_before_saving(tmp_path, monkeypatch):
         settings.set_cascade(spec)
     assert settings.cascades() == []
     assert not settings._sibling("decision-secrets.json").exists()
+
+
+def test_private_writer_rejects_symlink_temp_and_uses_private_atomic_file(tmp_path, monkeypatch):
+    import stat
+
+    target = tmp_path / "target"
+    target.write_text("untouched")
+    destination = tmp_path / "settings.json"
+    syncs = []
+    monkeypatch.setattr(settings.os, "fsync", lambda fd: syncs.append(stat.S_ISDIR(settings.os.fstat(fd).st_mode)))
+    tokens = iter(["a" * 32, "b" * 32])
+    monkeypatch.setattr(settings.secrets, "token_hex", lambda _length: next(tokens))
+    (tmp_path / f".{destination.name}.{'a' * 32}.tmp").symlink_to(target)
+
+    settings._write_private(destination, "replacement")
+
+    assert target.read_text() == "untouched"
+    assert destination.read_text() == "replacement"
+    assert destination.stat().st_mode & 0o777 == 0o600
+    assert syncs == [False, True]
+
+
+def test_invalid_nonpositive_key_file_pids_are_left_alone(tmp_path, monkeypatch):
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    files = [tmp_path / "settings.keys-0.json", tmp_path / "settings.keys--1.json"]
+    for path in files:
+        path.write_text("untouched")
+    monkeypatch.setattr(settings, "_alive", lambda _pid: pytest.fail("invalid PID was probed"))
+
+    settings._sync_key_files({})
+
+    assert [path.read_text() for path in files] == ["untouched", "untouched"]
+
+
+def test_read_only_saved_option_migration_does_not_break_load(tmp_path, monkeypatch):
+    path = tmp_path / "settings.json"
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(path))
+    path.write_text(json.dumps({"load_options": {"model": {"long_lane": True}}}))
+    monkeypatch.setattr(settings, "_write_private", lambda *_: (_ for _ in ()).throw(PermissionError("read only")))
+
+    loaded = settings.load(strict=True)
+
+    assert loaded["load_options"]["model"]["long_lane"] == "on"
+
+
+def test_decision_server_rejects_empty_url_credentials(tmp_path, monkeypatch):
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    with pytest.raises(ValueError, match="without credentials"):
+        settings.add_decision_server("server", "https://@example.test", True)
+
+
+def test_schedule_recovery_keeps_publication_on_transient_lstat_error(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    output = tmp_path / "output.jsonl"
+    temporary = tmp_path / ".basal-ui-schedule-pending.jsonl"
+    temporary.write_text("pending")
+    row = {"run_id": "run", "schedule": "schedule", "output": str(output)}
+    settings.begin_schedule_publication({"id": "schedule"}, row, temporary)
+    monkeypatch.setattr(settings, "_alive", lambda _pid: False)
+    lstat = Path.lstat
+
+    def fail_entries(path):
+        if path == output:
+            raise PermissionError("temporarily unavailable")
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", fail_entries)
+
+    settings.recover_schedule_publications()
+
+    assert "run" in settings.load().get("schedule_publications", {})
+    assert temporary.exists()

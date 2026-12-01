@@ -19,43 +19,36 @@ _NAME = re.compile(r"h_[0-9a-f]{32}_[0-9a-f]{32}\Z")
 
 
 def audio_paths(value, context=None, path=()):
-    """Find audio payloads using the same media contexts as History redaction."""
+    """Find audio payloads using the same media-context transitions as History redaction."""
     if isinstance(value, dict):
         kind = value.get("type")
         for key, item in value.items():
             child = (*path, key)
             if isinstance(item, str) and (
-                (context in ("audio_native", "audio_alias") and key == "data")
+                (context == "native" and kind == "audio" and key == "data")
+                or (context == "alias" and key == "data")
                 or (context == "audio_payload" and key in ("data", "url"))
                 or (context == "decision" and kind == "input_audio" and key in ("data", "audio_url", "content"))
             ):
                 yield child, item
-            else:
-                next_context = None
-                if not path and key == "media":
-                    next_context = "media"
-                elif not path and key == "audio":
-                    next_context = "audio_alias"
-                elif not path and key == "input":
-                    next_context = "decision"
-                elif context == "media" and kind == "audio":
-                    next_context = "audio_native"
-                elif context == "decision" and kind == "input_audio" and key in ("input_audio", "audio_url"):
-                    next_context = "audio_payload"
-                elif context in ("decision", "audio_payload"):
-                    next_context = context
-                yield from audio_paths(item, next_context, child)
+                continue
+            child_context = None
+            if not path and key == "media":
+                child_context = "native"
+            elif not path and key == "audio":
+                child_context = "alias"
+            elif not path and key == "input":
+                child_context = "decision"
+            elif context == "decision" and kind == "input_audio" and key in ("input_audio", "audio_url"):
+                child_context = "audio_payload"
+            next_context = child_context if child_context is not None else "decision" if context == "decision" else None
+            yield from audio_paths(item, next_context, child)
     elif isinstance(value, list):
         for i, item in enumerate(value):
-            if context == "audio_alias" and isinstance(item, str):
+            if context == "alias" and isinstance(item, str):
                 yield (*path, i), item
             else:
-                next_context = (
-                    "audio_native"
-                    if context == "media" and isinstance(item, dict) and item.get("type") == "audio"
-                    else context
-                )
-                yield from audio_paths(item, next_context, (*path, i))
+                yield from audio_paths(item, context, (*path, i))
 
 
 def _directory_path(path):
@@ -70,13 +63,15 @@ def supported():
     return _SUPPORTED
 
 
-def _directory(path):
+def _directory(path, create=True):
     if not supported():
         raise OSError("History audio retention is unavailable on this platform")
     directory = _directory_path(path)
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if create:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
-    if not stat.S_ISDIR(os.fstat(fd).st_mode) or os.fstat(fd).st_mode & 0o077:
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
         os.close(fd)
         raise OSError("History audio directory is not private")
     return fd
@@ -236,7 +231,7 @@ def cleanup(path, records):
 
 def for_replay(path, record, replay):
     try:
-        fd = _directory(path)
+        fd = _directory(path, create=False)
         try:
             retained = available(fd, record)
             return retained, restore(fd, record) if replay and retained else None

@@ -466,3 +466,225 @@ def test_traffic_history_reuses_its_decoded_snapshot(stats, monkeypatch):
     stats.traffic_history("all")
 
     assert len(reads) == 1
+
+
+def test_close_waits_for_its_final_flusher_write(tmp_path, monkeypatch):
+    from basal_ui import settings
+
+    monkeypatch.setattr("basal_ui.stats.FLUSH_S", 100)
+    monkeypatch.setattr("basal_ui.stats.CLOSE_TIMEOUT_S", 2)
+    started, release, closed = (threading.Event() for _ in range(3))
+    write = settings._write_private
+
+    def blocked_write(path, text):
+        started.set()
+        assert release.wait(3)
+        write(path, text)
+
+    monkeypatch.setattr(settings, "_write_private", blocked_write)
+    stats = Stats(tmp_path / "stats.json")
+    stats.record("m", {"usage": {"input_tokens": 1}}, 1)
+    closer = threading.Thread(target=lambda: (stats.close(), closed.set()))
+    try:
+        closer.start()
+        assert started.wait(3)
+        assert not closed.is_set()
+        release.set()
+        closer.join(3)
+        assert not closer.is_alive() and closed.is_set()
+        assert json.loads((tmp_path / "stats.json").read_text())["models"]["m"]["requests"] == 1
+    finally:
+        release.set()
+        stats.close()
+
+
+def test_close_reports_a_timed_out_flusher_and_can_be_retried(tmp_path, monkeypatch):
+    from basal_ui import settings
+
+    monkeypatch.setattr("basal_ui.stats.FLUSH_S", 100)
+    monkeypatch.setattr("basal_ui.stats.CLOSE_TIMEOUT_S", 0.01)
+    started, release = threading.Event(), threading.Event()
+    write = settings._write_private
+
+    def blocked_write(path, text):
+        started.set()
+        assert release.wait(3)
+        write(path, text)
+
+    monkeypatch.setattr(settings, "_write_private", blocked_write)
+    stats = Stats(tmp_path / "stats.json")
+    stats.record("m", {"answers": {}}, 1)
+    try:
+        with pytest.raises(TimeoutError, match="final flush"):
+            stats.close()
+        assert started.wait(3)
+    finally:
+        release.set()
+        monkeypatch.setattr("basal_ui.stats.CLOSE_TIMEOUT_S", 2)
+        stats.close()
+
+
+def test_close_from_the_flusher_thread_only_requests_shutdown(tmp_path, monkeypatch):
+    monkeypatch.setattr("basal_ui.stats.FLUSH_S", 100)
+    stats = Stats(tmp_path / "stats.json")
+    stats.record("m", {"answers": {}}, 1)
+    original = stats.flush
+    called = threading.Event()
+
+    def self_closing_flush():
+        stats.close()
+        called.set()
+        original()
+
+    monkeypatch.setattr(stats, "flush", self_closing_flush)
+    stats.close()
+
+    assert called.is_set()
+    assert json.loads((tmp_path / "stats.json").read_text())["models"]["m"]["requests"] == 1
+
+
+def test_reset_generations_discard_pending_rows_across_backward_clock_jumps(tmp_path, monkeypatch):
+    now = [200.0]
+    monkeypatch.setattr("basal_ui.stats.time.time", lambda: now[0])
+    path = tmp_path / "stats.json"
+    first = Stats(path)
+    second = Stats(path)
+    try:
+        first.reset()
+        now[0] = 190.0
+        second.record("m", {"usage": {"input_tokens": 1}}, 1, endpoint="/decide")
+        now[0] = 191.0
+        first.reset("m")
+        assert second.snapshot()["models"] == {}
+        second.flush()
+        saved = json.loads(path.read_text())
+        assert saved["models"] == {}
+        assert not any("m" in rows for rows in saved["traffic_history"]["buckets"].values())
+    finally:
+        first.close()
+        second.close()
+
+
+def test_decision_after_backward_clock_jump_is_not_discarded_after_reset(stats, monkeypatch):
+    now = [200.0]
+    monkeypatch.setattr("basal_ui.stats.time.time", lambda: now[0])
+    stats.reset()
+    now[0] = 100.0
+    stats.record("m", {"usage": {"input_tokens": 1}}, 1)
+    stats.flush()
+    assert stats.snapshot()["models"]["m"]["requests"] == 1
+
+
+def test_left_edge_traffic_rate_uses_the_included_bucket_duration():
+    from basal_ui.traffic import Traffic
+
+    traffic = Traffic()
+    traffic.observed_since = 0
+    traffic.record("m", "/decide", "POST", 1, 200, {}, now=59.9)
+
+    snapshot = traffic.snapshot(1, now=60.1)
+
+    assert snapshot["requests"] == 1
+    assert snapshot["requests_per_s"] < 0.02
+
+
+def test_left_edge_bucket_and_endpoint_rates_follow_effective_window_start():
+    from basal_ui.traffic import Traffic
+
+    traffic = Traffic()
+    traffic.observed_since = 0
+    for now in range(60):
+        traffic.record("m", "/decide", "POST", 1, 200, {}, now=now)
+
+    for now in (900.0, 900.1, 959.9):
+        snapshot = traffic.snapshot(15, now=now)
+        assert snapshot["effective_window_start"] == 0
+        assert snapshot["requests"] == 60
+        assert snapshot["requests_per_s"] == pytest.approx(60 / now)
+        assert snapshot["endpoints"][0]["requests_per_s"] == pytest.approx(60 / now)
+        left = next(row for row in snapshot["series"] if row["start"] == 0)
+        assert left["requests"] == 60 and left["requests_per_s"] == 1
+
+    expired = traffic.snapshot(15, now=960.0)
+    assert expired["requests"] == 0 and not expired["endpoints"]
+    assert not any(row["start"] == 0 for row in expired["series"])
+
+
+def test_directory_fsync_failure_does_not_replay_published_stats(tmp_path, monkeypatch):
+    import stat
+
+    from basal_ui import settings
+
+    monkeypatch.setattr("basal_ui.stats.FLUSH_S", 100)
+    stats = Stats(tmp_path / "stats.json")
+    fsync = settings.os.fsync
+
+    def fail_directory_fsync(fd):
+        if stat.S_ISDIR(settings.os.fstat(fd).st_mode):
+            raise OSError("directory sync failed")
+        fsync(fd)
+
+    monkeypatch.setattr(settings.os, "fsync", fail_directory_fsync)
+    try:
+        stats.record("m", {"answers": {}}, 1)
+
+        stats.add_benchmark("m", {"run": 1})
+        stats.flush()
+
+        saved = json.loads((tmp_path / "stats.json").read_text())
+        assert saved["models"]["m"]["requests"] == 1
+        assert saved["benchmarks"]["m"] == [{"run": 1}]
+    finally:
+        stats.close()
+
+
+def test_failed_flush_compaction_preserves_traffic_generation(stats, monkeypatch):
+    from basal_ui import settings
+
+    now = [1.0]
+    monkeypatch.setattr("basal_ui.stats.time.time", lambda: now[0])
+    stats.record("m", {"answers": {}}, 1, endpoint="/decide")
+    now[0] = 100000.0
+    with monkeypatch.context() as patch:
+        patch.setattr(settings, "_write_private", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError, match="disk full"):
+            stats.flush()
+
+    compacted = stats.traffic_delta["h0"]["m"]
+    assert compacted["_generation"]
+    stats.flush()
+
+    saved = json.loads(stats.path.read_text())
+    assert saved["models"]["m"]["requests"] == 1
+    assert (
+        sum(row["requests"] for bucket in saved["traffic_history"]["buckets"].values() for row in bucket.values()) == 1
+    )
+
+
+@pytest.mark.parametrize("model_id", [None, "m"])
+def test_legacy_reset_timestamp_discards_pending_delta(tmp_path, monkeypatch, model_id):
+    path = tmp_path / "stats.json"
+    monkeypatch.setattr("basal_ui.stats.FLUSH_S", 100)
+    stats = Stats(path)
+    try:
+        stats.reset(model_id)
+        stats.record("m", {"answers": {}}, 1, endpoint="/decide")
+        legacy = json.loads(path.read_text())
+        if model_id is None:
+            legacy["models"].clear()
+            legacy["traffic_history"]["buckets"].clear()
+            legacy["reset_at"]["*"] += 1
+        else:
+            legacy["models"].pop(model_id, None)
+            for bucket in legacy["traffic_history"]["buckets"].values():
+                bucket.pop(model_id, None)
+            legacy["reset_at"][model_id] += 1
+        path.write_text(json.dumps(legacy))
+
+        stats.flush()
+
+        saved = json.loads(path.read_text())
+        assert saved["models"] == {}
+        assert not any("m" in bucket for bucket in saved["traffic_history"]["buckets"].values())
+    finally:
+        stats.close()

@@ -33,21 +33,28 @@ def open_input(path):
 
 
 def _count(file, lines, pending, budget, decoder):
-    while lines < LINE_CAP:
+    while True:
         if budget <= 0:
-            return lines + pending, bool(file.read(1))
+            if file.read(1):
+                return min(lines + pending, LINE_CAP), True
+            decoder.decode(b"", final=True)
+            lines += pending
+            return min(lines, LINE_CAP), lines > LINE_CAP
         chunk = file.read(min(CHUNK, budget))
         if not chunk:
             decoder.decode(b"", final=True)
-            return min(lines + pending, LINE_CAP), lines + pending > LINE_CAP
+            lines += pending
+            return min(lines, LINE_CAP), lines > LINE_CAP
         budget -= len(chunk)
         decoder.decode(chunk)
         *complete, rest = chunk.split(b"\n")
         for part in complete:
-            lines += pending or bool(part.strip())
+            if pending or part.strip():
+                lines += 1
+                if lines > LINE_CAP:
+                    return LINE_CAP, True
             pending = False
         pending = pending or bool(rest.strip())
-    return LINE_CAP, True
 
 
 def row_shape(item, preset=None):
@@ -59,7 +66,10 @@ def row_shape(item, preset=None):
 
         if not isinstance(item["state"], str):
             return None, "state must be a string"
-        questions = preset_questions(preset, state=item["state"])
+        try:
+            questions = preset_questions(preset, state=item["state"])
+        except ValueError as exc:
+            return None, str(exc)
         shape = {
             "format": "request",
             "questions": len(questions),

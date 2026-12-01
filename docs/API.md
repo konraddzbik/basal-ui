@@ -406,8 +406,8 @@ series and restarts collection at the reset time.
   "window_seconds": 900,
   "bucket_seconds": 60,
   "window_start": 1730000000.0,
+  "effective_window_start": 1730000000.0,
   "window_end": 1730000900.0,
-  "observed_since": 1729999900.0,
   "requests": 3,
   "errors": 1,
   "input_tokens": 240,
@@ -444,11 +444,13 @@ series and restarts collection at the reset time.
 
 Timestamp and rate fields are JSON numbers; counters and `window_seconds`, `bucket_seconds`, and
 `latency_sample_limit` are integers. `avg_latency_ms` and `p95_ms` are numbers or `null` when no sample exists.
-`series` is ordered oldest to newest; its rows use Unix minute starts and may include zero-count minutes, but never
-complete minutes before observation began. Rates use the actual observed elapsed time, capped to the selected window,
-this process's `observed_since`, and the retained bucket span, not a model generation-speed measure. Latencies use
-request-weighted means and sampled p95: at most 100 latency values per model, endpoint and minute are retained; each
-returned aggregate uses at most 6000 samples. The percentile is explicitly approximate under high traffic.
+`window_start` is the exact requested boundary; `effective_window_start` is the earliest observation included in the
+aggregate rates, after applying the selected window, retained bucket span and `observed_since`. `series` is ordered
+oldest to newest; its rows use Unix minute starts and may include zero-count minutes, but never complete minutes before
+observation began. Endpoint and overall rates divide the included counts by the effective elapsed time.
+Latencies use request-weighted means and sampled p95: at most 100 latency values per model, endpoint and minute are
+retained, with at most 6000 samples in each returned aggregate. The percentile is explicitly approximate under high
+traffic.
 Only the latest 60 minute buckets are retained. The first/last bucket can cover a partial requested window because
 counters are bucketed by minute; a 60-minute query returns at most those 60 retained minute buckets.
 `input_tokens` is Engine-reported usage when present; missing usage contributes zero and is never estimated.

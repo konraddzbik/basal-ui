@@ -106,15 +106,17 @@ def test_media_redaction_preserves_structured_data_and_redacts_media_contexts():
 
     media_data = "A" * 80
     data_url = "data:audio/wav;base64," + media_data
+    malformed_data = "M" * 80
     actual = {
         "state": {"data": "state text"},
-        "media": [{"type": "image", "data": media_data}],
+        "media": [{"type": "image", "data": media_data}, {"data": malformed_data}],
         "images": [data_url],
         "audio": [data_url],
     }
     redacted = make_record("m", "playground", actual, 200, {}, 1.0)["request"]
     assert redacted["state"] == actual["state"]
     assert redacted["media"][0]["data"] == f"<{len(media_data)} bytes>"
+    assert redacted["media"][1]["data"] == f"<{len(malformed_data)} bytes>"
     assert redacted["images"] == [f"<{len(data_url)} bytes>"]
     assert redacted["audio"] == [f"<{len(data_url)} bytes>"]
     assert "original media attachments" in replay_fields(redacted)["replay_error"]
@@ -815,3 +817,172 @@ def test_native_fields_reach_child_and_replay(tmp_path, monkeypatch, child):
         assert record["replay_request"] == {"model": "mini", **request}
         assert client.post("/api/decide", json={"model": "mini", **record["replay_request"]}).status_code == 200
         assert child.seen[-1] == ("/v1/systemone", request)
+
+
+def test_nested_audio_payload_is_saved_and_restored_on_replay(tmp_path, monkeypatch):
+    from basal_ui import history_audio, settings
+
+    monkeypatch.setattr(history_audio, "BUDGET", 1024)
+    settings.set_keep_history_audio(True)
+    path = tmp_path / "nested.jsonl"
+    history = History(path)
+    nested = {
+        "input": [{"type": "input_audio", "input_audio": {"data": "nested-clip", "format": "wav"}}],
+        "media": [{"data": "M" * 80}],
+        "questions": [{"type": "predicate", "instructions": "Is this audio?"}],
+    }
+    nested_record = make_record("m", "api", nested, 200, {}, 1)
+    nested_path, nested_data = next(history_audio.audio_paths(nested))
+    assert nested_record["request"]["media"][0]["data"] == "<80 bytes>"
+    assert [path for path, _ in history_audio.audio_paths(nested)] == [nested_path]
+    target = nested_record["request"]
+    for part in nested_path[:-1]:
+        target = target[part]
+    assert target[nested_path[-1]] == f"<{len(nested_data)} bytes>"
+    from basal_ui.history import _strip_media
+
+    body = {
+        "state": "s",
+        "questions": {"q": {"type": "choice"}},
+        "media": [{"type": "audio", "data": "QUJD", "metadata": {"data": "not audio"}}],
+        "audio": [],
+    }
+    expected = replay_fields(body)["replay_request"]
+    row = make_record("m", "api", body, 200, {}, 1)
+    paths = list(history_audio.audio_paths(body))
+    assert [path for path, _ in paths] == [("media", 0, "data")]
+    stripped = _strip_media(body, root=True)["media"][0]
+    assert stripped["data"] == "<4 bytes>" and stripped["metadata"]["data"] == "not audio"
+
+    history.append(row, body=body, keep_audio=True)
+
+    replay = history.detail(row["id"], True)
+    assert replay["replay_request"] == expected
+    assert replay["replay_request"]["media"][0]["data"] == "QUJD"
+    assert replay["replay_request"]["media"][0]["metadata"]["data"] == "not audio"
+
+
+def test_read_only_history_detail_does_not_create_audio_directory(tmp_path):
+    path = tmp_path / "history.jsonl"
+    row = record()
+    row["_audio"] = {
+        "name": f"{row['id']}_{'a' * 32}",
+        "size": 1,
+        "sha256": "0" * 64,
+        "dev": 1,
+        "ino": 1,
+    }
+    path.write_text(json.dumps(row) + "\n")
+
+    assert History(path).detail(row["id"])["replay_error_code"] == "history_audio_unavailable"
+    assert not path.with_name(path.name + ".audio").exists()
+
+
+def test_history_audio_directory_must_be_owned_by_current_user(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+
+    from basal_ui import history_audio
+
+    path = tmp_path / "history.jsonl"
+    directory = path.with_name(path.name + ".audio")
+    directory.mkdir(mode=0o700)
+    real_fstat = history_audio.os.fstat
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            history_audio.os,
+            "fstat",
+            lambda fd: SimpleNamespace(st_mode=real_fstat(fd).st_mode, st_uid=os.getuid() + 1),
+        )
+        with pytest.raises(OSError, match="not private"):
+            history_audio._directory(path)
+
+
+def test_history_line_overflow_rewrites_even_when_rows_are_corrupt_or_blank(tmp_path):
+    path = tmp_path / "history.jsonl"
+    path.write_text("\n".join(["", "{broken"] * 251) + "\n")
+    history = History(path, keep=1)
+    newest = record()
+
+    history.append(newest)
+
+    assert path.read_text().splitlines() == [json.dumps(newest, ensure_ascii=False)]
+
+
+def test_audio_history_overflow_recovers_rows_and_replays_new_clip(tmp_path):
+    import os
+
+    from basal_ui import history_audio, settings
+
+    settings.set_keep_history_audio(True)
+    path = tmp_path / "history.jsonl"
+    raw = "\n" * 502
+    path.write_text(raw)
+    fd = history_audio._directory(path)
+    os.close(fd)
+    history = History(path, keep=1)
+    body = {
+        "state": "audio request",
+        "questions": {"q": {"type": "choice"}},
+        "audio": ["data:audio/wav;base64,QUJD"],
+    }
+    row = make_record("m", "api", body, 200, {}, 1)
+
+    history.append(row, body=body, keep_audio=True)
+
+    replay = history.detail(row["id"], True)
+    assert replay["replay_request"]["media"] == [{"type": "audio", "data": "QUJD"}]
+    lines = path.read_text().splitlines()
+    assert len(lines) == 1 and json.loads(lines[0])["id"] == row["id"]
+
+
+def test_audio_history_overflow_keeps_recovered_valid_rows(tmp_path):
+    from basal_ui import settings
+
+    settings.set_keep_history_audio(True)
+    path = tmp_path / "history.jsonl"
+    history = History(path, keep=2)
+    body = {
+        "state": "audio request",
+        "questions": {"q": {"type": "choice"}},
+        "audio": ["data:audio/wav;base64,QUJD"],
+    }
+    original = make_record("m", "api", body, 200, {}, 1)
+    expected = replay_fields(body)["replay_request"]
+    history.append(original, body=body, keep_audio=True)
+    with path.open("ab") as stream:
+        stream.write(b"\n" * 502)
+    newest = record()
+
+    history.append(newest)
+
+    assert history.detail(original["id"], True)["replay_request"] == expected
+
+
+def test_audio_history_overflow_does_not_ignore_invalid_cleanup_journal(tmp_path):
+    import os
+
+    from basal_ui import history_audio, settings
+
+    settings.set_keep_history_audio(True)
+    path = tmp_path / "history.jsonl"
+    raw = "\n" * 502
+    path.write_text(raw)
+    journal = history_audio._journal(path)
+    journal.write_text("invalid")
+    fd = history_audio._directory(path)
+    os.close(fd)
+    history = History(path, keep=1)
+    body = {
+        "state": "audio request",
+        "questions": {"q": {"type": "choice"}},
+        "audio": ["data:audio/wav;base64,QUJD"],
+    }
+    row = make_record("m", "api", body, 200, {}, 1)
+
+    with pytest.raises(OSError, match="Invalid History audio cleanup journal"):
+        history.append(row, body=body, keep_audio=True)
+
+    assert path.read_text() == raw
+    assert journal.read_text() == "invalid"
+    assert list(path.with_name(path.name + ".audio").iterdir()) == []
