@@ -34,18 +34,26 @@ WAIT = 120_000  # ms: a decision of a large model, a model start
 
 
 def test_stalled_lanes_and_overload_explanation(page, text_model):
-    page.evaluate("() => { refreshStatus=async()=>{}; clearTimeout(pollTimer); }")  # keep the synthetic status
+    # The dashboard takes its status from statusCache on every traffic refresh, so the synthetic status goes through
+    # the real render path; polls in flight are discarded (statusSequence) and the poll is paused while it is checked.
     page.evaluate(
-        """id => updateDashboard({status:{models:[{id, state:'ready', health:{reachable:true,
-      status:'stalled', engine_call_s:42, running:3, queued:2, long:{running:1, queued:1}}}]}})""",
+        """id => {
+          statusSequence++; window.__stalledRefresh = refreshStatus; refreshStatus = async () => {}; clearTimeout(pollTimer);
+          const s = structuredClone(statusCache);
+          s.models = [{id, state:'ready', health:{reachable:true, status:'stalled', engine_call_s:42, running:3, queued:2, long:{running:1, queued:1}}}];
+          statusCache = s; renderStatus(s);
+        }""",
         text_model["id"],
     )
-    model = page.locator("#trafficModels .traffic-model")
-    sync_api.expect(model).to_contain_text("stalled")
-    assert not model.locator(".status-dot").evaluate("node => node.classList.contains('ready')")
-    sync_api.expect(page.locator("#trafficActivityCounts")).to_contain_text("Ready models: 0")
-    sync_api.expect(model).to_contain_text("Engine call age: 42 s")
-    sync_api.expect(model).to_contain_text("Main: 2 running · 1 queued; long: 1 running · 1 queued")
+    try:
+        model = page.locator("#trafficModels .traffic-model")
+        sync_api.expect(model).to_contain_text("stalled")
+        assert not model.locator(".status-dot").evaluate("node => node.classList.contains('ready')")
+        sync_api.expect(page.locator("#trafficActivityCounts")).to_contain_text("Ready models: 0")
+        sync_api.expect(model).to_contain_text("Engine call age: 42 s")
+        sync_api.expect(model).to_contain_text("Main: 2 running · 1 queued; long: 1 running · 1 queued")
+    finally:
+        page.evaluate("() => { refreshStatus = window.__stalledRefresh; scheduleStatusPoll(); }")
     view(page, "playground")
     page.select_option("#playgroundModel", text_model["id"])
     page.evaluate("request => setRequest(request)", CHOICE)

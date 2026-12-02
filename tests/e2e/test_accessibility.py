@@ -18,6 +18,9 @@ def accessibility_page(tmp_path, monkeypatch):
     monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
     settings.set_check_updates(False)
     settings.set_auto_load(False)
+    # hermetic: the harness variants share a real Hub repository, so ignore whatever the machine's HF cache holds
+    monkeypatch.setattr(catalog, "is_downloaded", lambda *args, **kwargs: None)
+    monkeypatch.setattr(catalog, "downloaded_bytes", lambda *args, **kwargs: None)
     variants = [
         catalog.Variant(name, "Remek/basal-2.0-mini", "basal-2.0", "mini", "bf16", "bf16", None, 3190000000, False)
         for name in ("mini", "other")
@@ -89,6 +92,10 @@ def accessibility_page(tmp_path, monkeypatch):
 
 def test_connect_tabs_follow_roving_tab_keyboard_pattern(accessibility_page):
     page = accessibility_page
+    errors = []
+    page.on(
+        "pageerror", lambda error: errors.append(str(error))
+    )  # a key press before /api/serve answered must not throw
     tabs = page.locator("#connectTabs [role=tab]")
     tabs.first.focus()
     page.keyboard.press("ArrowRight")
@@ -100,6 +107,7 @@ def test_connect_tabs_follow_roving_tab_keyboard_pattern(accessibility_page):
     assert page.evaluate("document.activeElement.dataset.connect") == "litellm"
     page.keyboard.press("Home")
     assert page.evaluate("document.activeElement.dataset.connect") == "curl"
+    assert errors == []
 
 
 def test_manager_layout_and_outline_actions_keep_shared_styles(accessibility_page):
