@@ -16,6 +16,7 @@ from basal_ui.catalog import (
     delete,
     download,
     download_kwargs,
+    downloaded_bytes,
     is_downloaded,
     parse_repo,
     serve_args,
@@ -900,6 +901,58 @@ def test_weight_map_rejects_external_symlink_targets(tmp_path):
     (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "weights.safetensors"}}))
 
     assert catalog._cached_weight_paths(snapshot, "bf16", cache_root=cache) is None
+
+
+def _hub_layout_with_blobs(tmp_path, name="models--Remek--basal-2.0-mini"):
+    """A Hub-style cache whose weight is a blob link, as huggingface_hub stores it."""
+    hub = tmp_path / "hub"
+    repo = hub / name
+    snapshot = repo / "snapshots" / ("a" * 40)
+    blob = repo / "blobs" / ("b" * 64)
+    snapshot.mkdir(parents=True)
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(b"weights")
+    (snapshot / "model.safetensors").symlink_to(blob)
+    (repo / "refs").mkdir()
+    (repo / "refs" / "main").write_text("a" * 40)
+    return hub, repo, snapshot
+
+
+def test_private_models_root_may_link_repositories_into_another_cache(tmp_path, monkeypatch):
+    """A models directory of `models--…` links into the Hub cache (how the release gate isolates its models)."""
+    hub, repo, _snapshot = _hub_layout_with_blobs(tmp_path)
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / repo.name).symlink_to(repo, target_is_directory=True)
+    monkeypatch.setattr(catalog, "_hub_variants", lambda: (_ for _ in ()).throw(RuntimeError("offline")))
+    snapshot = root / repo.name / "snapshots" / ("a" * 40)
+
+    assert is_downloaded(BF16_MINI, root) == snapshot
+    assert downloaded_bytes(BF16_MINI, root) == len(b"weights")
+    assert [v.id for v in catalog.list_variants(cache_dir=root)[0]] == [BF16_MINI.repo]
+
+
+def test_linked_repository_still_refuses_weights_outside_its_own_cache(tmp_path):
+    hub, repo, snapshot = _hub_layout_with_blobs(tmp_path)
+    outside = tmp_path / "outside.safetensors"
+    outside.write_bytes(b"external")
+    (snapshot / "model.safetensors").unlink()
+    (snapshot / "model.safetensors").symlink_to(outside)
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / repo.name).symlink_to(repo, target_is_directory=True)
+
+    assert catalog._cached_weight_paths(root / repo.name / "snapshots" / ("a" * 40), "bf16", cache_root=root) is None
+
+
+def test_models_root_reached_through_another_path_still_validates(tmp_path):
+    """The configured root may be a link or an aliased path (macOS /var → /private/var); validation follows it."""
+    hub, repo, _snapshot = _hub_layout_with_blobs(tmp_path)
+    alias = tmp_path / "alias"
+    alias.symlink_to(hub, target_is_directory=True)
+
+    found = is_downloaded(BF16_MINI, alias)
+    assert found is not None and found.resolve() == (alias / repo.name / "snapshots" / ("a" * 40)).resolve()
 
 
 def test_weight_map_rejects_symlink_loops(tmp_path):
