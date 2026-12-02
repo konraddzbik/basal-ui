@@ -2194,10 +2194,13 @@ def test_dashboard_live_updates_preserve_scroll_and_copy_selection(page, ui, tex
     }""")
     before = page.evaluate("scrollY")
     assert before > 100
+    # What the user sees must stay put: the selected row keeps its position in the viewport. Sections above it may
+    # still grow while data of a long session arrives (more models, longer charts), which scroll anchoring absorbs.
+    anchor = endpoint.evaluate("node => node.getBoundingClientRect().top")
     for _ in range(3):
         with page.expect_response(lambda response: "/api/traffic?" in response.url):
             pass
-        assert abs(page.evaluate("scrollY") - before) < 3
+        assert abs(endpoint.evaluate("node => node.getBoundingClientRect().top") - anchor) < 3
         assert page.evaluate("window.getSelection().toString()") == "/api/decide"
     page.evaluate("window.getSelection().removeAllRanges()")
 
