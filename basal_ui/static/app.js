@@ -1796,7 +1796,7 @@ function connectionEndpoint(useActive=true) {
   return `http://${host}:${settings.port}`;
 }
 function renderConnect() {
-  if(!serveData)return;  // rendered once /api/serve answered; a tab key press before that only moves the focus
+  if(serveData){  // the snippets need /api/serve; the tab wiring below always runs (a key press may come first)
   const settings=serveData.settings, serving=statusCache?.serving;
   const endpoint=connectionEndpoint(), name=selectedModel||readyModels()[0]?.id||'model-id';
   const requireKey=serving?serving.require_key:settings.require_key, mcp=serving?serving.mcp:settings.mcp;
@@ -1852,6 +1852,7 @@ decision = client.decisions.create(
   $('#copyMcpConnect').disabled=!mcpHttp;
   $('#copyServeConnect').disabled=false;
   $('#runningServerNote').hidden=!statusCache?.serving?.restart_required;
+  }
   $('#connectTabs').querySelectorAll('[data-connect]').forEach(tab=>{
     const active=tab.dataset.connect===connectTab;
     tab.classList.toggle('active',active); tab.setAttribute('aria-selected',String(active));tab.tabIndex=active?0:-1;

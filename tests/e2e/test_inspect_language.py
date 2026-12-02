@@ -66,8 +66,10 @@ def test_inspect_language(ui, language, embedded):
         page = context.new_page()
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
-        page.goto(ui.url + ("/" if embedded else "/viz/"), wait_until="networkidle")
+        # networkidle never settles while the app polls (status, traffic, memory); wait for what the test needs instead
+        page.goto(ui.url + ("/" if embedded else "/viz/"), wait_until="load")
         if embedded:
+            page.wait_for_function("() => typeof renderInspectState === 'function'")
             page.evaluate("""() => { renderInspectState = () => {}; const frame = document.querySelector('#vizFrame');
                 frame.hidden = false; frame.src = '/viz/'; frame.style.width = '1400px';
                 frame.style.height = '850px'; document.body.append(frame); }""")
