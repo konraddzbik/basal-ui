@@ -4,6 +4,12 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 
 - Keep persistence primitives in `basal_ui.storage`, share History's media-context walker, and retain key digests in Gateway-owned state.
 
+## Release validation
+
+- Run lint, the supported OS/Python/Engine unit matrix and a clean-wheel startup check on promotion PRs and release heads.
+- Require exact-commit CPU, MLX and CUDA qualification receipts before publication. Full real-model/browser suites retain skipped-path reasons; missing feature coverage, a newer failed qualification or an open release-blocking issue prevents publication.
+- Include the API route modules in the wheel and source distribution so installed copies can start.
+
 ## Interface
 
 - Restore high-contrast keyboard focus, complete tab and toggle accessibility states, and preserve focus across editor updates.

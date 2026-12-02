@@ -60,8 +60,9 @@ dev = [
 [project.scripts]
 basal-ui = "basal_ui.__main__:main"  # checks the engine before basal_ui.app imports it
 
-[tool.setuptools]
-packages = ["basal_ui"]
+[tool.setuptools.packages.find]
+include = ["basal_ui", "basal_ui.*"]
+namespaces = false
 
 [tool.setuptools.package-data]
 basal_ui = ["static/*.html", "static/*.js", "static/*.css", "static/vendor/*", "static/fonts/*", "examples/*.jsonl",

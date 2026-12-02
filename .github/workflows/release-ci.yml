@@ -1,8 +1,10 @@
 name: release-ci
-# Stage and main accept changes through protected pull-request merges.
+# Validate pull requests before promotion and the exact merged release heads.
 on:
   push:
     branches: [stage, main]
+  pull_request:
+    branches: [dev, stage, main]
 
 permissions:
   contents: read
@@ -62,15 +64,40 @@ jobs:
       - run: uv pip install --reinstall-package basal "basal @ https://github.com/rkinas/basal/archive/refs/tags/${{ matrix.engine }}.tar.gz"
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ruff format --check .
-      - run: uv run --no-sync pytest -q --ignore=tests/e2e
+      - run: uv run --no-sync pytest -q --ignore=tests/e2e --junitxml=unit.xml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: unit-${{ matrix.os }}-${{ matrix.python }}-${{ matrix.engine }}
+          path: unit.xml
+          if-no-files-found: warn
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      UV_PYTHON_PREFERENCE: only-managed
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with:
+          enable-cache: true
+      - run: uv sync --group dev --extra mcp --python 3.13
+      - run: uv run --no-sync python scripts/package_smoke.py --dist dist --report package-smoke.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: package-smoke
+          path: package-smoke.json
+          if-no-files-found: warn
 
   ci-ok:
-    # Report one result for the matrix on each merged release commit.
-    needs: [releases, ci]
+    # One promotion check covers lint, the compatibility matrix and the clean wheel.
+    needs: [releases, ci, package]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - run: |
-          [ "${{ needs.releases.result }}" = success ] && [ "${{ needs.ci.result }}" = success ] || {
-            echo "releases: ${{ needs.releases.result }}, ci: ${{ needs.ci.result }}"; exit 1; }
+          [ "${{ needs.releases.result }}" = success ] && [ "${{ needs.ci.result }}" = success ] && [ "${{ needs.package.result }}" = success ] || {
+            echo "releases: ${{ needs.releases.result }}, ci: ${{ needs.ci.result }}, package: ${{ needs.package.result }}"; exit 1; }
