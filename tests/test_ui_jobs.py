@@ -210,6 +210,35 @@ def test_terminate_kills_a_group_member_that_survives_sigterm():
 
 
 @pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX-only")
+def test_terminate_reaps_an_exited_child_and_ignores_a_group_it_cannot_signal(monkeypatch):
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(0.1)",
+        ],
+        start_new_session=True,
+    )
+    time.sleep(0.5)  # exited on its own but not reaped yet: macOS refuses killpg() on a group of zombies only
+    terminate(proc)
+    assert proc.poll() is not None
+
+    class Foreign:
+        pid = 12345
+
+        def wait(self, timeout=None):
+            return 0
+
+    def refused(pid, sig):
+        raise PermissionError  # a process group that exists but is not ours
+
+    monkeypatch.setattr(os, "killpg", refused)
+    started = time.monotonic()
+    terminate(Foreign())  # neither raises nor waits for a group it cannot signal
+    assert time.monotonic() - started < 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX-only")
 def test_run_tool_stops_helper_after_leader_exits(tmp_path):
     package = tmp_path / "basal"
     package.mkdir()

@@ -66,6 +66,32 @@ For the recording test, install the Engine media extra and make an audio-capable
 A test that needs hardware or a model this machine does not have is skipped with the reason (for example the CUDA
 graph modes on Apple Silicon, thinking without vLLM, early exit without a CUDA GPU).
 
+## Stage gate for 0.2.0 candidate 3, 2026-12-02
+
+Tested stage commit [`a78ac23`](https://github.com/pawelkiszczak/basal-ui/commit/a78ac23) on an Apple M4 Max
+(128 GB, macOS 27.0.1 arm64), Python 3.13.11, Engine 2.8.0 with MLX 0.32.5 and the media extra, and Chromium
+156.0.8078.4. Models from the local HF cache: `Remek/basal-2.0-mini-MLX-8bit` as the text fixture and
+`Remek/basal-2.0-mini` (bf16) as the second and BF16 fixture. The
+[release CI matrix](https://github.com/pawelkiszczak/basal-ui/actions/runs/46832960334) passed all 20 jobs and
+`ci-ok` on the same commit.
+
+| Check | Result |
+| --- | --- |
+| Full real-model E2E (`BASAL_E2E=1 pytest tests/e2e`) | 264 passed, 6 skipped in 16m 10s. |
+| Skips | thinking (basal-2.0 4.5B with vLLM), early exit (basal-1.0 bf16 on CUDA), basal-omni-pico, two audio-capable-model tests (microphone recording, media example), one calibration case without compatible kept thresholds. |
+| Fake-backed Chromium files within the run | `test_options_race.py`, `test_accessibility.py`, model-free `test_activity.py`: all passed. |
+
+The first run of this candidate (`ccd82eb`) failed 8 and errored 14: `/viz` lost its translation helpers
+without the shared namespace, the orange skins' status-color pins, a synthetic-status race, and the second-model
+fixtures naming the bf16 model before it was downloaded. The fixes and their regressions are in #211, #213 and
+#215. Release CI on `ccd82eb` failed every Python 3.10 job and every Engine without `basal.presets`; the test
+changes in #211 make the matrix pass on all tested Engines (local parity: 3.10 + Engine 2.4.1, 1139 passed,
+21 skipped).
+
+`make screenshots` on this tree refreshed the 14 README images and the tour GIF; it also exposed `terminate()`
+failing on macOS when a child had already exited (fixed in #218). Passing this Apple Silicon run does not
+validate CUDA, vLLM or Pico hardware.
+
 ## Stage acceptance for Engine 2.8, 2026-11-21
 
 Tested stage commit [`2ca295c`](https://github.com/pawelkiszczak/basal-ui/commit/2ca295c17d885373fed06b3152ce6458720fda5e)
