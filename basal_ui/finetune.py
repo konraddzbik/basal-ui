@@ -89,7 +89,7 @@ def _parent_fd(record, create=False):
         info = os.fstat(fd)
         if (before.st_dev, before.st_ino) != (info.st_dev, info.st_ino):
             raise FineTuneInputError("models directory changed", "finetune_ownership")
-        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        if info.st_uid != os.geteuid() or _writable_by_others(info):
             raise FineTuneInputError(
                 "models directory must be owned by the current user and not writable by others. Choose a private models directory",
                 "finetune_ownership",
@@ -107,12 +107,37 @@ def _parent_fd(record, create=False):
             info = os.fstat(fd)
             if (before.st_dev, before.st_ino) != (info.st_dev, info.st_ino):
                 raise FineTuneInputError("fine-tune directory changed", "finetune_ownership")
-            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            if info.st_uid != os.geteuid() or _writable_by_others(info):
                 raise ValueError("fine-tune directories must be owned by the current user and not writable by others")
         return fd
     except BaseException:
         os.close(fd)
         raise
+
+
+def _writable_by_others(info):
+    """Whether a user other than the owner may write the directory.
+
+    Group write is private under the user-private-group scheme (Debian/Ubuntu's default umask 0002): the directory's
+    group is the owner's own primary group, named after the owner, with no other members.
+    """
+    if info.st_mode & 0o002:
+        return True
+    if not info.st_mode & 0o020:
+        return False
+    return not _user_private_group(info.st_gid)
+
+
+def _user_private_group(gid):
+    try:
+        import grp
+        import pwd
+
+        user = pwd.getpwuid(os.geteuid())
+        group = grp.getgrgid(gid)
+    except (ImportError, KeyError, OSError):
+        return False
+    return gid == user.pw_gid and group.gr_name == user.pw_name and set(group.gr_mem) <= {user.pw_name}
 
 
 def _private_directories_supported():

@@ -415,7 +415,14 @@ class Runner:
             command += ["--max-len", str(serve["max_len"])]
         if not media and assessment.mode == "mps" and self.platform_fn() != "apple" and not options.get("device"):
             command += ["--device", "cpu"]
-        return command + load_options.args(options, assessment.mode) + list(extra_args)
+        command += load_options.args(options, assessment.mode)
+        think_log = options.get("think_log") or load_options.DEFAULTS["think_log"]
+        if options.get("think") and not Path(think_log).expanduser().is_absolute():
+            # basal-serve resolves it against its working directory, basal-ui's: keep the vLLM log out of it
+            logs = self.settings_mod.logs_dir()
+            logs.mkdir(parents=True, exist_ok=True)
+            command += ["--think-log", str(logs / f"{v.id.replace('/', '--')}-{Path(think_log).name}")]
+        return command + list(extra_args)
 
     def _models_entry(self, media, base_url):
         """The child's GET /v1/models entry and, with media, its media kinds (required then, best effort else)."""

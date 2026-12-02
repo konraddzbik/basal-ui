@@ -393,6 +393,13 @@ def args(options: dict, mode: str | None = None) -> list[str]:
     return flags
 
 
+def exit_heads_unavailable(v) -> str | None:
+    """Why --mode fast-exit cannot use this variant's own exit heads, or None (only some basal-1.0 repos ship them)."""
+    if v.family != "basal-1.0":
+        return OPTION_TEMPLATES["mode_exit_heads"]
+    return None if v.exit_heads else OPTION_TEMPLATES["mode_exit_heads_missing"]
+
+
 def available_modes(v, hw, assessment) -> list[dict]:
     """Every basal-serve mode in MODE_ORDER with whether this machine can serve the variant with it and why not."""
     graph = _cuda_graph(v, hw)
@@ -402,7 +409,7 @@ def available_modes(v, hw, assessment) -> list[dict]:
     reasons = {
         "fast": graph,
         "fast-nocompile": graph,
-        "fast-exit": graph or (None if v.family == "basal-1.0" else OPTION_TEMPLATES["mode_exit_heads"]),
+        "fast-exit": graph or exit_heads_unavailable(v),
         "fp8": graph or fp8_unavailable(hw),
         "nvfp4": graph or (None if cap >= (10, 0) and nvidia else OPTION_TEMPLATES["mode_nvfp4_blackwell"]),
         "int8": graph or int8_unavailable(v, hw),
@@ -539,6 +546,7 @@ OPTION_TEMPLATES = {
     "mlx_packed_format": "MLX packed needs a Llama basal-1.x or basal-2.0 model in bf16 or MLX format",
     "mlx_packed_mode": "--mlx-packed needs --mode mlx or mlx-q8 without media",
     "mode_exit_heads": "exit heads ship with basal-1.0",
+    "mode_exit_heads_missing": "this checkpoint ships no exit heads (exit_heads/heads.pt)",
     "mode_nvfp4_blackwell": "NVFP4 needs a Blackwell GPU (capability 10.0+)",
     "mode_int8_engine": "--mode int8 needs basal engine 2.5.0 or newer",
     "mode_int8_model": "--mode int8 quantises the bf16 weights of basal-omni ultra at load (the model its accuracy gate passed on); use fast (bf16) for this model",
@@ -768,5 +776,9 @@ def check_combination(v, hw, options, default_mode, media=False):
         reason = think_unavailable(v, hw, options)
         if reason:
             raise ValueError(reason)
+    if mode == "fast-exit" and v.family == "basal-1.0" and not options["exit_heads"] and not v.exit_heads:
+        raise ValueError(
+            f"--mode fast-exit: {OPTION_TEMPLATES['mode_exit_heads_missing']}; give an exit heads directory (exit_heads)"
+        )
     if options["early_exit"] != "off" and mode != "fast-exit":
         raise ValueError("early_exit needs --mode fast-exit (the exit heads of basal-1.0, bf16 on CUDA)")

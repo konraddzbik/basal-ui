@@ -1280,6 +1280,25 @@ def test_runner_command_is_private_on_loopback_with_model_name(tmp_path):
     assert "--max-len" not in runner._build_command(model, tmp_path, assessment, False, 1, settings.serve_settings())
 
 
+def test_runner_keeps_the_thinking_vllm_log_out_of_the_working_directory(tmp_path):
+    model = Variant("big", "Remek/basal-2.0-4.5B", "basal-2.0", "4.5B", "bf16", "bf16", None, 100, False)
+    runner = Runner(settings_mod=settings, platform_fn=lambda: "cuda")
+    assessment = SimpleNamespace(variant=model, mode="fast")
+
+    def think_log(**options):
+        command = runner._build_command(
+            model, tmp_path, assessment, False, 1, settings.serve_settings(), options=options, temporary=False
+        )
+        flags = [command[i + 1] for i, flag in enumerate(command) if flag == "--think-log"]
+        return flags[-1] if flags else None  # basal-serve's argparse keeps the last value
+
+    assert think_log() is None
+    default = think_log(think=True)
+    assert default == str(settings.logs_dir() / "big-basal-think-vllm.log") and Path(default).parent.is_dir()
+    assert think_log(think=True, think_log="mine.log") == str(settings.logs_dir() / "big-mine.log")
+    assert think_log(think=True, think_log=str(tmp_path / "abs.log")) == str(tmp_path / "abs.log")
+
+
 def test_real_subprocess_answers_through_the_playground_and_records_the_decision(tmp_path, monkeypatch):
     monkeypatch.setattr(catalog, "is_downloaded", lambda variant, cache_dir, revision=None: tmp_path)
     app, fleet = app_for(tmp_path, [MINI])
