@@ -11,6 +11,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+      statuses: read
+      issues: read
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
@@ -27,23 +29,6 @@ jobs:
             echo "release tags must point to a commit on main"
             exit 1
           }
-      - name: Verify release CI passed for the tagged commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          runs="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/release-ci.yml/runs?head_sha=$GITHUB_SHA&per_page=100" --jq '.workflow_runs[].id')"
-          while IFS= read -r run_id; do
-            [ -n "$run_id" ] || continue
-            if gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" \
-              --jq '[.jobs[] | select(.name == "ci-ok" and .status == "completed" and .conclusion == "success")] | length' \
-              | grep -q '^1$'; then
-              echo "release-ci ci-ok succeeded for $GITHUB_SHA"
-              exit 0
-            fi
-          done <<< "$runs"
-          echo "release-ci ci-ok has not succeeded for $GITHUB_SHA"
-          exit 1
-
       - name: Validate the version and classify the release
         id: version
         run: |
@@ -65,22 +50,25 @@ jobs:
           tag="${GITHUB_REF_NAME#v}"
           awk -v v="$tag" '$0=="# "v{p=1;next} /^# /{p=0} p' docs/WHATS_NEW.md > notes.md
           [ -s notes.md ] && grep -q '[^[:space:]]' notes.md || { echo "docs/WHATS_NEW.md has no '# $tag' section"; exit 1; }
-      - run: uv build
-      - name: Check wheel package data and smoke-install both distributions
+      - name: Verify exact-commit release qualifications
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          uv run --no-project --python 3.13 --with 'packaging>=23' python -m scripts.release_gate verify \
+            --commit "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --branch main
+      - name: Build and smoke-test the clean package
+        run: |
+          uv run --no-project --python 3.13 --with 'packaging>=23' python scripts/package_smoke.py \
+            --dist dist --report package-smoke.json
+      - name: Check wheel package data and smoke-install the source distribution
         run: |
           uv run --no-project --python 3.13 python scripts/check_package_data.py dist/*.whl
           smoke="$(mktemp -d)"
           trap 'rm -rf "$smoke"' EXIT
-          uv venv --python 3.13 "$smoke/wheel"
-          uv pip install --python "$smoke/wheel/bin/python" dist/*.whl
-          mkdir "$smoke/wheel-outside"
-          cd "$smoke/wheel-outside"
-          "$smoke/wheel/bin/python" -I "$GITHUB_WORKSPACE/scripts/check_package_data.py" --installed
-          uv venv --python 3.13 "$smoke/sdist"
-          uv pip install --python "$smoke/sdist/bin/python" "$GITHUB_WORKSPACE"/dist/*.tar.gz
-          mkdir "$smoke/sdist-outside"
-          cd "$smoke/sdist-outside"
-          "$smoke/sdist/bin/python" -I "$GITHUB_WORKSPACE/scripts/check_package_data.py" --installed
+          uv venv --python 3.13 "$smoke/venv"
+          uv pip install --python "$smoke/venv/bin/python" dist/*.tar.gz
+          cd "$smoke"
+          "$smoke/venv/bin/python" -I "$GITHUB_WORKSPACE/scripts/check_package_data.py" --installed
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: dist
@@ -97,7 +85,21 @@ jobs:
     environment: pypi
     permissions:
       id-token: write  # trusted publishing
+      contents: read
+      actions: read
+      statuses: read
+      issues: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - name: Recheck qualifications after publication approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          uv run --no-project --python 3.13 --with 'packaging>=23' python -m scripts.release_gate verify \
+            --commit "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --branch main
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: dist

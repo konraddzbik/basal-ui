@@ -46,6 +46,35 @@ A fixture with no model on disk skips its tests; `BASAL_E2E_DOWNLOAD=1` download
 On Apple Silicon, `Remek/basal-2.0-mini-MLX-8bit` and `Remek/basal-2.0-mini` cover the common text fixtures.
 For the recording test, install the Engine media extra and make an audio-capable model available in the same cache.
 
+## Commit-bound release qualification
+
+`make e2e` remains useful for development. For release evidence, use `make release-gate` from a clean checkout
+with the pinned Engine, Chromium and already cached models. It runs the full lint, unit, E2E and clean-package
+checks without pytest filtering or automatic model downloads. Keep the output outside the checkout.
+
+```bash
+make release-gate ARGS='--profile mlx --output /tmp/basal-gate-mlx'
+make release-submit ARGS='--report /tmp/basal-gate-mlx/report.json --repo pawelkiszczak/basal-ui'
+make release-verify ARGS='--commit COMMIT_SHA --repo pawelkiszczak/basal-ui --branch stage'
+```
+
+CPU, MLX and CUDA are separate mandatory qualifications. The native proof uses an explicit real device and
+Execution mode, a real Decision and snapshot revision, and verifies child cleanup. The new Attach and fine-tuning
+cases use cached bases, private inputs/outputs and real adapter-backed inference. Install the Engine's declared
+`finetune` extra on a qualified host to exercise training; missing models or dependencies are recorded as skips,
+not successful training. No qualification command provisions a machine or downloads weights implicitly.
+
+Receipts record the exact commit/tree, environment, collected cases and actual JUnit outcomes. Collection/result
+mismatches, empty suites, failures/errors and the wrong native device block qualification. Skips retain their
+test IDs and reasons. Publication requires every collected E2E case to pass on at least one of the three profiles.
+Only conditional kept-threshold, Thinking/vLLM and CUDA fast-exit cases can remain uncovered with an explicit
+nonempty waiver; missing Attach, fine-tuning or native-device evidence cannot be waived.
+
+Submit receipts through the authenticated GitHub CLI. `release/e2e/cpu`, `release/e2e/mlx` and `release/e2e/cuda`
+statuses are commit-bound operator attestations. Publication rejects missing or stale-commit receipts and a
+newer failed qualification, and also checks exact-commit release CI and open `release-blocker` issues.
+See [the release procedure](../CONTRIBUTING.md#local-qualification-and-publication-gates).
+
 ## What is tested
 
 | File | Feature group | Checks |
@@ -69,6 +98,7 @@ For the recording test, install the Engine media extra and make an audio-capable
 | `test_activity.py` | history, calibration and logs polling (Chromium) | oldest-first history draining of more than one page per poll; the 500-row live-only limit and older-page pagination across idle polls; delayed calibration responses never replacing the selected model's controls; the Logs view clearing old lines when a buffer's generation changes |
 | `test_visual.py` | responsive presentation (Chromium) | all twelve views and every Manager tab fit 1440–390 px in both themes; loaded calibration tables scroll locally; phone header and question controls stay contained and named |
 | `test_pages.py` | Studio Dashboard, Manager and shared loader (Chromium) | real Decision throughput/public endpoint attribution; shared lifetime usage/reset; unavailable Stats/status recovery; Manager routes; scroll/text selection across polling; downloaded-model loading across views; Saved revision preservation; retained attachments and unsupported-media refusal |
+| `test_release_gate.py` | release qualification | real CPU/MLX/CUDA device inference with snapshot identity and cleanup; cached-base Attached model lifecycle; private two-step fine-tuning, held-out report and adapter-backed Decision |
 
 A test that needs hardware or a model this machine does not have is skipped with the reason (for example the CUDA
 graph modes on Apple Silicon, thinking without vLLM, early exit without a CUDA GPU).
