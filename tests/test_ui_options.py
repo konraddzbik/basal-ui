@@ -1015,7 +1015,7 @@ def test_exit_uses_fixed_budget_and_keeps_graph_settings_for_graph_mode(tmp_path
 
     if "--graph-memory-gb" not in engine.serve_flags():
         pytest.skip("installed Engine lacks graph memory option")
-    variant = dataclasses.replace(BF16, family="basal-1.0")
+    variant = dataclasses.replace(BF16, family="basal-1.0", exit_heads=True)
     machine = dataclasses.replace(CUDA, cuda_capability=(10, 0), memory_bytes=20 * catalog.GIB)
     amax = tmp_path / "amax.json"
     amax.write_text('{"amax": {"layer": 1.0}}')
@@ -1125,3 +1125,28 @@ def test_media_early_exit_uses_the_actual_eager_startup_mode():
 
     with pytest.raises(ValueError, match="early_exit needs --mode fast-exit"):
         options.check_combination(BF16, CUDA, selected, "fast-exit", media=True)
+
+
+def test_fast_exit_needs_the_exit_heads_the_checkpoint_ships():
+    machine = dataclasses.replace(CUDA, cuda_capability=(10, 0))
+    without = dataclasses.replace(BF16, id="1.5B", family="basal-1.0", tier="1.5B")
+    shipped = dataclasses.replace(without, id="4.5B", tier="4.5B", exit_heads=True)
+
+    def reason(v):
+        return {m["mode"]: m for m in options.available_modes(v, machine, catalog.assess(v, machine))}["fast-exit"]
+
+    assert reason(shipped)["available"]
+    assert not reason(without)["available"]
+    assert reason(without)["reason"] == options.OPTION_TEMPLATES["mode_exit_heads_missing"]
+    assert options.option_message_fields(reason(without)["reason"])[0] == "mode_exit_heads_missing"
+    selected = options.validate({"mode": "fast-exit"})
+    with pytest.raises(ValueError, match="ships no exit heads"):
+        options.check_combination(without, machine, selected, "fast")
+    options.check_combination(shipped, machine, selected, "fast")
+    options.check_combination(without, machine, options.validate({"mode": "fast-exit", "exit_heads": "/heads"}), "fast")
+
+
+def test_catalog_variants_record_shipped_exit_heads():
+    files = {"model.safetensors": 10, "config.json": 1}
+    assert not catalog._variants("Remek/basal-1.0-1.5B", files)[0].exit_heads
+    assert catalog._variants("Remek/basal-1.0-4.5B", {**files, catalog.EXIT_HEADS: 2})[0].exit_heads

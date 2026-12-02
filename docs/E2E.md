@@ -21,6 +21,13 @@ engines that machine has and lists the rest as skipped.
 Install the Engine extras for the host after syncing; `--extra e2e` installs Playwright, not MLX, media dependencies
 or another Engine backend. Keep subsequent test commands `--no-sync` so the prepared environment is reused.
 
+On Linux with an NVIDIA GPU, replace the CPU-only torch wheel `uv sync` installs with a CUDA build of the same torch
+version, and give `--mode fast` (and `fp8`/`nvfp4`, which compile too) a Python with its development headers:
+Triton builds a small C driver against `Python.h` at the first compile. Install `python3.X-dev` for the system Python
+or use a uv-managed one (`uv sync --managed-python`). Without the headers every compiled start fails with
+`InductorError: CalledProcessError`; a root-owned `~/.triton/cache` (left by a container run) fails the same way, so
+point `TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` at a directory you own.
+
 ## Models
 
 | Fixture | Picked | Used by |

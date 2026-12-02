@@ -190,6 +190,7 @@ class Variant:
     cache_revision: str | None = None  # the complete snapshot selected by the offline catalog
     local_dir: str | None = None
     attached_format: int | None = None
+    exit_heads: bool = False  # the repository ships exit_heads/heads.pt (--mode fast-exit)
 
     @property
     def community(self) -> bool:
@@ -345,12 +346,16 @@ def _variants(
             weights_only,
             (family, tier) in RECURRENT_MODELS,
             cache_revision,
+            exit_heads=EXIT_HEADS in files,
         )
 
     if port == "GGUF":
         return [make(name, size) for name, size in files.items() if name.lower().endswith(".gguf")]
     sizes = [size for name, size in files.items() if name.endswith(".safetensors") and not _optional(name)]
     return [make(None, sum(sizes) if sizes and None not in sizes else None)]
+
+
+EXIT_HEADS = "exit_heads/heads.pt"  # basal-serve --mode fast-exit loads these from the snapshot
 
 
 @lru_cache(maxsize=1)

@@ -73,6 +73,11 @@ This release adds model orchestration, scheduled inference, and new ways to buil
   Engine 2.4.1, 2.5.0, 2.5.1, 2.6.0, and 2.8.0 on Ubuntu and macOS. Other Engine versions admitted by
   the range are outside this matrix.
 - Hardware and model profiles without release validation include CUDA fast-exit, vLLM Thinking, and Pico BF16.
+- CUDA qualification fixes (NVIDIA DGX Spark, [#2](https://github.com/pawelkiszczak/basal-ui/issues/2)): offer
+  `--mode fast-exit` only for checkpoints that ship `exit_heads/heads.pt`; accept a group-writable models directory
+  for fine-tuning when the group is the owner's private group (Ubuntu's umask 0002); write the vLLM Thinking log under
+  basal-ui's settings directory instead of the working directory; wait `BASAL_E2E_LOAD_TIMEOUT` for model starts in the
+  page tests; document the Python headers `--mode fast` needs on Linux.
 - Load options follow the installed Engine's CLI. They include long-lane and SOAM choices, server limits, second reads,
   prepared kernels, graph memory, quantization, cache controls, and MLX options where supported. Earlier Saved settings
   and presets are migrated. Prepared kernels are optional for a cached model. [Load options](USAGE.md#load-options)

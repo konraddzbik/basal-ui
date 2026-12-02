@@ -627,3 +627,38 @@ def test_final_registry_failure_retains_cleanup_record(tmp_path, monkeypatch, af
     assert service.delete("mini", "last")["missing"]
     assert settings.finetune_results() == []
     fleet.shutdown()
+
+
+def test_group_write_is_private_only_for_the_owners_private_group(tmp_path, monkeypatch):
+    pwd = pytest.importorskip("pwd")
+    grp = pytest.importorskip("grp")
+    if not finetune._private_directories_supported():
+        pytest.skip("private fine-tune directories need POSIX dir_fd support")
+    import os
+
+    user = SimpleNamespace(pw_name="alice", pw_gid=1000)
+    groups = {1000: SimpleNamespace(gr_name="alice", gr_mem=[]), 100: SimpleNamespace(gr_name="users", gr_mem=["bob"])}
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: user)
+    monkeypatch.setattr(grp, "getgrgid", lambda gid: groups[gid])
+
+    def writable(mode, gid):
+        return finetune._writable_by_others(SimpleNamespace(st_mode=mode, st_gid=gid))
+
+    assert not writable(0o40755, 100) and not writable(0o40700, 1000)
+    assert not writable(0o40775, 1000)  # Ubuntu's umask 0002 under the user-private-group scheme
+    assert writable(0o40775, 100)  # a group with other members
+    assert writable(0o40777, 1000)  # writable by everyone
+    groups[1000].gr_mem = ["bob"]
+    assert writable(0o40775, 1000)
+
+    groups[1000].gr_mem = []
+    user.pw_gid = os.stat(tmp_path).st_gid
+    groups[user.pw_gid] = groups[1000]
+    root = tmp_path / "models"
+    root.mkdir()
+    root.chmod(0o775)
+    fd = finetune._parent_fd({"root": str(root), "id": "Remek/basal-omni-pico"}, create=True)
+    os.close(fd)
+    groups[user.pw_gid] = groups[100]
+    with pytest.raises(finetune.FineTuneInputError, match="not writable by others"):
+        finetune._parent_fd({"root": str(root), "id": "Remek/basal-omni-pico"})

@@ -671,6 +671,12 @@ def calibrations_dir(model_id: str) -> Path:
     return _settings_path().parent / "calibrations" / model_id.replace("/", "--")
 
 
+def logs_dir() -> Path:
+    """Where basal-ui points the log files its basal-serve children write (next to settings.json)."""
+
+    return _settings_path().parent / "logs"
+
+
 def calibration_selection() -> dict:
     """{model id: calibration file basal-serve is started with}; a model without an entry uses its shipped file."""
     value = load().get("calibration")

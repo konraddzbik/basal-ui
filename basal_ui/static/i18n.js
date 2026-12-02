@@ -1561,6 +1561,7 @@ const PL = {
   "code:mode_attached": "Dołączone modele działają w trybach eager, mps, mlx, mlx-q8 lub fast",
   "code:mode_eager_format": "silnik eager obsługuje wagi bf16, nie {port}",
   "code:mode_exit_heads": "głowice wczesnego wyjścia są dostępne w basal-1.0",
+  "code:mode_exit_heads_missing": "ten checkpoint nie zawiera głowic wczesnego wyjścia (exit_heads/heads.pt)",
   "code:mode_fp8_hardware": "Mnożenia macierzy FP8 wymagają compute capability 8.9+ (Ada, Hopper, Blackwell); użyj fast (bf16) na tej karcie",
   "code:mode_gguf_install": "zainstaluj basal[gguf] (llama-cpp-python)",
   "code:mode_gguf_variant": "wymagany wariant GGUF",
