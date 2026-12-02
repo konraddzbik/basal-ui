@@ -906,7 +906,10 @@ def _variant_weight_paths(
 
 
 def _contained_weight_path(candidate, snapshot_path, cache_root, trusted_paths=()) -> bool:
-    """Whether a file resolves inside its snapshot, its pinned Hub blobs, or an explicitly trusted base."""
+    """Whether a file resolves inside its snapshot, its repository's pinned Hub blobs, or an explicitly trusted base.
+
+    A `models--…` entry of the configured root may itself be a link into another cache (a private models root that
+    points at the Hub cache): the layout is then checked in the cache that really holds the repository."""
     try:
         resolved = Path(candidate).resolve()
         snapshot = Path(snapshot_path).resolve()
@@ -919,17 +922,14 @@ def _contained_weight_path(candidate, snapshot_path, cache_root, trusted_paths=(
             trusted = Path(trusted).resolve()
             if resolved == trusted or (trusted.is_dir() and resolved.is_relative_to(trusted)):
                 return True
-        relative_snapshot = snapshot.relative_to(cache)
-        if (
-            len(relative_snapshot.parts) != 3
-            or not relative_snapshot.parts[0].startswith("models--")
-            or relative_snapshot.parts[1] != "snapshots"
-        ):
+        parts = Path(snapshot_path).parts
+        if len(parts) < 3 or not parts[-3].startswith("models--") or parts[-2] != "snapshots":
             return False
-        repo_root = (cache / relative_snapshot.parts[0]).resolve()
-        if not repo_root.is_relative_to(cache):
+        repo_root = (cache / parts[-3]).resolve()  # the configured root's entry, wherever it really lives
+        real_cache = repo_root.parent
+        if snapshot != repo_root / "snapshots" / parts[-1]:
             return False
-        repo_blobs = cache / relative_snapshot.parts[0] / "blobs"
+        repo_blobs = repo_root / "blobs"
         if repo_blobs.is_symlink():
             return False
         repo_blob_root = repo_blobs.resolve()
@@ -937,8 +937,8 @@ def _contained_weight_path(candidate, snapshot_path, cache_root, trusted_paths=(
             name = resolved.relative_to(repo_blob_root).parts
             if len(name) == 1 and re.fullmatch(r"[0-9a-f]{64}", name[0]):
                 return True
-        shared_blob_root = (cache / "blobs").resolve()
-        if shared_blob_root.is_relative_to(cache) and resolved.is_relative_to(shared_blob_root):
+        shared_blob_root = (real_cache / "blobs").resolve()
+        if shared_blob_root.is_relative_to(real_cache) and resolved.is_relative_to(shared_blob_root):
             parts = resolved.relative_to(shared_blob_root).parts
             return len(parts) == 2 and re.fullmatch(r"[0-9a-f]{64}", parts[1]) is not None and parts[0] == parts[1][:2]
         return False
