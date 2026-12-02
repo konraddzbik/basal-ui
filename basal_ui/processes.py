@@ -24,13 +24,14 @@ def child_environment(overrides=None, *, inherit=True):
 
 
 def group_alive(pgid) -> bool:
-    """Whether any process of the group is left (signal 0 only probes)."""
+    """Whether a live process of the group is left (signal 0 only probes). A group macOS refuses to signal holds
+    only zombies or other users' processes: nothing this process can or should wait for."""
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
         return False
-    except PermissionError:  # a member exists but cannot be signalled by this user
-        pass
+    except PermissionError:
+        return False
     return True
 
 
@@ -46,6 +47,8 @@ def terminate(proc):
             else:
                 proc.kill() if kill else proc.terminate()
         except ProcessLookupError:
+            pass
+        except PermissionError:  # a group of zombies only (the child already exited, not reaped yet)
             pass
 
     signal_group(kill=False)
